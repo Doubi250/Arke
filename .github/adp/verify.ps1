@@ -1,0 +1,83 @@
+# Run from the repository root with PowerShell 7.4+, WinFsp SDK, Git and libclang.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidateSet('tests','package')][string]$Job,
+    [switch]$Repackage
+)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$head = (git rev-parse HEAD).Trim()
+if ($env:SHA -and ($head -cne $env:SHA)) {throw 'Unexpected source commit'}
+if ($env:GITHUB_ACTIONS -and $Repackage) {throw 'CI packages must be built from source'}
+if ($env:GITHUB_ACTIONS -and (git status --porcelain --untracked-files=no)) {throw 'Dirty checkout'}
+$base = (Select-String -Path Cargo.toml -Pattern '^version = "([0-9.]+)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
+if ($env:VERSION -and ($base -cne $env:VERSION)) {throw 'Unexpected source version'}
+$revision = if ($env:TAG) {($env:TAG -split '-')[-1]} else {'0'}
+$env:ARKE_VERSION = "$base-adp.$revision"
+$env:ARKE_COMMIT = $head.Substring(0,12)
+$env:ARKE_RELEASES_REPO = ''
+if ($Job -eq 'tests') {
+    cargo fmt --all --check
+    Push-Location adp
+    try {
+        cargo fmt --all --check
+        cargo clippy --locked --all-targets -- -D warnings
+        cargo test --locked
+        cargo test --locked --lib windows_mount -- --ignored --test-threads=1
+    } finally { Pop-Location }
+    cargo clippy --locked --workspace --all-targets -- -D warnings
+    cargo nextest run --locked --workspace --profile ci
+    if ($env:GITHUB_ACTIONS) {
+        Copy-Item target/nextest/ci/junit.xml target/nextest/ci/main.xml
+        # Upstream's destructive recycle-bin tests run only on a disposable runner.
+        cargo nextest run --locked --workspace --profile ci --run-ignored only --test-threads 1 -E "(test(/fast_recycle::tests::/) | test(/live_recycle::/)) & not test(/_timing$/)"
+    }
+    return
+}
+if (!$Repackage) {
+    Push-Location adp
+    try { cargo build --release --locked --bins } finally { Pop-Location }
+    cargo build --release --locked -p arke-app --bin arke
+}
+$name = "arke-drive-pool-$env:ARKE_VERSION-windows-x64"
+$out = (New-Item -ItemType Directory -Force -Path dist/adp).FullName
+if (Get-ChildItem -LiteralPath $out -File) {throw 'Use an empty dist/adp for packaging'}
+$dir = (New-Item -ItemType Directory -Path (Join-Path 'dist' ("stage-" + [guid]::NewGuid()))).FullName
+$bin = (New-Item -ItemType Directory -Path "$dir/$name").FullName
+Copy-Item target/release/arke.exe,adp/target/release/adp.exe,adp/target/release/adpd.exe,LICENSE,NOTICE,THIRD_PARTY_LICENSES.md,THIRD_PARTY_NOTICES.md -Destination $bin
+Copy-Item adp/README.md,adp/scripts/*.ps1 -Destination $bin
+Copy-Item "${env:ProgramFiles(x86)}\WinFsp\License.txt" -Destination "$bin/WinFsp-License.txt"
+New-Item -ItemType File -Path "$bin/portable" | Out-Null
+$head | Set-Content -Encoding ascii "$bin/commit.txt"
+Copy-Item "$bin/commit.txt" "$out/commit.txt"
+$notices = "$bin/ADP-LICENSES.txt"
+"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos`nhttps://github.com/winfsp/winfsp" | Set-Content -Encoding utf8 $notices
+$metadata = cargo metadata --locked --manifest-path adp/Cargo.toml --format-version 1 --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json -Depth 100
+$licenseFile = [IO.StreamWriter]::new($notices,$true)
+try {
+    foreach ($pkg in ($metadata.packages | Sort-Object name,version)) {
+        $licenseFile.WriteLine("`n=== $($pkg.name) $($pkg.version) · $($pkg.license) · $($pkg.repository) ===")
+        foreach ($f in Get-ChildItem -LiteralPath (Split-Path $pkg.manifest_path) -File -Filter '*' | Where-Object Name -Match '^(COPYING|NOTICE|LICEN[SC]E|UNLICENSE)(\.|-|$)') {
+            $licenseFile.WriteLine([IO.File]::ReadAllText($f.FullName))
+        }
+    }
+} finally { $licenseFile.Dispose() }
+[IO.Compression.ZipFile]::CreateFromDirectory($dir,"$out/$name.zip",[IO.Compression.CompressionLevel]::Optimal,$false)
+# Exercise the distributed archive, including Unicode paths and a real user-mode mount.
+$unpack = "$dir/验收"
+[IO.Compression.ZipFile]::ExtractToDirectory("$out/$name.zip",$unpack)
+$packed = "$unpack/$name"
+if ((Get-Item "$packed/arke.exe").VersionInfo.ProductVersion -notlike "$base*") {throw 'Unexpected Arke version resource'}
+& ./adp/tests/mount.ps1 -Bin $packed
+$hash = (Get-FileHash "$out/$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+[IO.File]::WriteAllText("$out/SHA256SUMS","$hash  $name.zip`n")
+@"
+Windows x64 · Based on Koimsurai/Arke v$base · AGPL-3.0 · [Source](https://github.com/Doubi250/Arke/tree/$head)
+
+个人维护的预发布版。请核对 SHA256SUMS，解压到可写目录，按包内 README.md 安装 WinFsp 和配置个人 Google OAuth 客户端。数据目录与原版隔离，未启用上游自动更新。
+
+自动验证覆盖 Arke 回归、ADP 的离线提供程序和真实 WinFsp 盘符。未包含 Google 客户端密钥或账号，CI 不验证个人 Google 授权。首次使用请先测试可恢复的副本。
+
+WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos · https://github.com/winfsp/winfsp
+"@ | Set-Content -Encoding utf8 "$out/RELEASE.md"
+Write-Host "$hash  $name.zip"

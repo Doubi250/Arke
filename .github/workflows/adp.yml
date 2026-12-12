@@ -1,0 +1,163 @@
+name: ADP verified merge and release
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "latest, stable upstream vX.Y.Z or adp/integration"
+        required: true
+        default: latest
+      expected:
+        description: "Optional immutable source SHA"
+        required: false
+      mode:
+        type: choice
+        options: [verify, merge, release]
+        default: verify
+      tag:
+        description: "Release only, e.g. adp-v0.12.3-1"
+        required: false
+
+permissions:
+  contents: read
+concurrency:
+  group: adp-promotion
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'Doubi250/Arke' && github.ref == 'refs/heads/adp/stable'
+    runs-on: ubuntu-latest
+    outputs:
+      base: ${{ steps.merge.outputs.base }}
+      sha: ${{ steps.merge.outputs.sha }}
+      source: ${{ steps.merge.outputs.source }}
+      version: ${{ steps.merge.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: bash .github/adp/probe.sh
+      - id: merge
+        env:
+          SOURCE: ${{ inputs.source }}
+          EXPECTED: ${{ inputs.expected }}
+          TAG: ${{ inputs.tag }}
+          MODE: ${{ inputs.mode }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$MODE" == release ]]; then
+            test -n "$TAG"
+            if git ls-remote --exit-code --refs origin "refs/tags/$TAG"; then exit 1; fi
+          else
+            test -z "$TAG"
+          fi
+          bash .github/adp/prepare.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-source
+          path: ${{ runner.temp }}/verified.bundle
+          retention-days: 3
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64 · ${{ matrix.job }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [tests, package]
+    runs-on: windows-2025
+    timeout-minutes: 115
+    env:
+      CARGO_BUILD_JOBS: 4
+      CARGO_INCREMENTAL: 0
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      SHA: ${{ needs.prepare.outputs.sha }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified-source
+          path: ${{ runner.temp }}
+      - name: Check out the exact merged tree without credentials
+        shell: bash
+        run: |
+          git clone -b adp-verified "$RUNNER_TEMP/verified.bundle" .
+          test "$(git rev-parse HEAD)" = "$SHA"
+      - name: Install pinned WinFsp and libclang
+        shell: pwsh
+        run: |
+          ./.github/adp/winfsp.ps1
+          python -m pip install --target "$env:RUNNER_TEMP/clang" --only-binary :all: libclang==18.1.1
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          "LIBCLANG_PATH=$env:RUNNER_TEMP\clang\clang\native" >> $env:GITHUB_ENV
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
+        if: matrix.job == 'tests'
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: adp-${{ matrix.job }}-x64
+          workspaces: |
+            . -> target
+            adp -> target
+      - name: Verify, build, mount and smoke-test portable distribution
+        shell: pwsh
+        run: ./.github/adp/verify.ps1 -Job ${{ matrix.job }}
+      - name: Test results
+        if: always() && matrix.job == 'tests'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: test-results
+          path: target/nextest/ci/*.xml
+          retention-days: 14
+      - if: matrix.job == 'package'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-x64
+          path: dist/adp/*
+          if-no-files-found: error
+          retention-days: 14
+
+  promote:
+    if: inputs.mode != 'verify'
+    needs: [prepare, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      BASE: ${{ needs.prepare.outputs.base }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      SOURCE: ${{ needs.prepare.outputs.source }}
+      MODE: ${{ inputs.mode }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified-source
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: windows-x64
+          path: packages
+      - name: Promote only the verified fast forward, optionally publish its package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init -q
+          git fetch "$RUNNER_TEMP/verified.bundle" refs/heads/adp-verified
+          test "$(git rev-parse FETCH_HEAD)" = "$SHA"
+          git merge-base --is-ancestor "$BASE" "$SHA"
+          git merge-base --is-ancestor "$SOURCE" "$SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/adp/stable" --jq .object.sha)" = "$BASE"
+          (cd packages && sha256sum -c SHA256SUMS && test "$(cat commit.txt)" = "$SHA")
+          gh auth setup-git
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          if [[ "$MODE" == release ]]; then
+            git push --atomic origin "$SHA:refs/heads/adp/stable" "$SHA:refs/tags/$TAG"
+            gh release create "$TAG" packages/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "Arke Drive Pool $TAG · Windows x64" --notes-file packages/RELEASE.md
+          else
+            git push origin "$SHA:refs/heads/adp/stable"
+          fi
