@@ -34,6 +34,9 @@ fn info(n: &Node) -> FileInfo {
     if n.readonly {
         flags |= 1
     }
+    if n.pinned {
+        flags |= 0x80000;
+    }
     // Keep the ordinary Explorer from automatically reading online-only files.
     if !n.dir && !n.pinned && !n.virtual_doc() && n.state == "clean" && !n.remote.is_empty() {
         flags |= 0x1000

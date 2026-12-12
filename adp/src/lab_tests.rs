@@ -31,6 +31,7 @@ pub fn lab(count: usize) -> Result<(tempfile::TempDir, Arc<Lab>, Arc<Engine>)> {
                 sub: alias.clone(),
                 root: "root".into(),
                 primary: i == 0,
+                policy: String::new(),
                 status: "ready".into(),
                 capacity: (10 + i as u64) * GIB,
                 used: 0,
@@ -253,5 +254,221 @@ fn simultaneous_view_of_shared_objects_is_read_only() -> Result<()> {
         assert_ne!(files[0].path, files[1].path);
         assert!(p.write(&files[0].id, 0, b"x", false, false).is_err());
     }
+    Ok(())
+}
+
+/// Real SQLite indexes, metadata payloads, cold population, warm name lookups and WinFsp.
+/// Run separately from correctness tests so CI runner load does not decide the latency result.
+#[test]
+#[ignore = "one million generated files, 2 GiB of temporary disk and a free drive letter"]
+fn million_names() -> Result<()> {
+    use std::time::Instant;
+    use windows_sys::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+    let (_tmp, _d, p) = members(2)?;
+    let started = Instant::now();
+    for num in 0..100 {
+        let dir = format!("/group-{num:02}");
+        let c = p.db.lock();
+        let tx = c.unchecked_transaction()?;
+        db::save(&tx, &Node::new(&dir, true))?;
+        for i in 0..10_000 {
+            let mut entry = Node::new(&format!("{dir}/文档-{num:02}-{i:04}-archive.dat"), false);
+            entry.account = if num % 2 == 0 { "A" } else { "B" }.into();
+            entry.remote = format!("object-{num}-{i}");
+            entry.size = (i + 1) * 1024;
+            db::save(&tx, &entry)?;
+        }
+        tx.commit()?;
+    }
+    eprintln!("Wrote 1,000,000 names in {:?}", started.elapsed());
+    let query = |s: &str| p.search(s, 250, &std::sync::atomic::AtomicBool::new(false));
+    let started = Instant::now();
+    assert_eq!(query("99-9999-archive")?.len(), 1);
+    eprintln!("Cold name index and query {:?}", started.elapsed());
+    let mut timings = vec![];
+    for i in 0..25 {
+        let word = format!("{:02}-{:04}-archive", i * 3, i * 384);
+        let start = Instant::now();
+        let hits = query(&word)?;
+        timings.push(start.elapsed());
+        assert_eq!(hits.len(), 1);
+    }
+    timings.sort_unstable();
+    let started = Instant::now();
+    assert_eq!(p.list("/group-86")?.len(), 10000);
+    let listing = started.elapsed();
+    let root = PathBuf::from(format!("{}:\\", p.cfg.letter));
+    ensure!(!root.exists(), "test letter busy");
+    let mut host = volume::mount(p.clone())?;
+    let started = Instant::now();
+    let mut rows = fs::read_dir(root.join("group-85"))?;
+    rows.next().context("empty directory")??;
+    let first = started.elapsed();
+    assert_eq!(rows.collect::<std::io::Result<Vec<_>>>()?.len(), 9999);
+    let all = started.elapsed();
+    let mut memory = PROCESS_MEMORY_COUNTERS::default();
+    // SAFETY: the pseudo-handle refers to this test process and the counter buffer is writable.
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut memory,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+    };
+    ensure!(ok != 0, "could not measure process");
+    eprintln!(
+        "Warm 25 samples p50 {:?}, p95 {:?}, max {:?}. 10k SQLite {:?}, WinFsp first {:?}, all {:?}. Working set {} MiB, peak {} MiB",
+        timings[12],
+        timings[23],
+        timings[24],
+        listing,
+        first,
+        all,
+        memory.WorkingSetSize >> 20,
+        memory.PeakWorkingSetSize >> 20
+    );
+    host.stop();
+    host.unmount();
+    Ok(())
+}
+
+#[test]
+fn lost_success_response_after_restart_reuses_the_committed_object() -> Result<()> {
+    use crate::provider::Drive;
+    let (tmp, d, p) = members(2)?;
+    let n = p.create("/ack.bin", false)?;
+    p.write(&n.id, 0, b"commit once", false, false)?;
+    p.flush(&n.id)?;
+    d.fault("A", "after-commit")?;
+    assert!(p.process(&n.id).is_err());
+    let remote = d
+        .files("A", "", "trashed=false")?
+        .rows
+        .into_iter()
+        .find(|o| o.property("node") == n.id)
+        .unwrap();
+    let cfg = p.cfg.clone();
+    drop(p);
+    let p = Engine::open(tmp.path(), cfg, d.clone())?;
+    p.sync_account("A", false)?;
+    assert_eq!(p.stat(&n.path)?.state, "retry");
+    p.retry(&n.id)?;
+    p.process(&n.id)?;
+    let final_file = p.get(&n.id)?;
+    assert_eq!(final_file.remote, remote.id);
+    assert_eq!(final_file.version, remote.version);
+    assert_eq!(final_file.state, "clean");
+    assert_eq!(
+        d.files("A", "", "trashed=false")?
+            .rows
+            .into_iter()
+            .filter(|o| o.name == "ack.bin")
+            .count(),
+        1
+    );
+    assert_eq!(db::account(&p.db.lock(), "A")?.reserved, 0);
+    Ok(())
+}
+
+#[test]
+fn resumable_migration_does_not_trash_a_changed_source() -> Result<()> {
+    use crate::provider::Drive;
+    let (_tmp, d, p) = members(2)?;
+    let n = put(&p, "/important", b"original content")?;
+    p.migrate(&n.id, "B", true)?;
+    d.fault("B", "after-commit")?;
+    assert!(p.process(&n.id).is_err());
+    let mut old = d.stat("A", &n.remote)?.unwrap();
+    old.name = "newer content on A".into();
+    let newer = d.external("A", old)?;
+    p.retry(&n.id)?;
+    assert!(p.process(&n.id).is_err());
+    let source = d.stat("A", &n.remote)?.unwrap();
+    assert_eq!(source.version, newer.version);
+    assert!(!source.trashed);
+    assert_eq!(p.get(&n.id)?.state, "conflict");
+    Ok(())
+}
+
+#[test]
+fn read_only_policy_survives_an_outage_and_new_writes_use_other_members() -> Result<()> {
+    let (_tmp, d, p) = members(2)?;
+    let n = put(&p, "/old", b"existed")?;
+    p.account_status("A", "readonly", "")?;
+    d.fault("A", "remote: unavailable")?;
+    assert!(p.sync_account("A", false).is_err());
+    d.fault("A", "")?;
+    p.sync_account("A", false)?;
+    assert_eq!(db::account(&p.db.lock(), "A")?.mode(), "readonly");
+    assert!(p.write(&n.id, 0, b"bad", false, false).is_err());
+    assert!(p.rename(&n.id, "/new", false).is_err());
+    assert!(p.delete(&n.id).is_err());
+    let m = put(&p, "/new", b"new content")?;
+    assert_eq!(m.account, "B");
+    p.account_status("B", "paused", "")?;
+    assert!(p.create("/nowhere", false).is_err());
+    p.account_status("A", "ready", "")?;
+    p.write(&n.id, 0, b"ok", false, false)?;
+    Ok(())
+}
+
+#[test]
+fn import_can_be_read_pending_and_never_modifies_a_changed_external_source() -> Result<()> {
+    let (tmp, _d, p) = members(2)?;
+    let path = tmp.path().join("input");
+    fs::write(&path, b"bytes")?;
+    let n = p.import(&path, "/new")?;
+    let mut data = [0; 4];
+    assert_eq!(p.read(&n.id, 1, &mut data)?, 4);
+    assert_eq!(&data, b"ytes");
+    assert!(p.write(&n.id, 0, b"mine", false, false).is_err());
+    fs::write(&path, b"other")?;
+    assert!(p.process(&n.id).is_err());
+    assert_eq!(p.get(&n.id)?.state, "conflict");
+    assert_eq!(fs::read(path)?, b"other");
+    Ok(())
+}
+#[test]
+fn pin_failure_rolls_back_and_changed_remote_bytes_are_not_cached() -> Result<()> {
+    use crate::provider::Drive;
+    let (_tmp, d, p) = members(2)?;
+    let n = put(&p, "/uncached", b"do not mix versions")?;
+    p.release(&n.id)?;
+    p.online.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(p.pin(&n.id, true).is_err());
+    assert!(!p.get(&n.id)?.pinned);
+    p.online.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut o = d.stat("A", &n.remote)?.unwrap();
+    o.name = "renamed".into();
+    d.external("A", o)?;
+    let mut data = [0; 4];
+    assert!(p.read(&n.id, 0, &mut data).is_err());
+    assert_eq!(p.cache_bytes(&n)?, 0);
+    p.sync_account("A", false)?;
+    p.read(&n.id, 0, &mut data)?;
+    assert_eq!(&data, b"do n");
+    Ok(())
+}
+
+#[test]
+fn scoped_queries_and_directory_badges_do_not_hydrate_content() -> Result<()> {
+    use serde_json::json;
+    let (_tmp, _d, p) = members(2)?;
+    let dir = p.create("/A", true)?;
+    p.process(&dir.id)?;
+    put(&p, "/report.txt", b"outside")?;
+    let n = put(&p, "/A/Report.TXT", b"inside")?;
+    p.release(&n.id)?;
+    let a = std::sync::atomic::AtomicBool::new(false);
+    let hits = p.search_under("report ext:txt", 10, Some("/a"), true, &a)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, n.id);
+    assert_eq!(p.cache_bytes(&n)?, 0);
+    p.create("/A/Pending.txt", false)?;
+    let rows = p.dispatch("directory.states", &json!({"path":"/a"}), &a)?;
+    assert_eq!(rows, json!([{"name":"Pending.txt","state":"dirty"}]));
     Ok(())
 }

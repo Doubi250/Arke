@@ -27,6 +27,8 @@ pub fn open(file: &Path) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS by_parent ON nodes(parent,deleted,name);
         CREATE INDEX IF NOT EXISTS by_remote ON nodes(account,remote) WHERE remote!='';
         CREATE INDEX IF NOT EXISTS tasks ON nodes(state,updated);
+        CREATE INDEX IF NOT EXISTS cloud_states ON nodes(parent) WHERE deleted=0 AND state!='clean';
+        CREATE INDEX IF NOT EXISTS by_shared_id ON nodes(remote,account) WHERE remote!='' AND deleted=0;
         CREATE TABLE IF NOT EXISTS revisions(id INTEGER PRIMARY KEY,val INTEGER);
         INSERT OR IGNORE INTO revisions VALUES(1,0);
         CREATE TABLE IF NOT EXISTS changed(row INTEGER PRIMARY KEY,rev INTEGER NOT NULL);
@@ -50,6 +52,7 @@ pub fn open(file: &Path) -> Result<Connection> {
             bytes INTEGER NOT NULL,touched INTEGER NOT NULL,PRIMARY KEY(node,version,part));
         CREATE INDEX IF NOT EXISTS block_lru ON blocks(touched);
         CREATE TABLE IF NOT EXISTS ops(seq INTEGER PRIMARY KEY AUTOINCREMENT,ts INTEGER,node TEXT,op TEXT,detail TEXT);
+        CREATE INDEX IF NOT EXISTS op_history ON ops(node,op,seq);
         CREATE TABLE IF NOT EXISTS tickets(node TEXT PRIMARY KEY,task TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY,node TEXT NOT NULL,created INTEGER,sha256 TEXT NOT NULL);
         PRAGMA user_version=1;
@@ -99,6 +102,53 @@ pub fn account(c: &Connection, alias: &str) -> Result<Account> {
         .into_iter()
         .find(|a| a.alias.eq_ignore_ascii_case(alias))
         .context("account not registered")
+}
+/// A paused or read-only owner remains protected while cached data is offline.
+pub fn writable(c: &Connection, n: &Node) -> Result<()> {
+    n.writeable()?;
+    ensure!(
+        !matches!(
+            n.state.as_str(),
+            "conflict" | "migrate" | "import" | "restore"
+        ),
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+    );
+    if matches!(n.state.as_str(), "retry" | "blocked") {
+        let special: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tickets WHERE node=?)",
+            [&n.id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !special,
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        );
+    }
+    if n.dir {
+        for (alias, _) in bindings(c, &n.id)? {
+            ensure!(
+                account(c, &alias)?.changes_allowed(),
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+            );
+        }
+    } else if !n.remote.is_empty() {
+        ensure!(
+            account(c, &n.account)?.changes_allowed(),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        );
+    }
+    Ok(())
+}
+pub fn import_source(c: &Connection, id: &str) -> Result<Option<std::path::PathBuf>> {
+    let path: Option<String> = c
+        .query_row(
+            "SELECT json_extract(task,'$.source') FROM tickets WHERE node=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(path.map(std::path::PathBuf::from))
 }
 pub fn put_account(c: &Connection, a: &Account) -> Result<()> {
     c.execute("INSERT INTO accounts(alias,sub,data) VALUES(?,?,?) ON CONFLICT(alias) DO UPDATE SET data=excluded.data WHERE accounts.sub=excluded.sub",

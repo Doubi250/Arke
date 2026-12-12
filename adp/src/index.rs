@@ -41,6 +41,10 @@ impl Engine {
     }
     pub fn register(&self, alias: &str, subject: &str, primary: bool) -> Result<()> {
         self.check_member(alias, subject)?;
+        self.drive.verify_member(alias, subject)?;
+        let existing = db::accounts(&self.db.lock())?
+            .into_iter()
+            .find(|a| a.alias == alias);
         let quota = self.drive.quota(alias)?;
         let mut page = String::new();
         let mut roots = vec![];
@@ -69,6 +73,10 @@ impl Engine {
             ensure!(o.writable(), "the managed root is not writable");
             o
         } else {
+            ensure!(
+                existing.is_none(),
+                "original managed root is missing, restore it before signing in again"
+            );
             let t = Target {
                 alias: alias.into(),
                 id: self.drive.generate(alias)?,
@@ -93,6 +101,7 @@ impl Engine {
             sub: subject.into(),
             root: root.id.clone(),
             primary: primary || all.is_empty() || prev.is_some_and(|a| a.primary),
+            policy: prev.map(|a| a.policy.clone()).unwrap_or_default(),
             status: "ready".into(),
             capacity: quota.capacity,
             used: quota.used,
@@ -124,8 +133,15 @@ impl Engine {
     pub fn account_status(&self, alias: &str, status: &str, message: &str) -> Result<()> {
         let c = self.db.lock();
         let mut a = db::account(&c, alias)?;
-        a.status = status.to_string();
-        a.message = message.to_string();
+        if matches!(status, "paused" | "readonly" | "draining") {
+            a.policy = status.into();
+        } else {
+            if status == "ready" {
+                a.policy.clear();
+            }
+            a.status = status.into();
+            a.message = message.into();
+        }
         db::put_account(&c, &a)
     }
     pub fn quota(&self, alias: &str) -> Result<()> {
@@ -135,7 +151,7 @@ impl Engine {
         a.used = q.used;
         a.capacity = q.capacity;
         a.checked = now();
-        if a.active() && !matches!(a.status.as_str(), "draining" | "readonly") {
+        if a.active() {
             a.status = if a.available() == 0 {
                 "full"
             } else if a.available() < a.capacity / 20 {

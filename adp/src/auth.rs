@@ -59,6 +59,8 @@ pub struct Auth {
     home: PathBuf,
     http: Client,
     tokens: Mutex<HashMap<String, Arc<Mutex<Bearer>>>>,
+    #[cfg(test)]
+    pub(crate) fixture: Option<String>,
 }
 impl Auth {
     pub fn new(home: &Path, http: Client) -> Self {
@@ -66,6 +68,8 @@ impl Auth {
             home: home.join("auth"),
             http,
             tokens: Mutex::default(),
+            #[cfg(test)]
+            fixture: None,
         }
     }
     fn path(&self, alias: &str) -> PathBuf {
@@ -100,7 +104,13 @@ impl Auth {
     }
     fn exchange(&self, form: &[(&str, &str)]) -> Result<Grant> {
         let c = self.info()?;
-        let r = self.http.post(TOKEN);
+        let endpoint = TOKEN.to_owned();
+        #[cfg(test)]
+        let endpoint = self
+            .fixture
+            .as_ref()
+            .map_or(endpoint, |base| format!("{base}/token"));
+        let r = self.http.post(endpoint);
         let mut all = form.to_vec();
         all.extend([
             ("client_id", c.client_id.as_str()),
@@ -201,9 +211,15 @@ impl Auth {
     }
     fn identify(&self, token: &str) -> Result<String> {
         // Use Google's authenticated OIDC UserInfo endpoint, not local decoding of an unsigned claim.
+        let endpoint = "https://openidconnect.googleapis.com/v1/userinfo".to_owned();
+        #[cfg(test)]
+        let endpoint = self
+            .fixture
+            .as_ref()
+            .map_or(endpoint, |base| format!("{base}/userinfo"));
         let user: User = self
             .http
-            .get("https://openidconnect.googleapis.com/v1/userinfo")
+            .get(endpoint)
             .bearer_auth(token)
             .send()?
             .error_for_status()?
@@ -218,6 +234,13 @@ impl Auth {
             &crypt(&serde_json::to_vec(&Stored { sub, refresh_token })?, true)?,
         )?;
         self.tokens.lock().remove(alias);
+        Ok(())
+    }
+    pub fn verify_member(&self, alias: &str, subject: &str) -> Result<()> {
+        let stored: Stored = serde_json::from_slice(&crypt(&fs::read(self.path(alias))?, false)?)?;
+        ensure!(stored.sub == subject, "auth: unexpected account identity");
+        self.invalidate(alias);
+        self.token(alias)?;
         Ok(())
     }
     pub fn invalidate(&self, alias: &str) {

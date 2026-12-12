@@ -34,7 +34,7 @@ pub fn init(home: &Path, cfg: &Config) -> Result<()> {
     )
 }
 pub fn identity(a: &Account) -> Value {
-    json!({"alias":a.alias,"primary":a.primary,"status":a.status,"capacity":a.capacity,"used":a.used,
+    json!({"alias":a.alias,"primary":a.primary,"status":a.mode(),"health":a.status,"policy":a.policy,"capacity":a.capacity,"used":a.used,
         "reserved":a.reserved,"available":a.available(),"checked":a.checked,"message":a.message})
 }
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -180,6 +180,7 @@ impl Engine {
         };
         let alias = || string(args, "alias");
         let ok = json!({"ok":true});
+        let limit = args["limit"].as_u64().unwrap_or(2000).clamp(1, 5000) as i64;
         match method {
             "pool.status" | "pool.usage" => self.summary(),
             "doctor" => self.doctor(),
@@ -236,6 +237,20 @@ impl Engine {
             "directory.bind" => {
                 self.bind_folder(string(args, "path")?, alias()?)?;
                 Ok(ok)
+            }
+            "directory.states" => {
+                let path = self.cfg.path(string(args, "path")?)?;
+                let dirty: Vec<Node> = db::many(
+                    &self.db.lock(),
+                    "SELECT data FROM nodes WHERE parent=? AND deleted=0 AND state!='clean'",
+                    [lower(&path)],
+                )?;
+                Ok(Value::Array(
+                    dirty
+                        .into_iter()
+                        .map(|n| json!({"state":n.state,"name":n.path.rsplit('/').next()}))
+                        .collect(),
+                ))
             }
             "directory.list" => self.list_values(&self.list(string(args, "path")?)?),
             "file.status" => {
@@ -327,12 +342,21 @@ impl Engine {
                 let n = pick()?;
                 self.drive.revisions(&n.account, &n.remote)
             }
-            "search.query" => Ok(json!(self.search(
+            "search.query" => Ok(json!(self.search_under(
                 string(args, "query")?,
                 args["limit"].as_u64().unwrap_or(200) as usize,
+                args["root"].as_str(),
+                args["hidden"] != false,
                 cancel
             )?)),
-            "transfer.list" => self.list_values(&self.pending()?),
+            "transfer.list" => {
+                let list: Vec<Node> = db::many(
+                    &self.db.lock(),
+                    "SELECT data FROM nodes WHERE state NOT IN ('clean','trashed','removed','replaced') ORDER BY updated LIMIT ?",
+                    [limit],
+                )?;
+                self.list_values(&list)
+            }
             "transfer.retry" => {
                 if args["failed"] == true {
                     for n in self
@@ -350,8 +374,8 @@ impl Engine {
             "trash.list" => {
                 let list: Vec<Node> = db::many(
                     &self.db.lock(),
-                    "SELECT data FROM nodes WHERE state IN ('trashed','delete') ORDER BY updated DESC LIMIT 2000",
-                    [],
+                    "SELECT data FROM nodes WHERE state IN ('trashed','delete') ORDER BY updated DESC LIMIT ?",
+                    [limit],
                 )?;
                 self.list_values(&list)
             }
@@ -375,8 +399,8 @@ impl Engine {
             "snapshot.list" => {
                 let list: Vec<Node> = db::many(
                     &self.db.lock(),
-                    "SELECT data FROM nodes JOIN snapshots ON node=nodes.id WHERE deleted=0 ORDER BY created DESC",
-                    [],
+                    "SELECT data FROM nodes JOIN snapshots ON node=nodes.id WHERE deleted=0 ORDER BY created DESC LIMIT ?",
+                    [limit],
                 )?;
                 self.list_values(&list)
             }

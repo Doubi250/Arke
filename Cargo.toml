@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/adp-client",
     "crates/core",
     "crates/formats",
     "crates/app",
@@ -25,6 +26,7 @@ license = "AGPL-3.0-only"
 publish = false
 
 [workspace.dependencies]
+arke-adp-client = { path = "crates/adp-client" }
 arke-core = { path = "crates/core" }
 arke-formats = { path = "crates/formats" }
 arke-indexd = { path = "crates/indexd" }

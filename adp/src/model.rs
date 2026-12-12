@@ -58,12 +58,7 @@ impl Default for Config {
     }
 }
 pub fn data_home() -> PathBuf {
-    std::env::var_os("ADP_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"))
-                .join("ArkeDrivePool")
-        })
+    arke_adp_client::home().expect("LOCALAPPDATA")
 }
 impl Config {
     pub fn validate(&self) -> Result<()> {
@@ -198,6 +193,9 @@ pub struct Account {
     pub sub: String,
     pub root: String,
     pub primary: bool,
+    /// Independent of transient health, so a network error can never undo a read-only setting.
+    #[serde(default)]
+    pub policy: String,
     pub status: String,
     pub capacity: u64,
     pub used: u64,
@@ -217,10 +215,21 @@ impl Account {
             .saturating_sub(self.reserve())
     }
     pub fn writable(&self) -> bool {
-        matches!(self.status.as_str(), "ready" | "low")
+        self.policy.is_empty() && matches!(self.status.as_str(), "ready" | "low")
     }
     pub fn active(&self) -> bool {
-        !matches!(self.status.as_str(), "paused" | "auth" | "disabled")
+        self.policy != "paused" && !matches!(self.status.as_str(), "paused" | "auth" | "disabled")
+    }
+    pub fn changes_allowed(&self) -> bool {
+        !matches!(self.policy.as_str(), "paused" | "readonly")
+            && !matches!(self.status.as_str(), "paused" | "readonly" | "disabled")
+    }
+    pub fn mode(&self) -> &str {
+        if self.policy.is_empty() || self.status == "auth" {
+            &self.status
+        } else {
+            &self.policy
+        }
     }
     pub fn eligible(&self) -> bool {
         self.writable() && self.checked > now() - 1_800_000
@@ -391,6 +400,7 @@ mod tests {
                 sub: alias.into(),
                 root: String::new(),
                 primary,
+                policy: String::new(),
                 status: "ready".into(),
                 capacity: capacity * GIB,
                 used: 0,

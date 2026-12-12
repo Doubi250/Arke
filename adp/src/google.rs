@@ -39,6 +39,10 @@ fn id(s: &str) -> Result<&str> {
 }
 fn allowed(url: &str, media: bool) -> Result<Url> {
     let u = Url::parse(url)?;
+    ensure!(
+        u.username().is_empty() && u.password().is_none() && u.port().is_none(),
+        "unexpected service authority"
+    );
     let domain = u.domain().context("invalid service URL")?;
     ensure!(
         u.scheme() == "https"
@@ -152,6 +156,15 @@ impl Google {
         };
         Ok((req.query(&[("fields", FIELDS)]), value))
     }
+    fn session_url(&self, url: &str) -> Result<Url> {
+        #[cfg(test)]
+        if self.media.starts_with("http://127.0.0.1:")
+            && Url::parse(&self.media)?.origin() == Url::parse(url)?.origin()
+        {
+            return Ok(Url::parse(url)?);
+        }
+        allowed(url, true)
+    }
     fn resume(
         &self,
         a: &str,
@@ -161,7 +174,7 @@ impl Google {
         probe: bool,
         progress: &Progress,
     ) -> Result<Remote> {
-        let u = allowed(session, true)?;
+        let u = self.session_url(session)?;
         let mut f = File::open(source)?;
         let size = f.metadata()?.len();
         if probe {
@@ -215,6 +228,9 @@ impl Google {
     }
 }
 impl Drive for Google {
+    fn verify_member(&self, alias: &str, subject: &str) -> Result<()> {
+        self.auth.verify_member(alias, subject)
+    }
     fn quota(&self, a: &str) -> Result<Quota> {
         let v = self.json(
             a,
@@ -411,7 +427,7 @@ impl Drive for Google {
             .get(header::LOCATION)
             .context("missing resumable Location")?
             .to_str()?;
-        allowed(session, true)?;
+        self.session_url(session)?;
         progress(session, 0)?;
         self.resume(a, session, path, 0, false, progress)
     }
@@ -496,3 +512,6 @@ impl Drive for Google {
         Ok(serde_json::from_value(self.json(a, req)?)?)
     }
 }
+
+#[cfg(test)]
+mod contract;

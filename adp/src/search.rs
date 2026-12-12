@@ -31,7 +31,7 @@ pub struct Hit {
 }
 #[derive(Default)]
 struct Filter {
-    words: Vec<String>,
+    words: Vec<memchr::memmem::Finder<'static>>,
     extension: String,
     account: String,
     offline: bool,
@@ -71,13 +71,15 @@ impl Filter {
             match key {
                 "cloud" => {
                     if !value.is_empty() {
-                        f.words.push(value.into())
+                        f.words
+                            .push(memchr::memmem::Finder::new(value).into_owned())
                     }
                 }
                 "pool" => {
                     f.pool = true;
                     if !value.is_empty() {
-                        f.words.push(value.into());
+                        f.words
+                            .push(memchr::memmem::Finder::new(value).into_owned());
                     }
                 }
                 "ext" => f.extension = value.trim_start_matches('.').into(),
@@ -113,7 +115,9 @@ impl Filter {
                         .timestamp()
                         .as_millisecond();
                 }
-                _ => f.words.push(term.trim_matches('"').into()),
+                _ => f
+                    .words
+                    .push(memchr::memmem::Finder::new(term.trim_matches('"')).into_owned()),
             }
         }
         Ok(f)
@@ -121,8 +125,8 @@ impl Filter {
     fn score(&self, name: &str) -> Option<u32> {
         let mut score = 100;
         for w in &self.words {
-            let pos = name.find(w)?;
-            score += if name == w {
+            let pos = w.find(name.as_bytes())?;
+            score += if name.len() == w.needle().len() {
                 900
             } else if pos == 0 {
                 500
@@ -188,6 +192,23 @@ impl Names {
 }
 impl Engine {
     pub fn search(&self, q: &str, limit: usize, cancel: &AtomicBool) -> Result<Vec<Hit>> {
+        self.search_under(q, limit, None, true, cancel)
+    }
+    pub fn search_under(
+        &self,
+        q: &str,
+        limit: usize,
+        root: Option<&str>,
+        hidden: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Hit>> {
+        let prefix = root
+            .map(|path| {
+                self.cfg
+                    .path(path)
+                    .map(|p| format!("{}/", lower(p.trim_end_matches('/'))))
+            })
+            .transpose()?;
         ensure!((1..=5000).contains(&limit), "limit must be in 1..=5000");
         let f = Filter::parse(q)?;
         let mut content = HashSet::new();
@@ -235,7 +256,11 @@ impl Engine {
                 let mut result = stmt.query([row])?;
                 let Some(raw) = result.next()? else { continue };
                 let n: Node = serde_json::from_str(raw.get_ref(0)?.as_str()?)?;
-                if !f.matches(&n)
+                if prefix
+                    .as_ref()
+                    .is_some_and(|p| !lower(&n.path).starts_with(p))
+                    || (!hidden && n.attr & 2 != 0)
+                    || !f.matches(&n)
                     || !f.content.is_empty()
                         && !content.contains(&(n.account.clone(), n.remote.clone()))
                 {

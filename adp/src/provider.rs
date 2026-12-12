@@ -65,6 +65,9 @@ impl Target {
 }
 pub type Progress<'a> = dyn Fn(&str, u64) -> Result<()> + Send + Sync + 'a;
 pub trait Drive: Send + Sync {
+    fn verify_member(&self, _alias: &str, _subject: &str) -> Result<()> {
+        Ok(())
+    }
     fn quota(&self, a: &str) -> Result<Quota>;
     fn generate(&self, a: &str) -> Result<String>;
     fn start(&self, a: &str) -> Result<String>;
@@ -145,6 +148,7 @@ impl Lab {
             })
             .optional()?
             && !s.is_empty()
+            && s != "after-commit"
         {
             bail!("{s}")
         }
@@ -225,6 +229,9 @@ impl Drive for Lab {
             "SELECT meta FROM events WHERE seq IN (SELECT MAX(seq) FROM events WHERE a=? GROUP BY id) ORDER BY seq",
             [a],
         )?;
+        if q.starts_with("trashed=false") {
+            rows.retain(|o| !o.trashed);
+        }
         if !q.is_empty() && !q.starts_with("trashed=") {
             rows.retain(|o| lower(&o.name).contains(&lower(q)))
         }
@@ -314,6 +321,13 @@ impl Drive for Lab {
         o.name = t.name.clone();
         o.parents = vec![t.parent.clone()];
         let v = self.store(&t.alias, o, body)?;
+        if self.db.lock().execute(
+            "DELETE FROM faults WHERE a=? AND msg='after-commit'",
+            [&t.alias],
+        )? > 0
+        {
+            bail!("remote: simulated lost upload acknowledgement")
+        }
         progress("", v.size())?;
         Ok(v)
     }

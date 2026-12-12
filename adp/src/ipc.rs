@@ -4,12 +4,10 @@ use crate::{
     model::*,
     security,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    fs::{self, OpenOptions},
-    io::{Read, Write},
-    os::windows::fs::OpenOptionsExt,
+    fs,
     path::Path,
     sync::{
         Arc,
@@ -24,42 +22,15 @@ use tokio::{
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 const MAX: u32 = 16 * 1024 * 1024;
 
-fn endpoint(home: &Path) -> Result<String> {
-    let data: Value = serde_json::from_slice(
-        &fs::read(home.join("runtime.json")).context("ADP is not running; use adp mount")?,
-    )?;
-    let pipe = data["pipe"].as_str().context("missing endpoint")?;
-    ensure!(
-        pipe.strip_prefix(r"\\.\pipe\arke-adp-")
-            .is_some_and(|v| uuid::Uuid::parse_str(v).is_ok()),
-        "invalid ADP endpoint"
-    );
-    Ok(pipe.into())
-}
 pub fn call(home: &Path, method: &str, args: &Value) -> Result<Value> {
-    let pipe = endpoint(home)?;
-    let mut channel = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .security_qos_flags(0x10000)
-        .open(&pipe)?;
-    let id = uuid();
-    let request = serde_json::to_vec(&json!({"v":1,"method":method,"id":id,"params":args}))?;
-    ensure!(request.len() <= MAX as usize, "request too large");
-    channel.write_all(&(request.len() as u32).to_le_bytes())?;
-    channel.write_all(&request)?;
-    let mut length = [0; 4];
-    channel.read_exact(&mut length)?;
-    let len = u32::from_le_bytes(length);
-    ensure!(len <= MAX, "reply too large");
-    let mut buf = vec![0; len as usize];
-    channel.read_exact(&mut buf)?;
-    let mut v: Value = serde_json::from_slice(&buf)?;
-    ensure!(v["v"] == 1 && v["id"] == id, "invalid reply");
-    if let Some(s) = v["error"].as_str() {
-        bail!("{s}")
-    }
-    Ok(v["result"].take())
+    let session = arke_adp_client::runtime(home).context("ADP is not running. Use adp mount")?;
+    Ok(arke_adp_client::call(
+        &session,
+        method,
+        args,
+        &AtomicBool::new(false),
+        Duration::from_secs(86400),
+    )?)
 }
 fn create(pipe: &str, first: bool) -> Result<NamedPipeServer> {
     let mut sd = security::descriptor()?;

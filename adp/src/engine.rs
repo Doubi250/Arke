@@ -160,6 +160,14 @@ impl Engine {
         db::list(&c, &n.path)
     }
     pub fn create(&self, input: &str, dir: bool) -> Result<Node> {
+        self.create_with(input, dir, None)
+    }
+    pub(crate) fn create_with(
+        &self,
+        input: &str,
+        dir: bool,
+        import: Option<(&Path, u64, &str)>,
+    ) -> Result<Node> {
         let path = self.cfg.path(input)?;
         ensure!(
             !source(&path) && path != "/",
@@ -175,18 +183,28 @@ impl Engine {
         ensure!(par.dir, io(ErrorKind::NotADirectory));
         ensure!(!par.readonly, io(ErrorKind::PermissionDenied));
         let mut n = Node::new(&child(&par.path, leaf(&path)), dir);
-        n.account = par.account;
-        if n.account.is_empty() {
-            n.account = db::accounts(&tx)?
-                .into_iter()
-                .find(|a| a.primary)
-                .context("add an account before writing")?
-                .alias;
-        }
+        n.account = db::accounts(&tx)?
+            .into_iter()
+            .filter(|a| a.policy.is_empty())
+            .max_by_key(|a| (a.alias == par.account, a.primary, a.available()))
+            .context("add or enable a writable account before writing")?
+            .alias;
         n.pinned = par.pinned;
-        n.mark(if dir { "mkdir" } else { "dirty" });
-        if !dir {
-            File::create_new(self.dirty(&n.id))?.sync_all()?;
+        if let Some((source, size, digest)) = import {
+            n.mark("import");
+            n.size = size;
+            tx.execute(
+                "INSERT INTO tickets VALUES(?,?)",
+                params![
+                    n.id,
+                    serde_json::json!({"source":source,"hash":digest}).to_string()
+                ],
+            )?;
+        } else {
+            n.mark(if dir { "mkdir" } else { "dirty" });
+            if !dir {
+                File::create_new(self.dirty(&n.id))?.sync_all()?;
+            }
         }
         db::save(&tx, &n)?;
         db::record(&tx, &n.id, "create", "")?;
@@ -196,7 +214,7 @@ impl Engine {
     pub fn confirm_delete(&self, id: &str) -> Result<()> {
         let c = self.db.lock();
         let n = db::node(&c, id)?;
-        n.writeable()?;
+        db::writable(&c, &n)?;
         ensure!(
             !n.dir || db::list(&c, &n.path)?.is_empty(),
             std::io::Error::from_raw_os_error(145)
@@ -238,7 +256,7 @@ impl Engine {
         let c = self.db.lock();
         let tx = c.unchecked_transaction()?;
         let mut n = db::node(&tx, id)?;
-        n.writeable()?;
+        db::writable(&tx, &n)?;
         let par = db::resolve(&tx, parent(&path))?;
         ensure!(par.dir && !par.readonly, io(ErrorKind::PermissionDenied));
         let dest = child(&par.path, leaf(&path));
@@ -257,7 +275,7 @@ impl Engine {
             && target.id != n.id
         {
             ensure!(replace, io(ErrorKind::AlreadyExists));
-            target.writeable()?;
+            db::writable(&tx, &target)?;
             ensure!(!target.dir && !n.dir, io(ErrorKind::PermissionDenied));
             ensure!(
                 !busy.contains(&target.id),
@@ -303,7 +321,7 @@ impl Engine {
     pub fn basic(&self, id: &str, attributes: u32, creation: i64, modified: i64) -> Result<Node> {
         let c = self.db.lock();
         let mut n = db::node(&c, id)?;
-        n.writeable()?;
+        db::writable(&c, &n)?;
         if attributes != u32::MAX {
             n.attr = attributes & (1 | 2 | 4 | 32 | 256 | 8192);
         }
@@ -318,11 +336,7 @@ impl Engine {
     }
     fn stage(&self, n: &Node, truncate: bool) -> Result<File> {
         ensure!(!n.dir, io(ErrorKind::IsADirectory));
-        n.writeable()?;
-        ensure!(
-            n.state != "conflict" && n.state != "migrate",
-            io(ErrorKind::PermissionDenied)
-        );
+        db::writable(&self.db.lock(), n)?;
         let path = self.dirty(&n.id);
         if !path.exists() || matches!(n.state.as_str(), "clean" | "rename") {
             let mut temp = tempfile::NamedTempFile::new_in(self.cfg.cache.join("dirty"))?;
@@ -379,7 +393,6 @@ impl Engine {
     pub fn truncate(&self, id: &str, size: u64) -> Result<Node> {
         let _guard = self.writes[bucket(id)].lock();
         let n = self.get(id)?;
-        n.writeable()?;
         self.space(size.saturating_sub(n.size))?;
         let f = self.stage(&n, size == 0)?;
         f.set_len(size)?;
@@ -435,6 +448,18 @@ impl Engine {
             let mut f = File::open(self.dirty(id))?;
             f.seek(SeekFrom::Start(offset))?;
             f.read_exact(&mut out[..size])?;
+            return Ok(size);
+        }
+        if n.remote.is_empty()
+            && let Some(path) = db::import_source(&self.db.lock(), id)?
+        {
+            let mut file = File::open(path)?;
+            ensure!(
+                file.metadata()?.len() == n.size,
+                "import source size changed"
+            );
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut out[..size])?;
             return Ok(size);
         }
         self.read_cached(&n, offset, &mut out[..size])?;

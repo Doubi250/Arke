@@ -9,53 +9,70 @@ use rusqlite::params;
 use std::{fs, io::ErrorKind, path::PathBuf};
 
 impl Engine {
-    fn block(&self, n: &Node, part: u64) -> Result<Vec<u8>> {
+    /// Resolve only the requested slice on a hit. Sequential Win32 reads often ask for
+    /// 64 KiB at a time, so reading the entire 8 MiB block on every call is expensive.
+    fn block(&self, n: &Node, part: u64, skip: u64, out: &mut [u8]) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
         let _single = self.blocks[(bucket(&n.id) + part as usize) % 127].lock();
         let path = self.cache_file(n, part);
         let begin = part * BLOCK;
         let count = BLOCK.min(n.size.saturating_sub(begin));
-        let bytes = match fs::read(&path) {
-            Ok(data) if data.len() == count as usize => data,
-            Ok(_) => {
-                fs::remove_file(&path)?;
-                Vec::new()
+        let hit = match fs::File::open(&path) {
+            Ok(mut f) if f.metadata()?.len() == count => {
+                if !out.is_empty() {
+                    f.seek(SeekFrom::Start(skip))?;
+                    f.read_exact(out)?;
+                }
+                true
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+            Ok(_) => false,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
             Err(e) => return Err(e.into()),
         };
-        let data = if !bytes.is_empty() {
-            bytes
-        } else {
+        if !hit {
             ensure!(self.online(), std::io::Error::from_raw_os_error(1231));
             let account = db::account(&self.db.lock(), &n.account)?;
             ensure!(account.active(), "account paused or needs sign-in");
             self.space(count)?;
             let data = self.drive.range(&n.account, &n.remote, begin, count)?;
             ensure!(data.len() as u64 == count, "short remote read");
-            let latest = self.get(&n.id)?;
+            // A change feed can be several minutes behind an edit in the web client.
+            // Never associate a block from a different Drive revision with this cache key.
+            let after = self
+                .drive
+                .stat(&n.account, &n.remote)?
+                .context("remote file no longer available")?;
+            let current = self.get(&n.id)?;
             ensure!(
-                !latest.deleted && latest.version == n.version,
-                "file changed during read"
+                !after.trashed
+                    && after.version == n.version
+                    && !current.deleted
+                    && current.version == n.version
+                    && current.remote == n.remote,
+                "file changed during read, refresh the folder"
             );
             persist(&path, &data)?;
-            data
-        };
-        self.db.lock().execute(
-            "INSERT OR REPLACE INTO blocks VALUES(?,?,?,?,?)",
-            params![n.id, n.version, part as i64, count as i64, now()],
-        )?;
-        Ok(data)
+            out.copy_from_slice(&data[skip as usize..skip as usize + out.len()]);
+        }
+        // Bound LRU write amplification on the hot path.
+        self.db
+            .lock()
+            .prepare_cached(
+                "INSERT INTO blocks VALUES(?,?,?,?,?)
+          ON CONFLICT(node,version,part) DO UPDATE SET touched=excluded.touched,bytes=excluded.bytes
+          WHERE touched < excluded.touched-30000 OR bytes != excluded.bytes",
+            )?
+            .execute(params![n.id, n.version, part as i64, count as i64, now()])?;
+        Ok(())
     }
     pub fn read_cached(&self, n: &Node, offset: u64, out: &mut [u8]) -> Result<()> {
         let mut copied = 0;
         while copied < out.len() {
             let pos = offset + copied as u64;
-            let data = self.block(n, pos / BLOCK)?;
-            let skip = (pos % BLOCK) as usize;
-            let count = (out.len() - copied).min(data.len().saturating_sub(skip));
-            ensure!(count > 0, "invalid cached range");
-            out[copied..copied + count].copy_from_slice(&data[skip..skip + count]);
-            copied += count;
+            let skip = pos % BLOCK;
+            let len = (out.len() - copied).min((BLOCK - skip) as usize);
+            self.block(n, pos / BLOCK, skip, &mut out[copied..copied + len])?;
+            copied += len;
         }
         Ok(())
     }
@@ -90,10 +107,23 @@ impl Engine {
             }
             tx.commit()?;
         }
-        for n in nodes {
+        for n in &nodes {
             if value && !n.dir && !n.virtual_doc() && n.state == "clean" {
                 for part in 0..n.size.div_ceil(BLOCK) {
-                    self.block(&n, part)?;
+                    if let Err(e) = self.block(n, part, 0, &mut []) {
+                        let c = self.db.lock();
+                        let tx = c.unchecked_transaction()?;
+                        for old in &nodes {
+                            if !old.pinned {
+                                let mut v = db::node(&tx, &old.id)?;
+                                v.pinned = false;
+                                db::save(&tx, &v)?;
+                                self.notify(&v.path);
+                            }
+                        }
+                        tx.commit()?;
+                        return Err(e);
+                    }
                 }
             }
             self.notify(&n.path);
@@ -134,12 +164,12 @@ impl Engine {
     }
     pub fn evict(&self, minimum: u64) -> Result<()> {
         let c = self.db.lock();
-        let total=c.query_row("SELECT COALESCE(sum(bytes),0) FROM blocks JOIN nodes ON nodes.id=blocks.node WHERE pinned=0",[],|r|r.get::<_,i64>(0))? as u64;
+        let total=c.query_row("SELECT COALESCE(sum(bytes),0) FROM blocks JOIN nodes ON nodes.id=blocks.node WHERE pinned=0 OR deleted=1 OR blocks.version != json_extract(nodes.data,'$.version')",[],|r|r.get::<_,i64>(0))? as u64;
         let mut need = minimum.max(total.saturating_sub(self.cfg.cache_max));
         if need == 0 {
             return Ok(());
         }
-        let mut stmt=c.prepare("SELECT node,version,part,bytes FROM blocks JOIN nodes ON nodes.id=blocks.node WHERE pinned=0 ORDER BY touched")?;
+        let mut stmt=c.prepare("SELECT node,version,part,bytes FROM blocks JOIN nodes ON nodes.id=blocks.node WHERE pinned=0 OR deleted=1 OR blocks.version != json_extract(nodes.data,'$.version') ORDER BY touched")?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((

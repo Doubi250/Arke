@@ -58,13 +58,31 @@ pub fn hex(data: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-fn verify(o: &Remote, size: u64, digest: &str) -> Result<()> {
-    ensure!(o.size() == size, "remote size mismatch");
+/// Drive can omit sha256Checksum. A verified migration still needs a complete digest.
+fn remote_hash(drive: &dyn Drive, account: &str, file: &Remote) -> Result<String> {
+    if !file.sha256_checksum.is_empty() {
+        return Ok(file.sha256_checksum.to_ascii_lowercase());
+    }
     ensure!(
-        o.sha256_checksum.is_empty() || o.sha256_checksum.eq_ignore_ascii_case(digest),
-        "remote checksum mismatch"
+        file.capabilities.can_download,
+        "denied: no checksum or download permission"
     );
-    Ok(())
+    let mut hash = Sha256::new();
+    for part in 0..file.size().div_ceil(BLOCK) {
+        let offset = part * BLOCK;
+        let len = BLOCK.min(file.size() - offset);
+        let data = drive.range(account, &file.id, offset, len)?;
+        ensure!(data.len() as u64 == len, "short checksum read");
+        hash.update(data);
+    }
+    let after = drive
+        .stat(account, &file.id)?
+        .context("conflict: missing checksum source")?;
+    ensure!(
+        !after.trashed && after.version == file.version,
+        "conflict: file changed during verification"
+    );
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 impl Engine {
@@ -128,7 +146,14 @@ impl Engine {
             };
             let c = self.db.lock();
             let current = db::node(&c, id)?;
-            if current.generation == n.generation {
+            if current.generation == n.generation && current.state == "clean" {
+                // Publishing the verified destination is irreversible. A failed source
+                // cleanup is reported separately, never retried as another upload.
+                let mut committed = current;
+                committed.message = format!("Destination verified. Cleanup incomplete: {msg}");
+                db::save(&c, &committed)?;
+                db::record(&c, id, "cleanup-pending", &msg)?;
+            } else if current.generation == n.generation {
                 let tx = c.unchecked_transaction()?;
                 let retry = serde_json::json!({"op":n.state,"time":now()});
                 db::record(&tx, id, "failed", &retry.to_string())?;
@@ -143,6 +168,7 @@ impl Engine {
                 }
                 tx.commit()?;
             }
+            self.notify(&n.path);
             return Err(e);
         }
         self.notify(&n.path);
@@ -268,6 +294,11 @@ impl Engine {
         } else {
             let bindings = db::bindings(&self.db.lock(), &n.id)?;
             for (a, id) in bindings {
+                let member = db::account(&self.db.lock(), &a)?;
+                ensure!(
+                    member.active() && member.changes_allowed(),
+                    "denied: account does not allow changes"
+                );
                 let par = self.physical_parent(parent(&n.path), &a)?;
                 let old = db::object(&self.db.lock(), &a, &id)?.context("folder binding lost")?;
                 if old.name == n.name() && old.parent() == par {
@@ -301,15 +332,26 @@ impl Engine {
             let c = self.db.lock();
             if let Some(mut u) = upload(&c, &n.id)? {
                 let a = db::account(&c, &u.account)?;
-                ensure!(
-                    a.active() && a.status != "readonly",
-                    "account needs attention"
-                );
+                ensure!(a.active() && a.changes_allowed(), "account needs attention");
                 if u.generation != n.generation {
+                    let consumed = if n.remote.is_empty() {
+                        0
+                    } else {
+                        db::object(&c, &u.account, &u.id)?.map_or(0, |o| o.size())
+                    };
+                    let previous: i64 =
+                        c.query_row("SELECT bytes FROM uploads WHERE node=?", [&n.id], |r| {
+                            r.get(0)
+                        })?;
+                    let charge = size.saturating_sub(consumed);
+                    ensure!(
+                        charge <= a.available().saturating_add(previous as u64),
+                        "account cannot accommodate updated file"
+                    );
                     u.session.clear();
                     c.execute(
                         "UPDATE uploads SET bytes=?,session=NULL,generation=?,done=0 WHERE node=?",
-                        params![size as i64, n.generation as i64, n.id],
+                        params![charge as i64, n.generation as i64, n.id],
                     )?;
                 }
                 return Ok(u);
@@ -342,9 +384,10 @@ impl Engine {
         };
         let needed = size.saturating_sub(old);
         ensure!(
-            (a.eligible()
-                || existing && a.status == "draining"
-                || existing && a.status == "full" && needed == 0)
+            a.changes_allowed()
+                && (a.eligible()
+                    || existing && a.policy == "draining" && a.active()
+                    || existing && a.status == "full" && needed == 0)
                 && a.available() >= needed,
             "target account unavailable or insufficient free space"
         );
@@ -454,13 +497,29 @@ impl Engine {
         } else {
             String::new()
         };
+        let migration = if n.state == "migrate" {
+            let old = self
+                .drive
+                .stat(&n.account, &n.remote)?
+                .context("conflict: migration source removed")?;
+            ensure!(
+                !old.trashed && old.version == n.version && old.size() == n.size,
+                "conflict: migration source changed"
+            );
+            Some(old)
+        } else {
+            None
+        };
         let mut recovered = None;
         if let Some(previous) = self.drive.stat(a, &u.id)? {
             if previous.property("node") == n.id
+                && previous.property("adp") == self.cfg.pool
                 && !previous.trashed
                 && previous.parent() == t.parent
                 && previous.name == t.name
-                && ((!digest.is_empty() && previous.sha256_checksum == digest)
+                && ((!digest.is_empty()
+                    && previous.size() == n.size
+                    && remote_hash(self.drive.as_ref(), a, &previous)? == digest)
                     || n.state == "rename"
                     || n.state == "migrate")
             {
@@ -490,19 +549,13 @@ impl Engine {
             Ok(())
         };
         let mut staged = None;
-        let mut expected = digest;
+        let expected = match &migration {
+            Some(source) => remote_hash(self.drive.as_ref(), &n.account, source)?,
+            None => digest,
+        };
         let obj = if let Some(o) = recovered {
             o
-        } else if n.state == "migrate" {
-            let old = self
-                .drive
-                .stat(&n.account, &n.remote)?
-                .context("conflict: migration source removed")?;
-            ensure!(
-                old.version == n.version,
-                "conflict: migration source changed"
-            );
-            expected = old.sha256_checksum;
+        } else if let Some(old) = migration {
             if self
                 .drive
                 .stat(a, &n.remote)?
@@ -517,7 +570,10 @@ impl Engine {
                 self.space(n.size)?;
                 let mut f = tempfile::NamedTempFile::new_in(self.cfg.cache.join("staging"))?;
                 self.copy_content(n, f.as_file_mut())?;
-                expected = hash_file(f.path())?;
+                ensure!(
+                    hash_file(f.path())? == expected,
+                    "conflict: migration bytes do not match source"
+                );
                 let obj = self.drive.put(&t, Some(f.path()), &u.session, &progress)?;
                 staged = Some(f);
                 obj
@@ -529,11 +585,17 @@ impl Engine {
             obj.id == t.id
                 && obj.parent() == t.parent
                 && obj.property("node") == n.id
+                && obj.property("adp") == self.cfg.pool
+                && obj.owned_by_me
+                && obj.is_app_authorized
                 && !obj.trashed,
             "conflict: unexpected upload result"
         );
         if !expected.is_empty() {
-            verify(&obj, n.size, &expected)?;
+            ensure!(
+                obj.size() == n.size && remote_hash(self.drive.as_ref(), a, &obj)? == expected,
+                "conflict: remote checksum or size mismatch"
+            );
         }
         if let Some(p) = body
             && n.state == "import"
@@ -590,12 +652,33 @@ impl Engine {
         if same && n.state == "dirty" {
             unlink(&self.dirty(&n.id))?;
         }
+        if same
+            && n.state == "import"
+            && let Some(path) = body
+            && path.parent() == Some(self.cfg.cache.join("staging").as_path())
+        {
+            let snapshot_id: Option<String> = self
+                .db
+                .lock()
+                .query_row("SELECT id FROM snapshots WHERE node=?", [&n.id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(id) = snapshot_id
+                && path.file_name() == Some(std::ffi::OsStr::new(&format!("snap-{id}.zip")))
+            {
+                unlink(path)?;
+            }
+        }
         if n.state == "migrate" && detail["trash_source"] == true {
             let source = self
                 .drive
                 .stat(&n.account, &n.remote)?
                 .context("source no longer present")?;
-            if source.version == n.version && source.capabilities.can_trash {
+            if source.version == n.version
+                && source.capabilities.can_trash
+                && db::account(&self.db.lock(), &n.account)?.changes_allowed()
+            {
                 self.drive.trash(&n.account, &n.remote, true)?;
             } else {
                 db::record(
@@ -633,6 +716,11 @@ impl Engine {
         }
         let mut version = n.version.clone();
         for (a, id) in all {
+            let member = db::account(&self.db.lock(), &a)?;
+            ensure!(
+                member.active() && member.changes_allowed(),
+                "denied: account does not allow trash changes"
+            );
             let old = self
                 .drive
                 .stat(&a, &id)?
@@ -712,7 +800,7 @@ impl Engine {
         let c = self.db.lock();
         let tx = c.unchecked_transaction()?;
         let mut n = db::node(&tx, id)?;
-        n.writeable()?;
+        db::writable(&tx, &n)?;
         ensure!(
             !n.dir && n.state == "clean" && !n.remote.is_empty(),
             "select a synced regular file"
@@ -749,22 +837,8 @@ impl Engine {
         );
         let digest = hash_file(source)?;
         let size = source.metadata()?.len();
-        let n = self.create(dest, false)?;
-        let c = self.db.lock();
-        let tx = c.unchecked_transaction()?;
-        let mut n = db::node(&tx, &n.id)?;
-        n.mark("import");
-        n.size = size;
-        tx.execute(
-            "INSERT INTO tickets VALUES(?,?)",
-            params![
-                n.id,
-                serde_json::json!({"source":source,"hash":digest}).to_string()
-            ],
-        )?;
-        db::save(&tx, &n)?;
-        tx.commit()?;
-        unlink(&self.dirty(&n.id))?;
+        let n = self.create_with(dest, false, Some((source, size, &digest)))?;
+        self.notify(&n.path);
         Ok(n)
     }
 }
