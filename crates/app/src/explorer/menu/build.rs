@@ -123,7 +123,8 @@ impl Explorer {
     pub(super) fn cloud_state(&self, targets: &[(PathBuf, bool)]) -> Option<bool> {
         if self.search.mode
             || targets.is_empty()
-            || !crate::platform::sys::cloud_files_available()
+            || (!targets.iter().all(|(p, _)| crate::adp::contains(p))
+                && !crate::platform::sys::cloud_files_available())
             || !targets.iter().all(|(p, _)| self.in_cloud(p))
         {
             return None;
@@ -252,6 +253,43 @@ impl Explorer {
         }
     }
 
+    fn add_provider_actions(
+        &self,
+        entries: &mut Vec<MenuEntry>,
+        targets: &[(PathBuf, bool)],
+        cloud: Option<bool>,
+    ) {
+        if let Some(kept) = cloud {
+            add_cloud_items(entries, kept);
+        }
+        if crate::adp::mounted() && targets.len() <= 1 {
+            let path = targets
+                .first()
+                .map(|(p, d)| (p.as_path(), *d))
+                .or_else(|| self.current_path().map(|p| (p, true)));
+            if let Some((path, dir)) = path
+                && (dir || crate::adp::contains(path))
+            {
+                let label = if crate::adp::contains(path) {
+                    "Arke Drive Pool…".to_owned()
+                } else {
+                    t!("adp.menu_snapshot").into_owned()
+                };
+                let mut command = item(label, None, MenuCommand::DrivePool);
+                if let MenuEntry::Item(row) = &mut command {
+                    row.glyph = glyph_for(MenuCommand::DrivePool);
+                }
+                let at = entries
+                    .iter()
+                    .position(
+                        |e| matches!(e,MenuEntry::Item(i) if i.command==MenuCommand::CopyPath),
+                    )
+                    .unwrap_or(entries.len());
+                entries.insert(at, command);
+            }
+        }
+    }
+
     /// The menu for the selected items (or the folder background), with its Windows menu and
     /// pinned commands' sources asked for.
     fn make_context_menu(
@@ -308,9 +346,7 @@ impl Explorer {
             net_search,
             new_list.as_ref(),
         );
-        if let Some(kept) = cloud {
-            add_cloud_items(&mut entries, kept);
-        }
+        self.add_provider_actions(&mut entries, &targets, cloud);
         // The order dragged to in Settings › Context menu (#263); the built-in one as built.
         if let Some(ranks) = order {
             entries =
@@ -1133,6 +1169,7 @@ const fn local_only(command: &MenuCommand) -> bool {
             | C::OpenWith(_)
             | C::OpenWithType(_)
             | C::Shell(_)
+            | C::DrivePool
             | C::KeepOnDevice
             | C::FreeUpSpace
             | C::ChooseApp

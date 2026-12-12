@@ -157,6 +157,13 @@ impl Explorer {
                     .update(cx, |s, cx| s.update(|st| st.recent.clear(), cx));
             }
             C::RevealInExplorer => self.reveal_in_explorer(&targets),
+            C::DrivePool => {
+                let path = targets
+                    .first()
+                    .map(|(p, _)| p.clone())
+                    .or_else(|| self.current_path().map(std::path::Path::to_path_buf));
+                crate::adp::panel::open(Arc::clone(&self.services.shell), path, cx);
+            }
             C::KeepOnDevice | C::FreeUpSpace => {
                 let pin = match (command, self.cloud_state(&targets)) {
                     (C::FreeUpSpace, _) => crate::shell::CloudPin::Free,

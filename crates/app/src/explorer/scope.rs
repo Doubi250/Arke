@@ -690,9 +690,64 @@ impl Explorer {
             .on_key_down(cx.listener(Self::panel_key_down))
     }
 
+    /// Use the provider's metadata index inside the mount, including when indexing This PC is off.
+    pub(super) fn run_pool_query(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Stop(Arc<AtomicBool>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        self.pc_query.cancel();
+        let serial = self.pc_query.serial;
+        let query = iq::without_content(&self.query).trim().to_owned();
+        let hidden = self.display.show_hidden;
+        let stop = Stop(Arc::new(AtomicBool::new(false)));
+        let flag = Arc::clone(&stop.0);
+        let (tx, rx) = flume::bounded(1);
+        super::spawn_thread("pool-search", move || {
+            let result =
+                crate::adp::search(&query, MAX_COMPUTER_HITS, root.as_deref(), hidden, &flag);
+            let _ = tx.send(result);
+        });
+        self.pc_query.task = Some(cx.spawn(async move |this, cx| {
+            let _stop = stop;
+            let Ok(result) = rx.recv_async().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if serial != this.pc_query.serial || !this.search.mode {
+                    return;
+                }
+                let exact = result.unwrap_or_else(|e| {
+                    let _ = this.events_tx.send(super::AppEvent::Notice(Err(format!(
+                        "Arke Drive Pool · {e}"
+                    ))));
+                    Vec::new()
+                });
+                let results = to_results(
+                    Found {
+                        exact,
+                        similar: None,
+                    },
+                    this.search.service.current_gen(),
+                );
+                let results = this.without_gone(results);
+                let results = this.arrange_results(results);
+                this.show_search_results(results);
+                cx.notify();
+            });
+        }));
+    }
+
     /// Query "this PC" in the background and swap in results when they arrive (dropped if the text
     /// or scope changed meanwhile). Old results stay until then to avoid flicker.
     pub(crate) fn run_global(&mut self, cx: &mut Context<Self>) {
+        if crate::adp::mounted() && crate::adp::targeted(&self.query) {
+            self.run_pool_query(None, cx);
+            return;
+        }
         self.watch_global(cx);
         self.pc_query.serial += 1;
         let serial = self.pc_query.serial;

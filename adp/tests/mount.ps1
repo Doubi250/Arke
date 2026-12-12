@@ -126,6 +126,13 @@ try {
     $null=Invoke-Pool release $big
     $hits=Invoke-Pool search 'account:B ext:bin'
     Assert-Pool ($hits.Count -eq 1 -and $hits[0].path -eq $big) 'wrong search result'
+    $arke = Join-Path (Split-Path $adp) 'arke.exe'
+    if (Test-Path -LiteralPath $arke) {
+        $report = & $arke --drive-pool 'account:B ext:bin' | ConvertFrom-Json
+        Assert-Pool ($LASTEXITCODE -eq 0 -and $report.drive -eq $Drive -and $report.places.Count -eq 3) 'Arke did not discover the volume and accounts'
+        Assert-Pool ($report.hits.Count -eq 1 -and $report.hits[0].path -eq $big -and $report.hits[0].attributes -ne 0) 'Arke lost the provider hit or recalled its data'
+        Write-Host 'PASS Arke provider discovery, sidebar places and online-only search'
+    }
     Assert-Pool ((Invoke-Pool info $big).cached -eq 0) 'name search downloaded content'
     $actual=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($big)))
     Assert-Pool ($actual -eq [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))) 'block boundary SHA mismatch'

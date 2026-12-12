@@ -377,6 +377,22 @@ impl IndexHit {
         }
     }
 
+    /// Convert a provider result without opening the file to ask for its attributes.
+    /// Online-only content must remain a placeholder in preview and thumbnail workers.
+    pub fn provider(
+        path: PathBuf,
+        is_dir: bool,
+        size: u64,
+        modified: Option<SystemTime>,
+        score: u32,
+        online_only: bool,
+    ) -> Self {
+        Self {
+            cloud: online_only,
+            ..Self::new(path, is_dir, size, modified, Vec::new(), score)
+        }
+    }
+
     /// A hit for an item found outside the index (see [`crate::rank::frecent_hits`]).
     pub(crate) const fn new(
         path: PathBuf,

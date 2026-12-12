@@ -787,6 +787,27 @@ fn query_indexes(
         net,
         history,
     } = indexes;
+    let cloud = if crate::adp::mounted() {
+        let targeted = crate::adp::targeted(query);
+        let hits = crate::adp::search(query, limit, None, false, cancel).unwrap_or_else(|err| {
+            if !cancel.load(Ordering::Relaxed) {
+                log::warn!("ADP search: {err}");
+            }
+            Vec::new()
+        });
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if targeted {
+            return Some(Found {
+                exact: hits,
+                similar: None,
+            });
+        }
+        hits
+    } else {
+        Vec::new()
+    };
     let signals = rank_signals(history.clone());
     let clock = crate::platform::sys::clock();
     // Top hits from each index, merged and ordered by match quality, then by what the user opens
@@ -798,6 +819,10 @@ fn query_indexes(
         }
         if cancel.load(Ordering::Relaxed) {
             return None;
+        }
+        if names == NameMatch::Exact && !cloud.is_empty() {
+            hits.retain(|hit| !crate::adp::contains(&hit.path));
+            hits.extend_from_slice(&cloud);
         }
         // Visited items the local index matched but didn't rank high enough to return. Not for
         // network locations: reading an item there can hang on a sleeping NAS.
@@ -854,6 +879,15 @@ pub(crate) fn search_published(
     limit: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<IndexHit>, NotSearchable> {
+    if crate::adp::targeted(query) && crate::adp::mounted() {
+        return crate::adp::search(query, limit, None, false, cancel).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                NotSearchable::Cancelled
+            } else {
+                NotSearchable::Off
+            }
+        });
+    }
     let local = LOCAL_SERVICE.read().upgrade().ok_or(NotSearchable::Off)?;
     if local.status().count.is_none() {
         return Err(NotSearchable::Building);

@@ -410,9 +410,10 @@ impl Explorer {
     /// Whether the path is inside a cloud-synced folder such as OneDrive: a sync root listed in the
     /// sidebar, or one found by asking the Cloud Files API about a folder opened in this tab.
     pub(crate) fn in_cloud(&self, path: &Path) -> bool {
-        self.places
-            .iter()
-            .any(|p| matches!(p.kind, crate::shell::PlaceKind::Cloud) && path.starts_with(&p.path))
+        crate::adp::contains(path)
+            || self.places.iter().any(|p| {
+                matches!(p.kind, crate::shell::PlaceKind::Cloud) && path.starts_with(&p.path)
+            })
             || self.cloud.detected(path)
     }
 
