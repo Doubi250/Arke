@@ -93,10 +93,15 @@ jobs:
           python -m pip install --target "$env:RUNNER_TEMP/clang" --only-binary :all: libclang==18.1.1
           if ($LASTEXITCODE) {exit $LASTEXITCODE}
           "LIBCLANG_PATH=$env:RUNNER_TEMP\clang\clang\native" >> $env:GITHUB_ENV
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
+      - name: Install verified cargo-nextest binary
         if: matrix.job == 'tests'
-        with:
-          tool: cargo-nextest@0.9.152
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\nextest.zip"
+          Invoke-WebRequest 'https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-pc-windows-msvc.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne 'cc6bf4b6a7ac18e462cd6c9bae67e26921b888249c2988c6acabf3df387ed9d6') {throw 'nextest checksum mismatch'}
+          Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP\nextest"
+          "$env:RUNNER_TEMP\nextest" >> $env:GITHUB_PATH
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           shared-key: adp-${{ matrix.job }}-x64
