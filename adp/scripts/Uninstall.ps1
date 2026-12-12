@@ -18,7 +18,12 @@ foreach ($key in 'Startup','Programs') {
         if ($link.WorkingDirectory -eq $target) {Remove-Item -LiteralPath $path}
     }
 }
-foreach ($name in 'adp.exe','adpd.exe','arke.exe','portable','README.md','LICENSE','NOTICE','THIRD_PARTY_LICENSES.md','THIRD_PARTY_NOTICES.md','WinFsp-License.txt','ADP-LICENSES.txt','Open.ps1','Uninstall.ps1') {
+$list = Get-Content -LiteralPath "$target\SHA256FILES" | Where-Object {$_ -cmatch '^[0-9a-f]{64}  docs/[a-z0-9-]+\.md$'}
+foreach ($entry in $list) {
+    $file=Join-Path $target $entry.Substring(66)
+    if ((Test-Path -LiteralPath $file -PathType Leaf) -and (Get-FileHash -LiteralPath $file).Hash -eq $entry.Substring(0,64)) {Remove-Item -LiteralPath $file}
+}
+foreach ($name in 'adp.exe','adpd.exe','arke.exe','portable','README.md','LICENSE','NOTICE','THIRD_PARTY_LICENSES.md','THIRD_PARTY_NOTICES.md','WinFsp-License.txt','ADP-LICENSES.txt','Install.ps1','Open.ps1','Test-GoogleDrivePool.ps1','SHA256FILES','Uninstall.ps1') {
     $path=Join-Path $target $name
     if (Test-Path -LiteralPath $path -PathType Leaf) {Remove-Item -LiteralPath $path}
 }

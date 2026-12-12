@@ -31,7 +31,7 @@ function Stop-PoolTest {
     $null = Invoke-Pool unmount
     Wait-PoolCondition { -not [IO.Directory]::Exists($volume) } 'unmount'
     Wait-PoolCondition {
-        try {$s = [IO.File]::Open((Join-Path $root 'session.lock'),'Open','ReadWrite','None'); $s.Dispose(); $true}
+        try {$s = [IO.File]::Open((Join-Path $env:ADP_HOME 'session.lock'),'Open','ReadWrite','None'); $s.Dispose(); $true}
         catch [IO.IOException] {$false}
     } 'process shutdown'
 }
@@ -90,6 +90,9 @@ try {
     $summary=Invoke-Pool mount
     Assert-Pool ($summary.demo -and $summary.accounts.Count -eq 2) 'expected two local accounts'
     Write-Host 'Mounted local test volume'
+    $testScript=Join-Path $PSScriptRoot '../scripts/Test-GoogleDrivePool.ps1'
+    $report= & $testScript -Bin $Bin -AllowLab -Cleanup
+    Assert-Pool ($report.files.Count -eq 2 -and $report.backend -eq 'lab' -and $report.moved_to_trash) 'Account acceptance script failed'
     $dir=[IO.Path]::Combine($volume,'测试 ADP')
     $null=[IO.Directory]::CreateDirectory($dir)
     $file=[IO.Path]::Combine($dir,'文档.txt')
@@ -98,11 +101,23 @@ try {
     Write-Host 'Initial write uploaded'
     $old=Invoke-Pool info $file
     Assert-Pool ($old.account -eq 'A' -and $old.remote) 'first write must use primary'
+    $exclusive=[IO.File]::Open($file,'Open','ReadWrite','None')
+    try {
+        $denied=$false
+        try {$another=[IO.File]::OpenRead($file); $another.Dispose()}
+        catch [IO.IOException] {$denied=$true}
+        Assert-Pool $denied 'exclusive open must reject a second reader'
+    } finally {$exclusive.Dispose()}
+    $reader=[IO.File]::Open($file,'Open','Read','ReadWrite')
+    try {
+        Assert-Pool ([IO.File]::ReadAllText($file) -ceq 'first') 'multiple readers did not share'
+    } finally {$reader.Dispose()}
     $temp=[IO.Path]::Combine($dir,'~tmp.tmp')
     [IO.File]::WriteAllText($temp,'second')
     [IO.File]::Move($temp,$file,$true)
     Wait-PoolClean
-    Assert-Pool ((Invoke-Pool info $file).remote -eq $old.remote) 'replace changed remote ID'
+    $updated=Invoke-Pool info $file
+    Assert-Pool ($updated.remote -eq $old.remote -and $updated.logical_id -eq $old.logical_id) 'replace changed logical or remote ID'
     $null=Invoke-Pool release $file
     Assert-Pool ((Invoke-Pool info $file).cached -eq 0) 'release did not evict data'
     $null=Invoke-Pool pin $file
@@ -116,6 +131,25 @@ try {
     Wait-PoolClean
     Assert-Pool ([IO.File]::ReadAllText($file) -ceq 'recovered') 'offline changes did not survive restart'
     Write-Host 'Restarted and verified offline edits'
+    $null=Invoke-Pool pool offline
+    $crashFile=[IO.Path]::Combine($dir,'crash.txt')
+    $stream=[IO.File]::Open($crashFile,'CreateNew','Write','None')
+    try {
+        $stream.Write([Text.Encoding]::UTF8.GetBytes('flushed before exit'))
+        $stream.Flush($true)
+    } finally {$stream.Dispose()}
+    $session=Get-Content -Raw -LiteralPath "$root/runtime.json" | ConvertFrom-Json
+    $targetProcess=Get-Process -Id $session.pid
+    $expectedPath=(Resolve-Path -LiteralPath (Join-Path $Bin 'adpd.exe')).Path
+    Assert-Pool ($session.demo -and $session.volume -eq $volume -and $targetProcess.Path -eq $expectedPath) 'isolated lab process mismatch'
+    Stop-Process -InputObject $targetProcess -Force
+    $null=$targetProcess.WaitForExit(15000)
+    Wait-PoolCondition { -not [IO.Directory]::Exists($volume) } 'driver cleanup after abrupt shutdown'
+    $null=Invoke-Pool mount
+    Wait-PoolClean
+    $null=Invoke-Pool release $crashFile
+    Assert-Pool ([IO.File]::ReadAllText($crashFile) -ceq 'flushed before exit') 'crash lost a flushed change'
+    Write-Host 'PASS abrupt service termination, durable replay and re-read'
     $null=Invoke-Pool call lab.quota '{"alias":"A","capacity":268435456}'
     $big=[IO.Path]::Combine($dir,'chunk-test.bin')
     $data=[byte[]]::new(9MB + 13)
@@ -146,16 +180,50 @@ try {
     Assert-Pool ([IO.File]::Exists($big)) 'trash restore failed'
     if ($Office) {Test-Office $dir}
     Wait-PoolClean
+    $latencies=@(foreach ($i in 1..25) {
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        $s=[IO.File]::OpenRead($file)
+        try {$null=$s.ReadByte()} finally {$s.Dispose()}
+        $clock.Elapsed.TotalMilliseconds
+    })
+    $p95=($latencies | Sort-Object)[23]
+    Write-Host ("Cached open + read P95 over 25 operations: {0:N2} ms" -f $p95)
+    if ($Office) {
+        $pidTest=(Get-Content -Raw -LiteralPath "$root/runtime.json" | ConvertFrom-Json).pid
+        $before=(Get-Process -Id $pidTest).TotalProcessorTime.TotalSeconds
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        Start-Sleep -Seconds 10
+        $cpu=((Get-Process -Id $pidTest).TotalProcessorTime.TotalSeconds - $before)*100/$clock.Elapsed.TotalSeconds
+        Write-Host ("Idle service CPU (10 s, one logical core = 100%): {0:N3}%" -f $cpu)
+    }
     $health=Invoke-Pool doctor
     Assert-Pool ($health.integrity -eq 'ok' -and $health.missing_writes.Count -eq 0) 'integrity check failed'
     Stop-PoolTest
+
+    # Exercise the shipped first-run path with the actual Google adapter. No
+    # OAuth credentials or network requests are needed for an empty pool.
+    $env:ADP_HOME = Join-Path $root 'first-run'
+    $null=Invoke-Pool init --drive $Drive --cache (Join-Path $root 'empty-cache')
+    $empty=Invoke-Pool mount
+    Assert-Pool (!$empty.demo -and !$empty.accounts.Count -and $empty.capacity -eq 0) 'unexpected new profile'
+    $children = @([IO.Directory]::GetFileSystemEntries($volume))
+    Assert-Pool ($children.Count -eq 1 -and [IO.Path]::GetFileName($children[0]) -ceq '@Accounts') 'initial account view missing'
+    if (Test-Path -LiteralPath $arke) {
+        $firstRun = & $arke --drive-pool | ConvertFrom-Json
+        Assert-Pool ($LASTEXITCODE -eq 0 -and $firstRun.drive -eq $Drive -and $firstRun.places.Count -eq 1) 'first-run provider not visible in Arke'
+    }
+    Stop-PoolTest
+    Write-Host 'PASS empty real-provider profile, isolated from lab data'
+    if (Test-Path -LiteralPath (Join-Path $Bin 'SHA256FILES')) {
+        & "$PSScriptRoot/install.ps1" -Bin $Bin -Root (Join-Path $root 'install') -Drive $Drive
+    }
     $success=$true
     Write-Host 'PASS WinFsp, IPC, 2 accounts, allocation, replace, offline restart, SHA-256 range reads, search, trash'
 } finally {
     if (-not $success) {
         Write-Host "Test data at $root"
         if (Test-Path (Join-Path $root 'daemon.log')) {Get-Content (Join-Path $root 'daemon.log') -Tail 8}
-        if (Test-Path (Join-Path $root 'runtime.json')) {& $adp unmount}
+        if (Test-Path (Join-Path $env:ADP_HOME 'runtime.json')) {& $adp unmount}
     }
     $env:ADP_HOME=$originalHome
     if ($success -and [IO.Path]::GetDirectoryName($root) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and [IO.Path]::GetFileName($root) -match '^adp-mount-[\da-f-]{36}$') {
