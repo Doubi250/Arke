@@ -30,6 +30,8 @@ pub struct Engine {
     pub(crate) dirs: Mutex<()>,
     pub(crate) registration: Mutex<()>,
     pub(crate) blocks: Vec<Mutex<()>>,
+    pub(crate) prefetch: Mutex<std::collections::VecDeque<(String, u64)>>,
+    pub(crate) readers: parking_lot::Condvar,
     pub(crate) writes: Vec<Mutex<()>>,
     pub(crate) changes: Mutex<Vec<String>>,
 }
@@ -74,6 +76,8 @@ impl Engine {
             dirs: Mutex::default(),
             registration: Mutex::default(),
             blocks: (0..127).map(|_| Mutex::new(())).collect(),
+            prefetch: Mutex::default(),
+            readers: parking_lot::Condvar::new(),
             writes: (0..127).map(|_| Mutex::new(())).collect(),
             changes: Mutex::default(),
         };
@@ -310,6 +314,7 @@ impl Engine {
                     "UPDATE bindings SET node=? WHERE node=?",
                     params![n.id, target.id],
                 )?;
+                tx.execute("DELETE FROM uploads WHERE node=?", [&target.id])?;
                 target.mark("replaced");
             } else {
                 if n.remote.is_empty() {
@@ -444,7 +449,18 @@ impl Engine {
         }
         Ok(())
     }
+    fn note_read(&self, id: &str) -> Result<()> {
+        self.db.lock().prepare_cached("INSERT INTO recents VALUES(?,?) ON CONFLICT(node) DO UPDATE SET touched=excluded.touched WHERE touched<excluded.touched-30000")?.execute(params![id,now()])?;
+        Ok(())
+    }
     pub fn read(&self, id: &str, offset: u64, out: &mut [u8]) -> Result<usize> {
+        let count = self.read_content(id, offset, out)?;
+        if offset == 0 && count != 0 {
+            self.note_read(id)?;
+        }
+        Ok(count)
+    }
+    pub(crate) fn read_content(&self, id: &str, offset: u64, out: &mut [u8]) -> Result<usize> {
         let n = self.get(id)?;
         ensure!(n.state != "removed", io(ErrorKind::NotFound));
         ensure!(!n.dir, io(ErrorKind::IsADirectory));
@@ -489,7 +505,7 @@ impl Engine {
         let mut offset = 0;
         let mut buf = vec![0; BLOCK.min(n.size) as usize];
         while offset < n.size {
-            let len = self.read(&n.id, offset, &mut buf)?;
+            let len = self.read_content(&n.id, offset, &mut buf)?;
             if len == 0 {
                 bail!("file changed during copy")
             }

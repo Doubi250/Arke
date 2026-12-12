@@ -27,6 +27,21 @@ pub fn open(file: &Path) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS by_parent ON nodes(parent,deleted,name);
         CREATE INDEX IF NOT EXISTS by_remote ON nodes(account,remote) WHERE remote!='';
         CREATE INDEX IF NOT EXISTS tasks ON nodes(state,updated);
+        CREATE INDEX IF NOT EXISTS outstanding ON nodes(updated)
+            WHERE state NOT IN ('clean','trashed','removed','replaced');
+        CREATE TABLE IF NOT EXISTS stats(id INTEGER PRIMARY KEY, files INTEGER NOT NULL);
+        INSERT INTO stats SELECT 1,(SELECT count(*) FROM nodes WHERE deleted=0 AND dir=0)
+            WHERE NOT EXISTS(SELECT 1 FROM stats WHERE id=1);
+        CREATE TRIGGER IF NOT EXISTS count_files AFTER INSERT ON nodes WHEN NEW.dir=0 AND NEW.deleted=0 BEGIN
+            UPDATE stats SET files=files+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS count_changes AFTER UPDATE OF deleted,dir ON nodes
+            WHEN NEW.dir!=OLD.dir OR NEW.deleted!=OLD.deleted BEGIN
+            UPDATE stats SET files=files+(NEW.dir=0 AND NEW.deleted=0)-(OLD.dir=0 AND OLD.deleted=0) WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS count_removed AFTER DELETE ON nodes WHEN OLD.dir=0 AND OLD.deleted=0 BEGIN
+            UPDATE stats SET files=files-1 WHERE id=1;
+        END;
         CREATE INDEX IF NOT EXISTS cloud_states ON nodes(parent) WHERE deleted=0 AND state!='clean';
         CREATE INDEX IF NOT EXISTS by_shared_id ON nodes(remote,account) WHERE remote!='' AND deleted=0;
         CREATE TABLE IF NOT EXISTS revisions(id INTEGER PRIMARY KEY,val INTEGER);
@@ -43,6 +58,8 @@ pub fn open(file: &Path) -> Result<Connection> {
         END;
         CREATE TABLE IF NOT EXISTS bindings(node TEXT NOT NULL,account TEXT NOT NULL,remote TEXT NOT NULL,
             PRIMARY KEY(node,account),UNIQUE(account,remote));
+        CREATE TABLE IF NOT EXISTS retained(account TEXT NOT NULL, remote TEXT NOT NULL,
+            PRIMARY KEY(account,remote));
         CREATE TABLE IF NOT EXISTS objects(account TEXT NOT NULL,remote TEXT NOT NULL,parent TEXT NOT NULL,
             data TEXT NOT NULL,epoch TEXT NOT NULL, PRIMARY KEY(account,remote));
         CREATE INDEX IF NOT EXISTS obj_parent ON objects(account,parent);
@@ -50,10 +67,13 @@ pub fn open(file: &Path) -> Result<Connection> {
             remote TEXT NOT NULL,generation INTEGER NOT NULL,session BLOB,done INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS blocks(node TEXT NOT NULL,version TEXT NOT NULL,part INTEGER NOT NULL,
             bytes INTEGER NOT NULL,touched INTEGER NOT NULL,PRIMARY KEY(node,version,part));
+        CREATE INDEX IF NOT EXISTS pins ON nodes(account) WHERE pinned=1 AND dir=0 AND deleted=0 AND state='clean';
         CREATE INDEX IF NOT EXISTS block_lru ON blocks(touched);
         CREATE TABLE IF NOT EXISTS ops(seq INTEGER PRIMARY KEY AUTOINCREMENT,ts INTEGER,node TEXT,op TEXT,detail TEXT);
         CREATE INDEX IF NOT EXISTS op_history ON ops(node,op,seq);
         CREATE TABLE IF NOT EXISTS tickets(node TEXT PRIMARY KEY,task TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS recents(node TEXT PRIMARY KEY, touched INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS last_used ON recents(touched);
         CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY,node TEXT NOT NULL,created INTEGER,sha256 TEXT NOT NULL);
         PRAGMA user_version=1;
         COMMIT;

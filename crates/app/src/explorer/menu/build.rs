@@ -268,10 +268,12 @@ impl Explorer {
                 .map(|(p, d)| (p.as_path(), *d))
                 .or_else(|| self.current_path().map(|p| (p, true)));
             if let Some((path, dir)) = path
-                && (dir || crate::adp::contains(path))
+                && (dir || crate::adp::contains(path) || path.is_absolute())
             {
                 let label = if crate::adp::contains(path) {
                     "Arke Drive Pool…".to_owned()
+                } else if !dir {
+                    t!("adp.import_copy").into_owned()
                 } else {
                     t!("adp.menu_snapshot").into_owned()
                 };

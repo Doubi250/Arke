@@ -383,9 +383,10 @@ impl GlobalSearch {
     /// watching), start new ones.
     fn sync_net(&mut self, want: &[PathBuf], cx: &mut Context<Self>) {
         let before = self.net.len();
-        self.net.retain(|n| want.contains(&n.root));
+        self.net
+            .retain(|n| want.contains(&n.root) && !crate::adp::contains(&n.root));
         let mut changed = before != self.net.len();
-        for root in want {
+        for root in want.iter().filter(|p| !crate::adp::contains(p)) {
             if !self.net.iter().any(|n| n.root == *root) {
                 self.net.push(NetIndex {
                     root: root.clone(),
@@ -787,7 +788,8 @@ fn query_indexes(
         net,
         history,
     } = indexes;
-    let cloud = if crate::adp::mounted() {
+    let mounted = crate::adp::mounted();
+    let cloud = if mounted {
         let targeted = crate::adp::targeted(query);
         let hits = crate::adp::search(query, limit, None, false, cancel).unwrap_or_else(|err| {
             if !cancel.load(Ordering::Relaxed) {
@@ -820,15 +822,19 @@ fn query_indexes(
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        if names == NameMatch::Exact && !cloud.is_empty() {
-            hits.retain(|hit| !crate::adp::contains(&hit.path));
-            hits.extend_from_slice(&cloud);
-        }
+
         // Visited items the local index matched but didn't rank high enough to return. Not for
         // network locations: reading an item there can hang on a sleeping NAS.
-        let extra = history.as_ref().map_or_else(Vec::new, |history| {
+        let mut extra = history.as_ref().map_or_else(Vec::new, |history| {
             service.frecent_hits(query, clock, names, false, history, FRECENT_MAX)
         });
+        if mounted {
+            hits.retain(|hit| !crate::adp::contains(&hit.path));
+            extra.retain(|hit| !crate::adp::contains(&hit.path));
+            if names == NameMatch::Exact {
+                hits.extend_from_slice(&cloud);
+            }
+        }
         let parsed = iq::Query {
             names,
             ..iq::Query::parse(query, clock)

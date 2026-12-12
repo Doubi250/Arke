@@ -1,3 +1,5 @@
+> **Arke Drive Pool for Windows x64** · Independent fork with a single WinFsp drive for 2–4 personal Google Drive accounts. Use this fork’s [Releases](https://github.com/Doubi250/Arke/releases), [setup guide](adp/README.md) and [verified merge workflow](adp/docs/deployment.md). The upstream download links below install the original Arke. This preview is unsigned and requires a personal desktop OAuth client.
+
 <p align="center"><img src="crates/app/assets/brand/arke.svg" width="96" alt="Arke logo"></p>
 
 <h1 align="center">Arke</h1>

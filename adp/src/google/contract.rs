@@ -349,3 +349,52 @@ fn rejects_unsafe_session_and_thumbnail_urls() {
     }
     assert!(allowed("https://lh3.googleusercontent.com/t", false).is_ok());
 }
+
+#[test]
+fn transient_and_permission_failures_are_distinguished_and_redacted() -> Result<()> {
+    let rig = Rig::authorized(vec![
+        (
+            503,
+            "",
+            r#"{"error":{"status":"UNAVAILABLE","message":"unit-A"}}"#,
+        ),
+        (500, "", "not json"),
+        (
+            403,
+            "",
+            r#"{"error":{"errors":[{"reason":"insufficientFilePermissions"}]}}"#,
+        ),
+        (
+            403,
+            "",
+            r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#,
+        ),
+    ])?;
+    for kind in ["remote:", "remote:", "denied:", "limited:"] {
+        let reason = rig.google.stat("A", "obj").unwrap_err().to_string();
+        assert!(reason.starts_with(kind) && !reason.contains("unit-A"));
+    }
+    rig.requests()?;
+    Ok(())
+}
+
+#[test]
+fn stalled_request_times_out_without_exposing_the_url() -> Result<()> {
+    let mut rig = Rig::authorized(vec![])?;
+    // TCP connects, but no server ever sends an HTTP response.
+    let waiting = TcpListener::bind("127.0.0.1:0")?;
+    rig.google.api = format!("http://{}/drive/v3", waiting.local_addr()?);
+    rig.google.http = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(250))
+        .build()?;
+    let error = rig.google.stat("A", "privateID").unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_timeout())
+    );
+    assert!(!format!("{error:#}").contains("privateID"));
+    assert_eq!(rig.requests()?.len(), 2);
+    Ok(())
+}

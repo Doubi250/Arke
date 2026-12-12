@@ -65,8 +65,8 @@ impl Target {
 }
 pub type Progress<'a> = dyn Fn(&str, u64) -> Result<()> + Send + Sync + 'a;
 pub trait Drive: Send + Sync {
-    fn verify_member(&self, _alias: &str, _subject: &str) -> Result<()> {
-        Ok(())
+    fn verify_member(&self, _alias: &str, _subject: &str) -> Result<String> {
+        Ok(String::new())
     }
     fn quota(&self, a: &str) -> Result<Quota>;
     fn generate(&self, a: &str) -> Result<String>;
@@ -101,10 +101,14 @@ pub trait Drive: Send + Sync {
 }
 
 pub fn fields(t: &Target) -> std::collections::HashMap<String, String> {
-    [("adp", t.pool.clone()), ("node", t.node.clone())]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v))
-        .collect()
+    [
+        ("adp", t.pool.clone()),
+        ("node", t.node.clone()),
+        ("member", stable(&format!("{}:{}", t.pool, t.alias))),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect()
 }
 
 /// Fully local test provider. A separate database simulates independently changing remote state.
@@ -148,7 +152,7 @@ impl Lab {
             })
             .optional()?
             && !s.is_empty()
-            && s != "after-commit"
+            && !matches!(s.as_str(), "after-commit" | "between-pages")
         {
             bail!("{s}")
         }
@@ -237,12 +241,37 @@ impl Drive for Lab {
         {
             rows.retain(|o| o.parent() == id);
         }
-        if !q.is_empty() && !q.starts_with("trashed=") {
+        if let Some(term) = q
+            .strip_prefix("trashed=false and fullText contains '")
+            .and_then(|s| s.strip_suffix('\''))
+        {
+            rows.retain(|o| lower(&o.name).contains(&lower(term)));
+        } else if !q.is_empty() && !q.starts_with("trashed=") {
             rows.retain(|o| lower(&o.name).contains(&lower(q)))
+        }
+        let mut next = String::new();
+        if _page == "last-snapshot-page" {
+            rows.clear();
+            self.external(
+                a,
+                Remote {
+                    name: "arrived-between-pages.txt".into(),
+                    parents: vec!["root".into()],
+                    ..Default::default()
+                },
+            )?;
+        } else if q == "trashed=false"
+            && self
+                .db
+                .lock()
+                .execute("DELETE FROM faults WHERE a=? AND msg='between-pages'", [a])?
+                > 0
+        {
+            next = "last-snapshot-page".into();
         }
         Ok(Page {
             rows,
-            next: String::new(),
+            next,
             cursor: String::new(),
         })
     }

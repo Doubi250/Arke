@@ -25,6 +25,31 @@ use super::{
 };
 use crate::shell::Shell;
 
+fn pool_text_preview(path: &Path, shell: &dyn Shell) -> Option<PreviewData> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "txt" | "md" | "markdown" | "log" | "csv" | "json" | "toml" | "yaml" | "yml"
+    ) {
+        return None;
+    }
+    let value = crate::adp::call(
+        "file.head",
+        &serde_json::json!({"path":path}),
+        std::time::Duration::from_secs(15),
+    )
+    .ok()?;
+    let bytes: Vec<u8> = serde_json::from_value(value).ok()?;
+    let (text, encoding) = decode_text(&bytes, &|buf| shell.decode_ansi(buf))?;
+    let lang = arke_core::highlight::lang_for(&ext);
+    let marks = lang.map_or_default(|lang| arke_core::highlight::highlight(&text, lang));
+    Some(PreviewData::Text(TextHead {
+        lines: split_lines(&text, &marks),
+        encoding,
+        source: None,
+    }))
+}
+
 /// Recently rendered PDF pages (keyed by file identity, page and box), least recently used first.
 /// One cache for all tabs: kept per tab, 12 pages each, a few tabs on large pages could hold
 /// hundreds of MB. A tab's handle onto it (the pages are only touched on the UI thread).
@@ -732,9 +757,10 @@ impl PreviewPane {
             return;
         }
         if entry.is_cloud_placeholder() {
-            // An ADP preview is only the provider thumbnail, never the original data.
+            // Only a settled preview asks for a thumbnail or a bounded text prefix.
             if crate::adp::contains(&path) && !entry.is_dir_like() {
                 let photo = path.clone();
+                let shell = Arc::clone(&self.services.shell);
                 let tx = self.events_tx.clone();
                 self.previewer.task = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(PREVIEW_DELAY).await;
@@ -745,6 +771,10 @@ impl PreviewPane {
                         return;
                     }
                     spawn_thread("adp-thumbnail", move || {
+                        if let Some(data) = pool_text_preview(&photo, shell.as_ref()) {
+                            let _ = tx.send(AppEvent::Preview { generation, data });
+                            return;
+                        }
                         let Ok(value) = crate::adp::call(
                             "file.thumbnail",
                             &serde_json::json!({"path":photo}),

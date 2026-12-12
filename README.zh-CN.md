@@ -1,3 +1,5 @@
+> **Arke Drive Pool · Windows x64**　此分支将 2–4 个独立个人 Google Drive 账号合成一个 Windows 盘符。请使用本 fork 的 [预发布安装包](https://github.com/Doubi250/Arke/releases)、[配置与验收指南](adp/README.md) 和 [自动合并流程](adp/docs/deployment.md)。下方上游下载入口提供原版 Arke。试用版未签名，需自备 Google 桌面应用 OAuth 凭据。
+
 <p align="center"><img src="crates/app/assets/brand/arke.svg" width="96" alt="Arke 标志"></p>
 
 <h1 align="center">Arke</h1>

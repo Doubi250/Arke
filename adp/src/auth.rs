@@ -48,9 +48,14 @@ struct Stored {
 #[derive(Deserialize)]
 struct User {
     sub: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    email_verified: bool,
 }
 #[derive(Default)]
 struct Bearer {
+    email: String,
     token: String,
     until: i64,
 }
@@ -201,7 +206,7 @@ impl Auth {
             scopes.contains(&READ) && scopes.contains(&WRITE),
             "both requested Drive permissions are required"
         );
-        let sub = self.identify(&grant.access_token)?;
+        let sub = self.identify(&grant.access_token)?.sub;
         Ok((
             sub,
             grant
@@ -209,7 +214,7 @@ impl Auth {
                 .context("no refresh token; repeat consent")?,
         ))
     }
-    fn identify(&self, token: &str) -> Result<String> {
+    fn identify(&self, token: &str) -> Result<User> {
         // Use Google's authenticated OIDC UserInfo endpoint, not local decoding of an unsigned claim.
         let endpoint = "https://openidconnect.googleapis.com/v1/userinfo".to_owned();
         #[cfg(test)]
@@ -225,7 +230,7 @@ impl Auth {
             .error_for_status()?
             .json()?;
         ensure!(!user.sub.is_empty(), "empty subject");
-        Ok(user.sub)
+        Ok(user)
     }
     pub fn store(&self, alias: &str, sub: String, refresh_token: String) -> Result<()> {
         fs::create_dir_all(&self.home)?;
@@ -236,12 +241,18 @@ impl Auth {
         self.tokens.lock().remove(alias);
         Ok(())
     }
-    pub fn verify_member(&self, alias: &str, subject: &str) -> Result<()> {
+    pub fn verify_member(&self, alias: &str, subject: &str) -> Result<String> {
         let stored: Stored = serde_json::from_slice(&crypt(&fs::read(self.path(alias))?, false)?)?;
         ensure!(stored.sub == subject, "auth: unexpected account identity");
         self.invalidate(alias);
         self.token(alias)?;
-        Ok(())
+        let shared = self
+            .tokens
+            .lock()
+            .get(alias)
+            .cloned()
+            .context("auth: expired during verification")?;
+        Ok(shared.lock().email.clone())
     }
     pub fn invalidate(&self, alias: &str) {
         self.tokens.lock().remove(alias);
@@ -260,10 +271,11 @@ impl Auth {
             ("grant_type", "refresh_token"),
             ("refresh_token", &saved.refresh_token),
         ])?;
-        ensure!(
-            self.identify(&grant.access_token)? == saved.sub,
-            "auth: OAuth subject changed"
-        );
+        let user = self.identify(&grant.access_token)?;
+        ensure!(user.sub == saved.sub, "auth: OAuth subject changed");
+        if user.email_verified {
+            token.email = user.email;
+        }
         if let Some(rotated) = grant.refresh_token {
             persist(
                 &self.path(alias),

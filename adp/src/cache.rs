@@ -65,6 +65,43 @@ impl Engine {
             .execute(params![n.id, n.version, part as i64, count as i64, now()])?;
         Ok(())
     }
+    /// Only consecutive reads crossing the 75% boundary enqueue the next block.
+    /// No thumbnails, searches or directory listings enqueue original file data.
+    pub fn prefetch_next(&self, id: &str, part: u64) {
+        if !self.online() {
+            return;
+        }
+        let mut queue = self.prefetch.lock();
+        if queue.len() < 8 {
+            queue.push_back((id.to_string(), part));
+            self.readers.notify_one();
+        }
+    }
+    pub fn prefetch_worker(&self) {
+        while !self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut q = self.prefetch.lock();
+            let Some((id, part)) = q.pop_front() else {
+                self.readers
+                    .wait_for(&mut q, std::time::Duration::from_millis(750));
+                continue;
+            };
+            drop(q);
+            let open = self.handles.lock().contains_key(&id);
+            if self.online()
+                && open
+                && let Ok(n) = self.get(&id)
+                && !n.deleted
+                && n.state == "clean"
+                && part * BLOCK < n.size
+                && let Err(e) = self.block(&n, part, 0, &mut [])
+            {
+                self.events.publish(
+                    "prefetch.error",
+                    serde_json::json!({"id":id,"message":e.to_string()}),
+                );
+            }
+        }
+    }
     pub fn read_cached(&self, n: &Node, offset: u64, out: &mut [u8]) -> Result<()> {
         let mut copied = 0;
         while copied < out.len() {
@@ -130,6 +167,42 @@ impl Engine {
         }
         Ok(())
     }
+    /// Called after change-feed updates. Pins survive a reboot and follow new
+    /// revisions and new files underneath an offline directory.
+    pub fn refresh_pins(&self, alias: &str) -> Result<()> {
+        let pending:Vec<Node>=db::many(&self.db.lock(),
+            "SELECT data FROM nodes WHERE account=? AND pinned=1 AND dir=0 AND deleted=0 AND state='clean'
+             AND size > (SELECT COALESCE(sum(bytes),0) FROM blocks WHERE node=nodes.id AND version=json_extract(nodes.data,'$.version'))",
+            [alias])?;
+        let mut failure = None;
+        for n in pending {
+            if n.virtual_doc() {
+                continue;
+            }
+            for part in 0..n.size.div_ceil(BLOCK) {
+                if !self.online() || self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let current = self.get(&n.id)?;
+                if !current.pinned || current.version != n.version || current.state != "clean" {
+                    break;
+                }
+                if let Err(e) = self.block(&n, part, 0, &mut []) {
+                    self.events.publish(
+                        "pin.error",
+                        serde_json::json!({"id":n.id,"message":e.to_string()}),
+                    );
+                    failure = Some(e);
+                    break;
+                }
+            }
+            self.notify(&n.path);
+        }
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        Ok(())
+    }
     pub fn release(&self, id: &str) -> Result<()> {
         let root = self.get(id)?;
         let mut files = if root.dir {
@@ -149,7 +222,16 @@ impl Engine {
         Ok(())
     }
     pub fn drop_blocks(&self, n: &Node) -> Result<()> {
-        let c = self.db.lock();
+        self.drop_cached_content(&self.db.lock(), n)
+    }
+    pub(crate) fn drop_cached_content(&self, c: &rusqlite::Connection, n: &Node) -> Result<()> {
+        unlink(
+            &self
+                .cfg
+                .cache
+                .join("thumbnails")
+                .join(stable(&format!("{}:{}", n.id, n.version))),
+        )?;
         let mut stmt = c.prepare("SELECT version,part FROM blocks WHERE node=?")?;
         for row in stmt.query_map([&n.id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
@@ -200,6 +282,38 @@ impl Engine {
             }
         }
         Ok(())
+    }
+    /// Explicit preview only. Do not expand a short text range to an entire
+    /// cache block or return data for a different cloud version.
+    pub fn head(&self, n: &Node) -> Result<Vec<u8>> {
+        ensure!(
+            !n.dir && !n.deleted && !n.virtual_doc(),
+            "select a regular file"
+        );
+        let count = n.size.min(65536);
+        if count == 0 {
+            return Ok(vec![]);
+        }
+        if n.state != "clean" || self.cache_file(n, 0).is_file() {
+            let mut buf = vec![0; count as usize];
+            let got = self.read_content(&n.id, 0, &mut buf)?;
+            buf.truncate(got);
+            return Ok(buf);
+        }
+        ensure!(
+            self.online() && db::account(&self.db.lock(), &n.account)?.active(),
+            "offline"
+        );
+        let data = self.drive.range(&n.account, &n.remote, 0, count)?;
+        let after = self
+            .drive
+            .stat(&n.account, &n.remote)?
+            .context("file removed")?;
+        ensure!(
+            !after.trashed && after.version == n.version && self.get(&n.id)?.version == n.version,
+            "file changed during preview"
+        );
+        Ok(data)
     }
     pub fn thumbnail(&self, n: &Node) -> Result<PathBuf> {
         ensure!(!n.deleted && !n.remote.is_empty(), "no remote thumbnail");

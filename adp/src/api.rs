@@ -34,8 +34,8 @@ pub fn init(home: &Path, cfg: &Config) -> Result<()> {
     )
 }
 pub fn identity(a: &Account) -> Value {
-    json!({"alias":a.alias,"primary":a.primary,"status":a.mode(),"health":a.status,"policy":a.policy,"capacity":a.capacity,"used":a.used,
-        "reserved":a.reserved,"available":a.available(),"checked":a.checked,"message":a.message})
+    json!({"alias":a.alias,"email":a.email,"primary":a.primary,"status":a.mode(),"health":a.status,"policy":a.policy,"capacity":a.capacity,"used":a.used,
+        "reserved":a.reserved,"available":a.available(),"checked":a.checked,"limited_until":a.limited_until,"message":a.message})
 }
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key]
@@ -54,17 +54,13 @@ impl Engine {
         let c = self.db.lock();
         let accounts = db::accounts(&c)?;
         let rows: Vec<Value> = accounts.iter().map(identity).collect();
-        let pending:i64=c.query_row("SELECT count(*) FROM nodes WHERE state NOT IN ('clean','removed','trashed','replaced')",[],|r|r.get(0))?;
+        let pending:i64=c.query_row("SELECT count(*) FROM nodes INDEXED BY outstanding WHERE state NOT IN ('clean','trashed','removed','replaced')",[],|r|r.get(0))?;
         let conflicts: i64 = c.query_row(
             "SELECT count(*) FROM nodes WHERE state='conflict'",
             [],
             |r| r.get(0),
         )?;
-        let count: i64 = c.query_row(
-            "SELECT count(*) FROM nodes WHERE deleted=0 AND dir=0",
-            [],
-            |r| r.get(0),
-        )?;
+        let count: i64 = c.query_row("SELECT files FROM stats WHERE id=1", [], |r| r.get(0))?;
         Ok(
             json!({"volume":format!("{}:\\",self.cfg.letter),"pool":self.cfg.pool,"demo":self.cfg.demo,"online":self.online(),
             "accounts":rows,"files":count,"pending":pending,"conflicts":conflicts,
@@ -76,6 +72,14 @@ impl Engine {
     pub fn info(&self, n: &Node) -> Result<Value> {
         let mut v = serde_json::to_value(n)?;
         v["logical_id"] = json!(n.logical_id());
+        if n.synced > 0 {
+            v["synced_at"] = json!(
+                jiff::Timestamp::from_millisecond(n.synced)?
+                    .to_zoned(jiff::tz::TimeZone::system())
+                    .strftime("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            );
+        }
         v["path"] = json!(self.cfg.windows_path(&n.path));
         v["cached"] = json!(if self.dirty(&n.id).exists() {
             n.size
@@ -341,6 +345,7 @@ impl Engine {
                 self.process(&n.id)?;
                 self.info(&self.get(&n.id)?)
             }
+            "file.head" => Ok(json!(self.head(&pick()?)?)),
             "file.thumbnail" => Ok(json!(self.thumbnail(&pick()?)?)),
             "file.migrate" => {
                 self.migrate(&pick()?.id, alias()?, args["trash_source"] == true)?;
@@ -360,13 +365,18 @@ impl Engine {
                 let new = self.create_with(string(args, "to")?, false, None, Some(temp))?;
                 self.info(&new)
             }
-            "file.export" | "file.revision" => {
+            "file.export" | "file.revision" | "file.download" => {
                 let n = pick()?;
-                ensure!(self.online() && !n.deleted, "unavailable");
+                ensure!(
+                    !n.dir && !n.deleted && (method == "file.download" || self.online()),
+                    "unavailable"
+                );
                 let path = local_file(args, "to")?;
                 let mut temp =
                     tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
-                if method == "file.export" {
+                if method == "file.download" {
+                    self.copy_content(&n, temp.as_file_mut())?;
+                } else if method == "file.export" {
                     let mime = match string(args, "format")? {
                         "pdf" => "application/pdf",
                         "docx" => {
@@ -391,11 +401,12 @@ impl Engine {
                     )?;
                 }
                 temp.as_file().sync_all()?;
-                temp.persist_noclobber(path)?;
-                Ok(ok)
+                temp.persist_noclobber(&path)?;
+                Ok(json!({"path":path}))
             }
             "file.revisions" => {
                 let n = pick()?;
+                ensure!(self.online() && !n.deleted, "unavailable");
                 self.drive.revisions(&n.account, &n.remote)
             }
             "search.query" => Ok(json!(self.search_under(
@@ -408,7 +419,7 @@ impl Engine {
             "transfer.list" => {
                 let list: Vec<Node> = db::many(
                     &self.db.lock(),
-                    "SELECT data FROM nodes WHERE state NOT IN ('clean','trashed','removed','replaced') ORDER BY updated LIMIT ?",
+                    "SELECT data FROM nodes INDEXED BY outstanding WHERE state NOT IN ('clean','trashed','removed','replaced') ORDER BY updated LIMIT ?",
                     [limit],
                 )?;
                 self.list_values(&list)
@@ -441,7 +452,12 @@ impl Engine {
             }
             "conflict.resolve" => self.conflicts(&pick()?.id),
             "snapshot.create" => {
-                let (node, manifest) = self.snapshot(&local_file(args, "source")?)?;
+                let includes = match args.get("include") {
+                    Some(v) => serde_json::from_value::<Vec<String>>(v.clone())?,
+                    None => Vec::new(),
+                };
+                let (node, manifest) =
+                    self.snapshot_with(&local_file(args, "source")?, &includes)?;
                 Ok(
                     json!({"id":node.id,"path":self.cfg.windows_path(&node.path),"files":manifest.files.len(),"dependencies":manifest.dependencies}),
                 )
@@ -449,6 +465,11 @@ impl Engine {
             "snapshot.restore" => Ok(json!(
                 self.restore_snapshot(string(args, "id")?, &local_file(args, "to")?)?
             )),
+            "snapshot.diff" => self.diff_snapshots(string(args, "left")?, string(args, "right")?),
+            "snapshot.export" => {
+                let to = local_file(args, "to")?;
+                Ok(json!({"files":self.export_snapshot(string(args,"id")?,&to)?,"path":to}))
+            }
             "snapshot.compare" => {
                 snapshot::compare(&local_file(args, "source")?, &local_file(args, "to")?)
             }

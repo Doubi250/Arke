@@ -6,11 +6,13 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::components::{Button, Card};
 use arke_core::format::format_size;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, TitlebarOptions, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, relative, size,
 };
+use rust_i18n::t;
 use serde_json::{Value, json};
 
 use super::{QUICK, call, contains};
@@ -19,10 +21,34 @@ use crate::theme::{self, UiFont as _};
 
 const ATTRIBUTION: &str = "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos";
 const WINFSP: &str = "https://github.com/winfsp/winfsp";
-use crate::components::{Button, Card};
-use rust_i18n::t;
+
 fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
+}
+fn state_name(key: &str) -> String {
+    match key {
+        "ready" => t!("adp.ready"),
+        "limited" => t!("adp.limited"),
+        "full" => t!("adp.full"),
+        "low" => t!("adp.low"),
+        "paused" => t!("adp.paused"),
+        "offline" => t!("adp.off"),
+        "auth" => t!("adp.auth_needed"),
+        "clean" => t!("adp.clean"),
+        "uploading" => t!("adp.uploading"),
+        "blocked" => t!("adp.blocked"),
+        "readonly" => t!("adp.readonly"),
+        "draining" => t!("adp.drain"),
+        "conflict" => t!("adp.conflicts"),
+        "dirty" | "rename" | "mkdir" | "import" => t!("adp.pending"),
+        "migrate" => t!("adp.migrate"),
+        "restore" => t!("adp.restore"),
+        "retry" => t!("adp.waiting"),
+        "trashed" => t!("adp.trashed"),
+        "delete" => t!("adp.deleting"),
+        _ => return key.to_owned(),
+    }
+    .into_owned()
 }
 fn bytes(v: &Value, k: &str) -> String {
     format_size(v[k].as_u64().unwrap_or(0))
@@ -39,12 +65,13 @@ fn google_url(s: &str) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum View {
+pub(crate) enum View {
     #[default]
     Accounts,
     Transfers,
     Trash,
     Snapshots,
+    Versions,
 }
 impl View {
     fn name(self) -> String {
@@ -53,6 +80,7 @@ impl View {
             Self::Transfers => t!("adp.transfers").into_owned(),
             Self::Trash => t!("adp.trash").into_owned(),
             Self::Snapshots => t!("adp.snapshots").into_owned(),
+            Self::Versions => t!("adp.versions").into_owned(),
         }
     }
     fn method(self) -> Option<&'static str> {
@@ -61,6 +89,7 @@ impl View {
             Self::Transfers => Some("transfer.list"),
             Self::Trash => Some("trash.list"),
             Self::Snapshots => Some("snapshot.list"),
+            Self::Versions => Some("file.revisions"),
         }
     }
 }
@@ -71,6 +100,7 @@ enum Action {
     Tab(View),
     Rpc(&'static str, Value),
     Import,
+    Save(&'static str, Value, String),
     Login(String),
     Copy(String),
     Open(String),
@@ -79,6 +109,7 @@ enum Action {
 #[derive(Default)]
 struct Data {
     usage: Value,
+    local_file: bool,
     selected: Option<Value>,
     items: Vec<Value>,
 }
@@ -86,19 +117,20 @@ impl Data {
     fn read(path: Option<&Path>, view: View) -> io::Result<Self> {
         let usage = call("pool.status", &Value::Null, QUICK)?;
         let selected = path
-            .filter(|p| contains(p) && p.parent().is_some())
+            .filter(|p| view == View::Accounts && contains(p) && p.parent().is_some())
             .map(|p| call("file.status", &json!({"path":p}), QUICK))
             .transpose()?;
         let items = if let Some(method) = view.method() {
             serde_json::from_value(call(
                 method,
-                &json!({"limit":100}),
+                &json!({"limit":100,"path":path}),
                 Duration::from_secs(10),
             )?)?
         } else {
             vec![]
         };
         Ok(Self {
+            local_file: path.is_some_and(|p| !contains(p) && p.is_file()),
             usage,
             selected,
             items,
@@ -139,6 +171,26 @@ fn perform(action: Action, shell: &dyn Shell, owner: Option<WindowRef>) -> io::R
         Action::Login(alias) => cli(&["account", "add", "--alias", &alias])?,
         Action::Rpc(method, args) => {
             let reply = call(method, &args, Duration::from_hours(24))?;
+            if method == "snapshot.diff" {
+                let added = reply["added_or_changed"].as_array().map_or(0, Vec::len);
+                let removed = reply["removed"].as_array().map_or(0, Vec::len);
+                let sample = ["added_or_changed", "removed"]
+                    .into_iter()
+                    .flat_map(|k| reply[k].as_array().into_iter().flatten())
+                    .filter_map(Value::as_str)
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                return Ok(format!(
+                    "{}  +/Δ {added}   − {removed}    {sample}",
+                    t!("adp.compare")
+                ));
+            }
+            if method == "snapshot.restore"
+                && let Some(output) = args["to"].as_str()
+            {
+                return Ok(output.into());
+            }
             if let Some(path) = reply["retained_local_copy"]
                 .as_str()
                 .or_else(|| reply["path"].as_str())
@@ -146,7 +198,9 @@ fn perform(action: Action, shell: &dyn Shell, owner: Option<WindowRef>) -> io::R
                 return Ok(path.to_owned());
             }
         }
-        Action::Copy(_) | Action::Open(_) => return Err(io::ErrorKind::InvalidInput.into()),
+        Action::Copy(_) | Action::Open(_) | Action::Save(..) => {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
     }
     Ok(t!("adp.done").into_owned())
 }
@@ -161,6 +215,9 @@ struct Panel {
     failed: bool,
 }
 pub(crate) fn open(shell: Arc<dyn Shell>, path: Option<PathBuf>, cx: &mut App) {
+    open_view(shell, path, View::Accounts, cx);
+}
+pub(crate) fn open_view(shell: Arc<dyn Shell>, path: Option<PathBuf>, view: View, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(830.), px(670.)), cx);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -176,7 +233,7 @@ pub(crate) fn open(shell: Arc<dyn Shell>, path: Option<PathBuf>, cx: &mut App) {
             let mut panel = Panel {
                 shell,
                 path,
-                view: View::Accounts,
+                view,
                 data: Data::default(),
                 busy: false,
                 notice: String::new(),
@@ -208,7 +265,55 @@ pub(crate) fn open(shell: Arc<dyn Shell>, path: Option<PathBuf>, cx: &mut App) {
 }
 
 impl Panel {
-    fn act(&mut self, action: Action, window: &Window, cx: &mut Context<Self>) {
+    fn save_to(
+        &mut self,
+        method: &'static str,
+        mut args: Value,
+        suggested: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root = if matches!(method, "file.import" | "file.copy") {
+            Some(PathBuf::from(text(&self.data.usage, "volume")))
+        } else {
+            std::env::var_os("USERPROFILE").map(PathBuf::from)
+        };
+        let Some(root) = root else {
+            return;
+        };
+        let choose = cx.prompt_for_new_path(&root, Some(suggested));
+        self.busy = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let selected = choose.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match selected {
+                    Ok(Ok(Some(path))) => {
+                        let key = if method == "file.import" {
+                            "path"
+                        } else {
+                            "to"
+                        };
+                        args[key] = json!(path);
+                        this.act(Action::Rpc(method, args), window, cx);
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        this.notice = err.to_string();
+                        this.failed = true;
+                    }
+                    Err(err) => {
+                        this.notice = err.to_string();
+                        this.failed = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match &action {
             Action::Open(url) => {
                 if url == WINFSP || google_url(url) {
@@ -228,6 +333,22 @@ impl Panel {
         if self.busy {
             return;
         }
+        if let Action::Save(method, args, suggested) = action {
+            self.save_to(method, args, &suggested, window, cx);
+            return;
+        }
+        let reload = matches!(
+            action,
+            Action::Login(_)
+                | Action::Rpc(
+                    "pool.refresh"
+                        | "account.pause"
+                        | "account.drain"
+                        | "account.resume"
+                        | "account.readonly",
+                    _
+                )
+        );
         if let Action::Tab(view) = &action {
             self.view = *view;
             self.data.items.clear();
@@ -254,6 +375,9 @@ impl Panel {
                 let result = match reply {
                     Ok((notice, Ok(data))) => {
                         this.data = data;
+                        if reload {
+                            crate::workspace::reload_places_everywhere(cx);
+                        }
                         notice
                     }
                     Ok((Err(e), _) | (_, Err(e))) => Err(e),
@@ -279,7 +403,9 @@ impl Panel {
 }
 
 fn button(id: String, title: impl Into<String>, action: Action, cx: &Context<Panel>) -> AnyElement {
-    Button::new(gpui::SharedString::from(id), title.into())
+    Button::new(gpui::SharedString::from(id.clone()), title.into())
+        .selector(id)
+        .key_stop()
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.act(action.clone(), window, cx);
         }))
@@ -369,23 +495,7 @@ impl Panel {
                     ))),
             )
     }
-    fn selected(&self, cx: &Context<Self>) -> Option<gpui::Div> {
-        let path = self.path.as_ref()?;
-        let volume = self.data.usage["volume"].as_str()?;
-        if super::drive(Path::new(volume)) != super::drive(path) {
-            return Some(card(
-                div()
-                    .child(heading(path.display().to_string()))
-                    .child(hint(t!("adp.snapshot_note").into_owned()))
-                    .child(row().child(button(
-                        "snapshot".into(),
-                        t!("adp.snapshot_create").into_owned(),
-                        Action::Rpc("snapshot.create", json!({"source":path})),
-                        cx,
-                    ))),
-            ));
-        }
-        let v = self.data.selected.as_ref()?;
+    fn file_actions(path: &Path, v: &Value, cx: &Context<Self>) -> gpui::Div {
         let mut buttons = row();
         let link = text(v, "link");
         if google_url(link) {
@@ -404,7 +514,30 @@ impl Panel {
                 ));
         }
         let pinned = v["pinned"] == true;
-        if !text(v, "mime").starts_with("application/vnd.google-apps.") || v["dir"] == true {
+        let doc = text(v, "mime").starts_with("application/vnd.google-apps.") && v["dir"] != true;
+        if doc {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            let office = match text(v, "mime") {
+                "application/vnd.google-apps.document" => Some("docx"),
+                "application/vnd.google-apps.spreadsheet" => Some("xlsx"),
+                "application/vnd.google-apps.presentation" => Some("pptx"),
+                _ => None,
+            };
+            if let Some(format) = office {
+                for ext in [format, "pdf"] {
+                    buttons = buttons.child(button(
+                        format!("doc-{ext}"),
+                        format!("{} {}", t!("adp.export"), ext.to_ascii_uppercase()),
+                        Action::Save(
+                            "file.export",
+                            json!({"path":path,"format":ext}),
+                            format!("{name}.{ext}"),
+                        ),
+                        cx,
+                    ));
+                }
+            }
+        } else {
             buttons = buttons
                 .child(button(
                     "pin".into(),
@@ -423,7 +556,37 @@ impl Panel {
                     cx,
                 ));
         }
-        if v["state"] != "clean" {
+        if !doc && v["dir"] != true && !text(v, "remote").is_empty() {
+            buttons = buttons.child(button(
+                "versions".into(),
+                t!("adp.versions").into_owned(),
+                Action::Tab(View::Versions),
+                cx,
+            ));
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            buttons = buttons.child(button(
+                "download".into(),
+                t!("adp.download").into_owned(),
+                Action::Save("file.download", json!({"path":path}), name.clone()),
+                cx,
+            ));
+            if v["readonly"] == true {
+                buttons = buttons.child(button(
+                    "import-copy".into(),
+                    t!("adp.import_copy").into_owned(),
+                    Action::Save("file.copy", json!({"path":path}), name),
+                    cx,
+                ));
+            }
+        }
+        if matches!(
+            text(v, "state"),
+            "dirty" | "rename" | "import" | "migrate" | "mkdir"
+        ) {
             buttons = buttons.child(button(
                 "now".into(),
                 t!("adp.upload").into_owned(),
@@ -431,6 +594,93 @@ impl Panel {
                 cx,
             ));
         }
+        buttons
+    }
+    fn snapshot_actions(
+        &self,
+        mut tools: gpui::Div,
+        index: usize,
+        item: &Value,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let id = text(item, "id");
+
+        let folder = Path::new(text(item, "path")).parent();
+        if let Some(previous) = self
+            .data
+            .items
+            .iter()
+            .skip(index + 1)
+            .find(|v| Path::new(text(v, "path")).parent() == folder)
+        {
+            tools = tools.child(button(
+                format!("diff-{id}"),
+                t!("adp.compare").into_owned(),
+                Action::Rpc("snapshot.diff", json!({"left":previous["id"],"right":id})),
+                cx,
+            ));
+        }
+        tools = tools
+            .child(button(
+                format!("restore-{id}"),
+                t!("adp.restore_new").into_owned(),
+                Action::Save(
+                    "snapshot.restore",
+                    json!({"id":id}),
+                    format!("Restored-{id}"),
+                ),
+                cx,
+            ))
+            .child(button(
+                format!("export-{id}"),
+                t!("adp.delivery").into_owned(),
+                Action::Save(
+                    "snapshot.export",
+                    json!({"id":id}),
+                    format!("Delivery-{id}.zip"),
+                ),
+                cx,
+            ));
+        tools = tools.child(button(
+            format!("snap-{id}"),
+            t!("adp.snapshot_id").into_owned(),
+            Action::Copy(id.to_owned()),
+            cx,
+        ));
+
+        tools
+    }
+    fn selected(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+        let path = self.path.as_ref()?;
+        let volume = self.data.usage["volume"].as_str()?;
+        if super::drive(Path::new(volume)) != super::drive(path) {
+            if self.data.local_file {
+                let name = path.file_name()?.to_string_lossy().into_owned();
+                return Some(card(
+                    div()
+                        .child(heading(path.display().to_string()))
+                        .child(row().child(button(
+                            "upload-file".into(),
+                            t!("adp.import_copy").into_owned(),
+                            Action::Save("file.import", json!({"source":path}), name),
+                            cx,
+                        ))),
+                ));
+            }
+            return Some(card(
+                div()
+                    .child(heading(path.display().to_string()))
+                    .child(hint(t!("adp.snapshot_note").into_owned()))
+                    .child(row().child(button(
+                        "snapshot".into(),
+                        t!("adp.snapshot_create").into_owned(),
+                        Action::Rpc("snapshot.create", json!({"source":path})),
+                        cx,
+                    ))),
+            ));
+        }
+        let v = self.data.selected.as_ref()?;
+        let buttons = Self::file_actions(path, v, cx);
         let readonly = if v["readonly"] == true {
             t!("adp.readonly_suffix").into_owned()
         } else {
@@ -442,7 +692,7 @@ impl Panel {
                 .child(hint(format!(
                     "{}   ·   {}{}   ·   {}  {} / {}   ·   ID {}   ·   v{}",
                     text(v, "account"),
-                    text(v, "state"),
+                    state_name(text(v, "state")),
                     readonly,
                     t!("adp.cached").into_owned(),
                     bytes(v, "cached"),
@@ -450,6 +700,13 @@ impl Panel {
                     text(v, "remote"),
                     text(v, "version")
                 )))
+                .when(!text(v, "synced_at").is_empty(), |e| {
+                    e.child(hint(format!(
+                        "{}  {}",
+                        t!("adp.last_sync"),
+                        text(v, "synced_at")
+                    )))
+                })
                 .when(!text(v, "message").is_empty(), |e| {
                     e.child(hint(text(v, "message")))
                 })
@@ -466,7 +723,7 @@ impl Panel {
         };
         let mut buttons = row()
             .child(heading(format!("Google Drive   {name}{primary}")))
-            .child(hint(status))
+            .child(hint(state_name(status)))
             .child(div().flex_1());
         let rpc = |method, title| {
             button(
@@ -476,7 +733,7 @@ impl Panel {
                 cx,
             )
         };
-        if status == "ready" {
+        if matches!(status, "ready" | "low" | "full") {
             buttons = buttons
                 .child(rpc("account.pause", t!("adp.pause").into_owned()))
                 .child(rpc("account.readonly", t!("adp.readonly").into_owned()))
@@ -494,7 +751,7 @@ impl Panel {
         }
         if let Some(v) = &self.data.selected
             && v["readonly"] == false
-            && status == "ready"
+            && matches!(status, "ready" | "low")
             && v["state"] == "clean"
         {
             let (method, title) = if v["dir"] == true {
@@ -537,6 +794,9 @@ impl Panel {
         card(
             div()
                 .child(buttons)
+                .when(!text(a, "email").is_empty(), |e| {
+                    e.child(hint(text(a, "email")))
+                })
                 .child(bar)
                 .child(hint(format!(
                     "{} / {}    ·    {} {}    ·    {} {}",
@@ -596,9 +856,10 @@ impl Panel {
         if self.data.items.is_empty() {
             return view.child(hint(t!("adp.empty").into_owned()));
         }
-        for item in &self.data.items {
+        for (index, item) in self.data.items.iter().enumerate() {
             let id = text(item, "id");
             let state = text(item, "state");
+            let state_label = state_name(state);
             let action = match (self.view, state) {
                 (View::Transfers, "blocked" | "retry") => {
                     Some(("transfer.retry", t!("adp.retry").into_owned()))
@@ -610,7 +871,7 @@ impl Panel {
                 _ => None,
             };
             let mut tools = row().child(hint(format!(
-                "{}    ·    {state}    ·    {} / {}",
+                "{}    ·    {state_label}    ·    {} / {}",
                 text(item, "account"),
                 bytes(item, "sent"),
                 bytes(item, "size")
@@ -623,17 +884,34 @@ impl Panel {
                     cx,
                 ));
             }
+            if self.view == View::Versions {
+                let named = self
+                    .path
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                tools = row()
+                    .child(hint(format!("v{id}    {}", text(item, "modifiedTime"))))
+                    .child(button(
+                        format!("rev-{id}"),
+                        t!("adp.save_copy").into_owned(),
+                        Action::Save(
+                            "file.revision",
+                            json!({"path":self.path,"revision":id}),
+                            format!("v{id}-{named}"),
+                        ),
+                        cx,
+                    ));
+            }
             if self.view == View::Snapshots {
-                tools = tools.child(button(
-                    format!("snap-{id}"),
-                    t!("adp.snapshot_id").into_owned(),
-                    Action::Copy(id.to_owned()),
-                    cx,
-                ));
+                tools = self.snapshot_actions(tools, index, item, cx);
             }
             view = view.child(card(
                 div()
-                    .child(heading(text(item, "path")))
+                    .when(self.view != View::Versions, |e| {
+                        e.child(heading(text(item, "path")))
+                    })
                     .child(tools)
                     .when(!text(item, "message").is_empty(), |e| {
                         e.child(hint(text(item, "message")))
@@ -663,6 +941,9 @@ impl Render for Panel {
                     cx,
                 ))
             };
+        }
+        if self.view == View::Versions {
+            tabs = tabs.child(heading(View::Versions.name()));
         }
         tabs = tabs.child(div().flex_1()).child(button(
             "refresh".into(),
@@ -721,6 +1002,61 @@ impl Render for Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[gpui::test]
+    fn management_controls_follow_the_selected_object_and_account_policy(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (panel,cx)=cx.add_window_view(|_,_|Panel{
+            shell:Arc::new(crate::platform::SystemShell),
+            path:Some(PathBuf::from(r"X:\notes.txt")),
+            view:View::Accounts,
+            data:Data{
+                usage:json!({"volume":"X:\\","online":true,"accounts":[
+                    {"alias":"A","status":"ready","primary":true,"capacity":2048,"used":20},
+                    {"alias":"B","status":"readonly","capacity":4096,"used":1024}]}),
+                selected:Some(json!({"path":"X:\\notes.txt","account":"A","state":"clean","mime":"text/plain","remote":"doc","readonly":false})),
+                ..Default::default()
+            },
+            busy:false,notice:String::new(),failed:false,
+        });
+        cx.simulate_resize(size(px(830.), px(670.)));
+        cx.run_until_parked();
+        for id in [
+            "sync",
+            "offline",
+            "versions",
+            "pin",
+            "free",
+            "account.pause-A",
+            "account.resume-B",
+        ] {
+            assert!(cx.debug_bounds(id).is_some(), "missing control {id}");
+        }
+        assert!(cx.debug_bounds("place-B").is_none());
+        panel.update(cx, |p, cx| {
+            p.data.usage["accounts"][1]["status"] = json!("ready");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("place-B").is_some());
+        panel.update(cx,|p,cx|{
+            p.data.selected=Some(json!({"mime":"application/vnd.google-apps.document","state":"clean","readonly":true}));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("doc-pdf").is_some());
+        assert!(cx.debug_bounds("doc-docx").is_some());
+        assert!(cx.debug_bounds("pin").is_none());
+        panel.update(cx, |p, cx| {
+            p.view = View::Transfers;
+            p.data.items = vec![json!({"id":"one","path":"X:\\notes.txt","state":"conflict"})];
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(640.), px(410.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("conflict.resolve-one").is_some());
+    }
+
     #[test]
     fn opens_only_google_web_links() {
         assert!(google_url("https://drive.google.com/file/d/123/view"));

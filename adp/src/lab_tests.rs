@@ -32,7 +32,10 @@ pub fn lab(count: usize) -> Result<(tempfile::TempDir, Arc<Lab>, Arc<Engine>)> {
                 root: "root".into(),
                 primary: i == 0,
                 policy: String::new(),
+                email: String::new(),
                 status: "ready".into(),
+                limited_until: 0,
+                failures: 0,
                 capacity: (10 + i as u64) * GIB,
                 used: 0,
                 reserved: 0,
@@ -255,6 +258,19 @@ fn simultaneous_view_of_shared_objects_is_read_only() -> Result<()> {
         assert_ne!(files[0].path, files[1].path);
         assert!(p.write(&files[0].id, 0, b"x", false, false).is_err());
     }
+    let flag = std::sync::atomic::AtomicBool::new(false);
+    let files = p.search("shared: ext:txt", 50, &flag)?;
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|f| f.sources == ["A", "B"]));
+    let a = p.list("/@Accounts/A")?.remove(0);
+    let mut o = db::object(&p.db.lock(), "A", &a.remote)?.unwrap();
+    o.trashed = true;
+    d.external("A", o)?;
+    p.sync_account("A", false)?;
+    assert!(p.stat(&a.path).is_err());
+    let after = p.search("shared: ext:txt", 50, &flag)?;
+    assert_eq!(after.len(), 2);
+    assert!(after.iter().any(|f| f.sources == ["B"]));
     Ok(())
 }
 
@@ -310,6 +326,30 @@ fn million_names() -> Result<()> {
     let first = started.elapsed();
     assert_eq!(rows.collect::<std::io::Result<Vec<_>>>()?.len(), 9999);
     let all = started.elapsed();
+    let mut list_time = vec![];
+    let mut first_time = vec![];
+    let mut status_time = vec![];
+    for num in 0..25 {
+        let path = format!("group-{num:02}");
+        let start = Instant::now();
+        assert_eq!(p.list(&format!("/{path}"))?.len(), 10000);
+        list_time.push(start.elapsed());
+        let start = Instant::now();
+        let _one = fs::read_dir(root.join(&path))?
+            .next()
+            .context("expected first result")??;
+        first_time.push(start.elapsed());
+        let start = Instant::now();
+        assert_eq!(p.summary()?["files"], 1_000_000);
+        status_time.push(start.elapsed());
+    }
+    list_time.sort_unstable();
+    first_time.sort_unstable();
+    status_time.sort_unstable();
+    eprintln!(
+        "25 distinct 10k directories P95: SQLite {:?}, WinFsp first {:?}, pool summary {:?}",
+        list_time[23], first_time[23], status_time[23]
+    );
     let mut memory = PROCESS_MEMORY_COUNTERS::default();
     // SAFETY: the pseudo-handle refers to this test process and the counter buffer is writable.
     let ok = unsafe {
@@ -576,5 +616,258 @@ fn lost_database_restores_members_roots_preferences_and_content() -> Result<()> 
     let mut buf = [0; 5];
     p.read(&doc.id, 0, &mut buf)?;
     assert_eq!(&buf, b"first");
+    Ok(())
+}
+
+#[test]
+fn pinned_directory_receives_new_cloud_versions_offline() -> Result<()> {
+    use crate::provider::Drive;
+    let (_tmp, d, p) = members(2)?;
+    let dir = p.create("/offline", true)?;
+    p.process(&dir.id)?;
+    p.pin(&dir.id, true)?;
+    let n = put(&p, "/offline/document", b"pinned")?;
+    let mut cloud = d.stat("A", &n.remote)?.unwrap();
+    cloud.name = "updated".into();
+    d.external("A", cloud)?;
+    p.sync_account("A", false)?;
+    let updated = p.stat("/offline/updated")?;
+    assert!(updated.pinned);
+    assert_eq!(p.cache_bytes(&updated)?, 0);
+    p.refresh_pins("A")?;
+    p.online.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut buf = [0; 6];
+    p.read(&n.id, 0, &mut buf)?;
+    assert_eq!(&buf, b"pinned");
+    Ok(())
+}
+#[test]
+fn rate_limit_defers_the_assigned_job_without_switching_identities() -> Result<()> {
+    let (_tmp, d, p) = members(2)?;
+    let n = p.create("/rate", false)?;
+    p.write(&n.id, 0, b"write", false, false)?;
+    d.fault("A", "limited: HTTP 429")?;
+    assert!(p.process(&n.id).is_err());
+    let a = db::account(&p.db.lock(), "A")?;
+    assert!(a.rate_limited());
+    d.fault("A", "")?;
+    p.retry(&n.id)?;
+    assert!(p.process(&n.id).is_err());
+    assert_eq!(p.get(&n.id)?.account, "A");
+    let mut a = db::account(&p.db.lock(), "A")?;
+    a.limited_until = now() - 1;
+    db::put_account(&p.db.lock(), &a)?;
+    p.sync_account("A", false)?;
+    p.retry(&n.id)?;
+    p.process(&n.id)?;
+    assert_eq!(p.get(&n.id)?.account, "A");
+    Ok(())
+}
+
+#[test]
+fn snapshot_survives_remote_round_trip_diff_and_history_free_export() -> Result<()> {
+    let (tmp, _, p) = members(2)?;
+    let source = tmp.path().join("project");
+    fs::create_dir(&source)?;
+    fs::write(source.join("notes.txt"), "round trip")?;
+    fs::write(source.join(".env"), "skip")?;
+    let (n, _) = p.snapshot(&source)?;
+    while p.sync_next()? {}
+    p.release(&n.id)?;
+    let dest = tmp.path().join("restored");
+    p.restore_snapshot(&n.id, &dest)?;
+    assert_eq!(fs::read_to_string(dest.join("notes.txt"))?, "round trip");
+    assert!(!dest.join(".env").exists());
+    fs::write(source.join("notes.txt"), "new")?;
+    let (next, _) = p.snapshot(&source)?;
+    while p.sync_next()? {}
+    let diff = p.diff_snapshots(&n.id, &next.id)?;
+    assert_eq!(diff["added_or_changed"][0], "files/notes.txt");
+    let path = tmp.path().join("deliverables.zip");
+    assert_eq!(p.export_snapshot(&next.id, &path)?, 1);
+    assert!(p.export_snapshot(&next.id, &path).is_err());
+    let mut zip = zip::ZipArchive::new(fs::File::open(path)?)?;
+    assert_eq!(zip.len(), 1);
+    assert_eq!(zip.by_index(0)?.name()?, "notes.txt");
+    Ok(())
+}
+
+#[test]
+fn bounded_text_preview_and_recent_filters_do_not_trigger_bulk_reads() -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    let (_tmp, _, p) = members(2)?;
+    let n = put(&p, "/notes.md", &vec![b'x'; 512 * 1024])?;
+    p.release(&n.id)?;
+    assert_eq!(p.head(&n)?.len(), 65536);
+    assert_eq!(p.cache_bytes(&n)?, 0);
+    let cancel = AtomicBool::new(false);
+    assert!(
+        p.search_under("recent:", 20, None, true, &cancel)?
+            .is_empty()
+    );
+    p.read(&n.id, 0, &mut [0; 3])?;
+    assert_eq!(
+        p.search_under("recent:", 20, None, true, &cancel)?[0].id,
+        n.id
+    );
+    Ok(())
+}
+
+#[test]
+fn low_space_keeps_dirty_bytes_and_rejects_growth() -> Result<()> {
+    let (tmp, d, p) = members(2)?;
+    let n = p.create("/pending", false)?;
+    p.write(&n.id, 0, b"protected", false, false)?;
+    p.flush(&n.id)?;
+    let mut cfg = p.cfg.clone();
+    drop(p);
+    cfg.min_free = u64::MAX;
+    let p = Engine::open(tmp.path(), cfg, d)?;
+    let err = p.write(&n.id, 0, b"growing", true, false).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+        Some(112)
+    );
+    assert!(p.release(&n.id).is_err());
+    assert_eq!(fs::read(p.dirty(&n.id))?, b"protected");
+    Ok(())
+}
+
+#[test]
+fn changes_after_start_cursor_repair_a_paginated_listing() -> Result<()> {
+    let (_tmp, d, p) = members(2)?;
+    d.fault("A", "between-pages")?;
+    p.sync_account("A", true)?;
+    let n = p.stat("/@Accounts/A/arrived-between-pages.txt")?;
+    assert!(n.readonly);
+    let flag = std::sync::atomic::AtomicBool::new(false);
+    assert_eq!(p.search("account:A gcontent:between", 10, &flag)?.len(), 1);
+    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(p.search("gcontent:between", 10, &flag)?.is_empty());
+    Ok(())
+}
+#[test]
+fn removed_remote_revokes_its_cached_content() -> Result<()> {
+    use crate::provider::Drive;
+    let (_tmp, d, p) = members(2)?;
+    let n = put(&p, "/access.txt", b"protected")?;
+    p.pin(&n.id, true)?;
+    assert_eq!(p.cache_bytes(&n)?, 9);
+    d.trash("A", &n.remote, true)?;
+    p.sync_account("A", false)?;
+    assert!(p.stat(&n.path).is_err());
+    assert!(p.read(&n.id, 0, &mut [0; 1]).is_err());
+    assert_eq!(p.cache_bytes(&n)?, 0);
+    Ok(())
+}
+
+#[test]
+fn retained_migration_has_one_writable_path_even_after_rebuild() -> Result<()> {
+    let (tmp, d, p) = members(2)?;
+    let original = put(&p, "/keep.bin", b"move without deleting")?;
+    p.migrate(&original.id, "B", false)?;
+    assert!(p.process(&original.id)?);
+    let check = |p: &Engine| -> Result<()> {
+        let f = p.stat("/keep.bin")?;
+        assert_eq!(f.account, "B");
+        assert_eq!(f.id, original.id);
+        assert_eq!(p.list("/")?.iter().filter(|n| !n.dir).count(), 1);
+        let old = p.stat("/@Accounts/A/keep.bin")?;
+        assert_eq!(old.remote, original.remote);
+        assert!(old.readonly);
+        assert!(p.delete(&old.id).is_err());
+        Ok(())
+    };
+    for a in ["A", "B"] {
+        p.sync_account(a, true)?;
+    }
+    check(&p)?;
+    let cfg = p.cfg.clone();
+    drop(p);
+    let dir = tmp.path().join("metadata");
+    fs::rename(dir.join("pool.db"), dir.join("original.db"))?;
+    let p = Engine::open(tmp.path(), cfg, d)?;
+    p.prepare_rebuild()?;
+    for a in ["A", "B"] {
+        p.sync_account(a, true)?;
+    }
+    check(&p)
+}
+
+#[test]
+fn headless_download_uses_cached_data_and_never_overwrites() -> Result<()> {
+    let (tmp, _d, p) = members(1)?;
+    let n = put(&p, "/local.bin", b"headless")?;
+    let local = tmp.path().join("download.bin");
+    let params = serde_json::json!({"path":n.path,"to":local});
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    p.online.store(false, std::sync::atomic::Ordering::Release);
+    p.dispatch("file.download", &params, &cancel)?;
+    assert_eq!(fs::read(&local)?, b"headless");
+    fs::write(&local, b"prior data")?;
+    assert!(p.dispatch("file.download", &params, &cancel).is_err());
+    assert_eq!(fs::read(local)?, b"prior data");
+    assert!(p.dispatch("file.revisions", &params, &cancel).is_err());
+    Ok(())
+}
+
+#[test]
+fn large_new_file_reselects_account_after_live_quota_check() -> Result<()> {
+    let (_tmp, d, p) = members(2)?;
+    let n = p.create("/large", false)?;
+    p.truncate(&n.id, 64 * MIB)?;
+    d.set_limit("A", 270 * MIB)?;
+    assert!(p.process(&n.id)?);
+    let f = p.get(&n.id)?;
+    assert_eq!(f.account, "B");
+    assert_eq!(f.size, 64 * MIB);
+    Ok(())
+}
+
+#[test]
+fn abrupt_exit_on_either_side_of_sqlite_commit_is_atomic() -> Result<()> {
+    const CHILD: &str = "ADP_TEST_SQLITE_EXIT";
+    if let Some(phase) = std::env::var_os(CHILD) {
+        let dir = std::env::current_dir()?;
+        let db = db::open(&dir.join("metadata").join("pool.db"))?;
+        let tx = db.unchecked_transaction()?;
+        let mut n = db::resolve(&tx, "/before")?;
+        db::relocate(&tx, &mut n, "/after")?;
+        db::record(&tx, &n.id, "rename", "/before")?;
+        if phase == "commit" {
+            tx.commit()?;
+        }
+        // Bypass all SQLite and Rust destructors, including Transaction::drop.
+        std::process::exit(74);
+    }
+    for (phase, retained, absent) in [
+        ("rollback", "/before", "/after"),
+        ("commit", "/after", "/before"),
+    ] {
+        let (tmp, d, p) = members(2)?;
+        let n = p.create("/before", false)?;
+        p.write(&n.id, 0, b"saved", false, false)?;
+        p.flush(&n.id)?;
+        let cfg = p.cfg.clone();
+        drop(p);
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .current_dir(tmp.path())
+            .env(CHILD, phase)
+            .args([
+                "--exact",
+                "lab_tests::abrupt_exit_on_either_side_of_sqlite_commit_is_atomic",
+            ])
+            .output()?;
+        assert_eq!(child.status.code(), Some(74), "{child:?}");
+        let p = Engine::open(tmp.path(), cfg, d)?;
+        assert_eq!(p.stat(retained)?.id, n.id);
+        assert!(p.stat(absent).is_err());
+        assert_eq!(p.doctor()?["integrity"], "ok");
+        assert!(p.process(&n.id)?);
+        p.release(&n.id)?;
+        let mut data = [0; 5];
+        p.read(&n.id, 0, &mut data)?;
+        assert_eq!(&data, b"saved");
+    }
     Ok(())
 }
