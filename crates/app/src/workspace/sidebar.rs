@@ -723,6 +723,8 @@ impl Sidebar {
 /// (which lists it with the window's services) or build a menu that names tabs itself. The
 /// workspace subscribes to these. More come as more of the sidebar draws itself.
 pub(super) enum SidebarEvent {
+    Pool(crate::adp::panel::View),
+    PoolSearch(&'static str),
     /// A row of `path` was clicked (`modifiers`: Ctrl opens it in a new tab).
     Open {
         path: PathBuf,
@@ -735,7 +737,10 @@ pub(super) enum SidebarEvent {
     },
     /// The folder `path` of the tree under the favorites (`favorite`) or This PC is to expand
     /// or collapse.
-    ToggleFolder { path: PathBuf, favorite: bool },
+    ToggleFolder {
+        path: PathBuf,
+        favorite: bool,
+    },
     /// One of the sidebar's actions, as a menu row would run it.
     Action(SidebarAction),
     /// A menu the sidebar built (a heading's) opens at `position`.

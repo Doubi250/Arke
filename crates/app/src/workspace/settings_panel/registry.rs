@@ -509,6 +509,15 @@ pub(super) static ROWS: &[Row] = &[
         &s.language
     ))),
     Row::new(
+        (P::General, G::GeneralTop, 20),
+        "drive-pool",
+        "adp.manage",
+        general::drive_pool,
+    )
+    .windows()
+    .when(|_| crate::adp::mounted())
+    .words(&["Google Drive", "Arke Drive Pool"]),
+    Row::new(
         (P::General, G::Startup, 10),
         "autostart",
         "settings.autostart",

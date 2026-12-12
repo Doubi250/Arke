@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 struct Connection {
     letter: u8,
     session: Value,
+    capacities: Arc<Vec<(PathBuf, u64, u64)>>,
 }
 
 static ACTIVE: RwLock<Option<Connection>> = RwLock::new(None);
@@ -82,7 +83,38 @@ fn discover() -> io::Result<(Connection, Value)> {
             root == format!("{}:\\", char::from(*l)) && status["volume"] == session["volume"]
         })
         .ok_or(io::ErrorKind::InvalidData)?;
-    Ok((Connection { letter, session }, status))
+    let mut sizes = vec![];
+    let mut add = |p: PathBuf, v: &Value| {
+        if let (Some(capacity), Some(free)) = (v["capacity"].as_u64(), v["available"].as_u64()) {
+            sizes.push((p, free, capacity));
+        }
+    };
+    add(PathBuf::from(root), &status);
+    if let Some(members) = status["accounts"].as_array() {
+        for a in members {
+            if let Some(name) = a["alias"].as_str() {
+                add(Path::new(root).join("@Accounts").join(name), a);
+            }
+        }
+    }
+    Ok((
+        Connection {
+            letter,
+            session,
+            capacities: Arc::new(sizes),
+        },
+        status,
+    ))
+}
+
+pub(crate) fn free_space(path: &Path) -> Option<(u64, u64)> {
+    ACTIVE
+        .read()
+        .as_ref()?
+        .capacities
+        .iter()
+        .find(|(p, _, _)| p == path)
+        .map(|(_, free, size)| (*free, *size))
 }
 
 pub(crate) fn add_places(places: &mut Vec<Place>) -> Option<char> {
@@ -191,6 +223,7 @@ pub(crate) fn targeted(query: &str) -> bool {
                     | "conflict"
                     | "offline"
                     | "starred"
+                    | "recent"
                     | "shared"
             )
         })
