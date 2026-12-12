@@ -2,6 +2,10 @@
 
 将本人管理的 2–4 个个人 Google Drive 账号挂在一个 Windows 盘符下，支持其他应用直接读写。预发布版，先用有备份的测试文件完成下方验收。
 
+**从这里开始**　[Releases](https://github.com/Doubi250/Arke/releases) · [安装、升级与自动合并](docs/deployment.md) · [Actions](https://github.com/Doubi250/Arke/actions/workflows/adp.yml) · [Google 授权](docs/google-oauth.md) · [恢复手册](docs/recovery.md)
+
+安装后从开始菜单打开 **Arke Drive Pool**。盘内右键“管理统一云盘”进入“账号”，先导入桌面客户端 JSON，再逐个添加账号。原有 Arke 和 Scoop 配置独立保留。
+
 ## 安装与授权
 
 1. 在 Windows 11 x64 安装 [PowerShell 7.4+](https://github.com/PowerShell/PowerShell/releases) 和 [WinFsp 2.2](https://github.com/winfsp/winfsp/releases/tag/v2.2)。也可用 `winget install -e --id WinFsp.WinFsp`。运行个人用户会话，不要从管理员终端挂载。
@@ -53,9 +57,18 @@ OAuth 使用桌面回环、PKCE、openid、email、drive.readonly 和 drive.file
 
 ## 实号验收与回退
 
+在安装目录执行 `pwsh -NoProfile -File .\Test-GoogleDrivePool.ps1 -First A -Second B`。脚本在新建目录分别上传随机样本，清除缓存并重新下载核对 SHA-256。默认保留样本。可选 `-Cleanup` 仅在验证后把本轮样本移入回收站。CI 通过隔离后端检查该脚本，真实 Google 账号需要本人授权。
+
 确认两个别名和各自容量。用有备份的小文件写入新目录，看到队列归零后打开网页核对。用目录绑定让另一个新文件落到 B，核对 `info` 的账号、ID 和文件哈希。验证离线固定、保存后重启、只读原盘拒写和回收站恢复。勿用唯一副本。CI 以模拟账号进行读写，不需要 Google 密钥。
 
 更新前先关闭便携 Arke、确认队列清空并 `adp unmount`。保留 profile、缓存和原 ZIP。新版执行安装脚本，已有配置沿用。卸载用 `.\Uninstall.ps1`，保留上述数据及 WinFsp。撤销云端授权请在 Google 账号管理中操作。磁盘空间不足先释放已上传文件，授权失效先为原别名重新授权。诊断命令 `doctor`，日志在用户数据目录中的 daemon.log。
+
+## 使用与开发文档
+
+- [总体架构](docs/architecture.md) · [账号池](docs/account-pool.md) · [整文件分配](docs/allocation-policy.md) · [Windows 盘符](docs/filesystem.md)
+- [缓存与离线](docs/cache-and-offline.md) · [冲突与回收站](docs/conflict-resolution.md) · [OAuth](docs/google-oauth.md) · [Arke 功能入口](docs/arke-integration.md)
+- [IPC v1](docs/ipc-api.md) · [命令行](docs/cli.md) · [项目快照](docs/snapshot.md)
+- [测试与基准](docs/testing.md) · [恢复](docs/recovery.md) · [部署与自动合并](docs/deployment.md)
 
 [源码及合并流程](https://github.com/Doubi250/Arke) · 基于 [Koimsurai/Arke](https://github.com/Koimsurai/Arke) · AGPL-3.0
 
