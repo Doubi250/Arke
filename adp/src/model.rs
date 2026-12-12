@@ -252,7 +252,11 @@ pub fn choose<'a>(accounts: &'a [Account], affinity: &str, bytes: u64) -> Result
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Node {
+    /// Handle and queue key. A replacement may originate from a new temporary file.
     pub id: String,
+    /// Stable cloud identity inherited across atomic replacements.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub logical_id: String,
     pub path: String,
     pub dir: bool,
     pub size: u64,
@@ -284,6 +288,13 @@ impl Node {
             updated: t,
             state: "clean".into(),
             ..Default::default()
+        }
+    }
+    pub fn logical_id(&self) -> &str {
+        if self.logical_id.is_empty() {
+            &self.id
+        } else {
+            &self.logical_id
         }
     }
     pub fn name(&self) -> &str {

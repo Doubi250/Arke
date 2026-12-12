@@ -19,6 +19,8 @@ pub struct Engine {
     pub db: Mutex<Connection>,
     pub(crate) names: Mutex<crate::search::Names>,
     pub drive: Arc<dyn Drive>,
+    pub events: crate::events::Events,
+    pub(crate) uploads: crate::limits::Uploads,
     pub online: AtomicBool,
     pub stop: AtomicBool,
     pub last_view: AtomicI64,
@@ -26,6 +28,7 @@ pub struct Engine {
     pub(crate) active: Mutex<HashSet<String>>,
     pub(crate) synchronizing: Mutex<HashSet<String>>,
     pub(crate) dirs: Mutex<()>,
+    pub(crate) registration: Mutex<()>,
     pub(crate) blocks: Vec<Mutex<()>>,
     pub(crate) writes: Vec<Mutex<()>>,
     pub(crate) changes: Mutex<Vec<String>>,
@@ -60,6 +63,8 @@ impl Engine {
             db: Mutex::new(c),
             names: Mutex::default(),
             drive,
+            events: Default::default(),
+            uploads: Default::default(),
             online: AtomicBool::new(true),
             stop: AtomicBool::new(false),
             last_view: AtomicI64::new(0),
@@ -67,6 +72,7 @@ impl Engine {
             active: Mutex::default(),
             synchronizing: Mutex::default(),
             dirs: Mutex::default(),
+            registration: Mutex::default(),
             blocks: (0..127).map(|_| Mutex::new(())).collect(),
             writes: (0..127).map(|_| Mutex::new(())).collect(),
             changes: Mutex::default(),
@@ -78,6 +84,10 @@ impl Engine {
         self.online.load(Ordering::Relaxed)
     }
     pub fn notify(&self, path: &str) {
+        self.events.publish(
+            "change",
+            serde_json::json!({"path":self.cfg.windows_path(path)}),
+        );
         let mut events = self.changes.lock();
         if events.len() < 4096 {
             events.push(path.to_owned());
@@ -160,13 +170,14 @@ impl Engine {
         db::list(&c, &n.path)
     }
     pub fn create(&self, input: &str, dir: bool) -> Result<Node> {
-        self.create_with(input, dir, None)
+        self.create_with(input, dir, None, None)
     }
     pub(crate) fn create_with(
         &self,
         input: &str,
         dir: bool,
         import: Option<(&Path, u64, &str)>,
+        staged: Option<tempfile::NamedTempFile>,
     ) -> Result<Node> {
         let path = self.cfg.path(input)?;
         ensure!(
@@ -202,13 +213,17 @@ impl Engine {
             )?;
         } else {
             n.mark(if dir { "mkdir" } else { "dirty" });
-            if !dir {
+            if let Some(temp) = staged {
+                n.size = temp.as_file().metadata()?.len();
+                temp.persist_noclobber(self.dirty(&n.id))?;
+            } else if !dir {
                 File::create_new(self.dirty(&n.id))?.sync_all()?;
             }
         }
         db::save(&tx, &n)?;
         db::record(&tx, &n.id, "create", "")?;
         tx.commit()?;
+        self.notify(&n.path);
         Ok(n)
     }
     pub fn confirm_delete(&self, id: &str) -> Result<()> {
@@ -286,6 +301,8 @@ impl Engine {
             if n.remote.is_empty() && !target.remote.is_empty() {
                 ensure!(n.state == "dirty", io(ErrorKind::PermissionDenied));
                 n.account = target.account.clone();
+                n.logical_id = target.logical_id().to_owned();
+                n.created = target.created;
                 n.remote = std::mem::take(&mut target.remote);
                 n.version = target.version.clone();
                 n.pinned = target.pinned;
@@ -406,6 +423,8 @@ impl Engine {
         current.modified = now();
         current.mark("dirty");
         db::save(&c, &current)?;
+        self.events
+            .publish("write", serde_json::json!({"id":id,"size":size}));
         Ok(current)
     }
     pub fn flush(&self, id: &str) -> Result<()> {
@@ -427,6 +446,7 @@ impl Engine {
     }
     pub fn read(&self, id: &str, offset: u64, out: &mut [u8]) -> Result<usize> {
         let n = self.get(id)?;
+        ensure!(n.state != "removed", io(ErrorKind::NotFound));
         ensure!(!n.dir, io(ErrorKind::IsADirectory));
         let size = out.len().min(n.size.saturating_sub(offset) as usize);
         if size == 0 {

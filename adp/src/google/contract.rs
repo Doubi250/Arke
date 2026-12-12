@@ -127,6 +127,9 @@ impl Rig {
             http,
             api: format!("{base}/drive/v3"),
             media: format!("{base}/upload/drive/v3"),
+            metadata: Default::default(),
+            downloads: Default::default(),
+            thumbnails: Default::default(),
         };
         Ok(Self {
             base,

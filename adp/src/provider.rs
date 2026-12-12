@@ -232,6 +232,11 @@ impl Drive for Lab {
         if q.starts_with("trashed=false") {
             rows.retain(|o| !o.trashed);
         }
+        if let Some((prefix, _)) = q.split_once("' in parents")
+            && let Some((_, id)) = prefix.rsplit_once('\'')
+        {
+            rows.retain(|o| o.parent() == id);
+        }
         if !q.is_empty() && !q.starts_with("trashed=") {
             rows.retain(|o| lower(&o.name).contains(&lower(q)))
         }

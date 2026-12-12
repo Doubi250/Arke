@@ -40,6 +40,8 @@ impl Engine {
         Ok(())
     }
     pub fn register(&self, alias: &str, subject: &str, primary: bool) -> Result<()> {
+        let _registration = self.registration.lock();
+        ensure!(self.online(), "offline");
         self.check_member(alias, subject)?;
         self.drive.verify_member(alias, subject)?;
         let existing = db::accounts(&self.db.lock())?
@@ -122,12 +124,11 @@ impl Engine {
         db::put_account(&tx, &a)?;
         db::put_object(&tx, alias, &root, "local")?;
         db::bind(&tx, ROOT, alias, &a.root)?;
-        let mut n = Node::new(&child(SOURCES, alias), true);
-        n.id = stable(&format!("source-root:{}", a.sub));
-        n.readonly = true;
-        n.account = alias.into();
-        db::save(&tx, &n)?;
+        db::save(&tx, &crate::recovery::source_root(&a))?;
         tx.commit()?;
+        self.save_members(&c)?;
+        self.events.publish("account", crate::api::identity(&a));
+        self.notify(SOURCES);
         Ok(())
     }
     pub fn account_status(&self, alias: &str, status: &str, message: &str) -> Result<()> {
@@ -142,7 +143,12 @@ impl Engine {
             a.status = status.into();
             a.message = message.into();
         }
-        db::put_account(&c, &a)
+        db::put_account(&c, &a)?;
+        if matches!(status, "paused" | "draining" | "readonly" | "ready") {
+            self.save_members(&c)?;
+        }
+        self.events.publish("account", crate::api::identity(&a));
+        Ok(())
     }
     pub fn quota(&self, alias: &str) -> Result<()> {
         let q = self.drive.quota(alias)?;
@@ -162,7 +168,9 @@ impl Engine {
             .into();
             a.message.clear();
         }
-        db::put_account(&c, &a)
+        db::put_account(&c, &a)?;
+        self.events.publish("capacity", crate::api::identity(&a));
+        Ok(())
     }
     pub fn sync_account(&self, alias: &str, full: bool) -> Result<()> {
         ensure!(self.online(), "offline");
@@ -192,6 +200,17 @@ impl Engine {
         }
         let mut cursor = a.cursor.clone();
         if full || cursor.is_empty() {
+            self.drive.verify_member(alias, &a.sub)?;
+            let root = self.drive.stat(alias, &a.root)?;
+            ensure!(
+                root.as_ref().is_some_and(|r| r.dir()
+                    && !r.trashed
+                    && r.owned_by_me
+                    && r.is_app_authorized
+                    && r.property("adp") == self.cfg.pool
+                    && r.property("node") == ROOT),
+                "managed root unavailable or does not belong to this account"
+            );
             cursor = self.drive.start(alias)?;
             let epoch = uuid();
             let mut token = String::new();
@@ -318,7 +337,7 @@ impl Engine {
         )?;
         Ok(())
     }
-    fn materialize(
+    pub(crate) fn materialize(
         &self,
         c: &Connection,
         a: &Account,
@@ -406,6 +425,9 @@ impl Engine {
         };
         if n.dir && n.account != a.alias && !n.account.is_empty() && !n.deleted {
             return Ok(Some(n));
+        }
+        if n.path.is_empty() {
+            n.pinned = parent_node.pinned;
         }
         n.mime = o.mime_type.clone();
         n.link = o.web_view_link.clone();

@@ -75,6 +75,7 @@ impl Engine {
     }
     pub fn info(&self, n: &Node) -> Result<Value> {
         let mut v = serde_json::to_value(n)?;
+        v["logical_id"] = json!(n.logical_id());
         v["path"] = json!(self.cfg.windows_path(&n.path));
         v["cached"] = json!(if self.dirty(&n.id).exists() {
             n.size
@@ -100,48 +101,90 @@ impl Engine {
         ))
     }
     pub fn conflicts(&self, id: &str) -> Result<Value> {
+        let _write = self.writes[crate::engine::bucket(id)].lock();
         let n = self.get(id)?;
-        ensure!(n.state == "conflict", "no conflict");
-        let mut backup = None;
-        if self.dirty(&n.id).is_file() {
-            let copy = db::available_name(&self.db.lock(), parent(&n.path), n.name(), &uuid())?;
-            let mut path = copy.clone();
-            if path == n.path {
-                path = child(
-                    parent(&n.path),
-                    &suffix(n.name(), &format!("local-{}", now())),
-                );
-            }
-            let created = self.create(&path, false)?;
-            let target = self.dirty(&created.id);
-            fs::copy(self.dirty(&n.id), &target)?;
-            self.truncate(&created.id, target.metadata()?.len())?;
-            self.flush(&created.id)?;
-            backup = Some(path);
-        }
-        let item = self.drive.stat(&n.account, &n.remote)?;
+        ensure!(
+            n.state == "conflict" && !self.active.lock().contains(id),
+            "no idle conflict"
+        );
+        let item = if n.remote.is_empty() {
+            None
+        } else {
+            ensure!(self.online(), "offline");
+            self.drive.stat(&n.account, &n.remote)?
+        };
+        // Never expose an empty work file to the upload queue. Copy and flush
+        // first, then publish both sides of the conflict in one transaction.
+        let original = self.dirty(id);
+        let backup = if original.is_file() {
+            let mut local = Node::new("", false);
+            local.size = original.metadata()?.len();
+            self.space(local.size)?;
+            let mut temp = tempfile::NamedTempFile::new_in(self.cfg.cache.join("dirty"))?;
+            std::io::copy(&mut fs::File::open(&original)?, &mut temp)?;
+            temp.as_file().sync_all()?;
+            local.mark("dirty");
+            Some((local, temp))
+        } else {
+            None
+        };
         let c = self.db.lock();
         let tx = c.unchecked_transaction()?;
+        let mut next = db::node(&tx, id)?;
+        ensure!(
+            next.state == "conflict" && next.generation == n.generation,
+            "conflict changed"
+        );
+        let mut retained = None;
+        if let Some((mut local, temp)) = backup {
+            local.account = db::accounts(&tx)?
+                .into_iter()
+                .filter(|a| a.policy.is_empty())
+                .max_by_key(|a| (a.alias == n.account, a.primary, a.available()))
+                .context("enable a writable member for the local copy")?
+                .alias;
+            let dir = parent(&n.path);
+            let dir = if db::lookup(&tx, dir)?.is_some_and(|p| p.dir && !p.readonly) {
+                dir
+            } else {
+                "/"
+            };
+            local.path = db::available_name(
+                &tx,
+                dir,
+                &suffix(n.name(), &format!("local-{}", now())),
+                &local.id,
+            )?;
+            temp.persist_noclobber(self.dirty(&local.id))?;
+            db::save(&tx, &local)?;
+            db::record(&tx, &local.id, "conflict-copy", id)?;
+            retained = Some(self.cfg.windows_path(&local.path));
+        }
         tx.execute("DELETE FROM uploads WHERE node=?", [id])?;
-        let mut next = n.clone();
+        tx.execute("DELETE FROM tickets WHERE node=?", [id])?;
         if let Some(item) = item
             && !item.trashed
         {
-            next.version = item.version.clone();
-            next.size = item.size();
+            let a = db::account(&tx, &n.account)?;
             next.mark("clean");
-            next.readonly = !item.writable();
+            next.version.clear();
+            next.deleted = true;
+            db::save(&tx, &next)?;
             db::put_object(&tx, &n.account, &item, "resolved")?;
+            next = self
+                .materialize(&tx, &a, &item.id, &mut std::collections::HashSet::new())?
+                .context("failed to resolve the current cloud object")?;
         } else {
             next.deleted = true;
             next.mark("removed");
+            db::save(&tx, &next)?;
         }
-        db::save(&tx, &next)?;
+        db::record(&tx, id, "resolved", retained.as_deref().unwrap_or(""))?;
         tx.commit()?;
         drop(c);
-        if self.dirty(id).exists() {
+        if retained.is_some() {
             fs::rename(
-                self.dirty(id),
+                &original,
                 self.cfg
                     .cache
                     .join("recovery")
@@ -149,7 +192,7 @@ impl Engine {
             )?;
         }
         self.notify(&n.path);
-        Ok(json!({"retained_local_copy":backup,"remote":next}))
+        Ok(json!({"retained_local_copy":retained,"remote":next}))
     }
     pub fn doctor(&self) -> Result<Value> {
         let c = self.db.lock();
@@ -182,8 +225,14 @@ impl Engine {
         let ok = json!({"ok":true});
         let limit = args["limit"].as_u64().unwrap_or(2000).clamp(1, 5000) as i64;
         match method {
+            "events.wait" => Ok(self.events.listen(args, cancel, &self.stop)),
             "pool.status" | "pool.usage" => self.summary(),
             "doctor" => self.doctor(),
+            "index.backup" => Ok(json!({"path":self.backup_index()?})),
+            "pool.export" => self.export_map(&local_file(args, "to")?),
+            "pool.reconcile" => {
+                self.reconcile_map(&local_file(args, "from")?, args["apply"] == true)
+            }
             "pool.stop" => {
                 ensure!(
                     self.handles.lock().is_empty(),
@@ -198,6 +247,8 @@ impl Engine {
                     args["online"].as_bool().context("online must be boolean")?,
                     Ordering::Relaxed,
                 );
+                self.events
+                    .publish("network", json!({"online":self.online()}));
                 Ok(ok)
             }
             "account.list" => Ok(self.summary()?["accounts"].take()),
@@ -223,6 +274,10 @@ impl Engine {
             }
             "pool.refresh" | "pool.rebuild" => {
                 let full = method == "pool.rebuild";
+                if full {
+                    self.prepare_rebuild()?;
+                }
+                let mut errors = Vec::new();
                 let all = db::accounts(&self.db.lock())?;
                 for a in all.into_iter().filter(|a| {
                     a.active()
@@ -230,8 +285,11 @@ impl Engine {
                             .as_str()
                             .is_none_or(|s| s.eq_ignore_ascii_case(&a.alias))
                 }) {
-                    self.sync_account(&a.alias, full)?;
+                    if let Err(err) = self.sync_account(&a.alias, full) {
+                        errors.push(format!("{}: {err}", a.alias));
+                    }
                 }
+                ensure!(errors.is_empty(), "{}", errors.join(", "));
                 self.summary()
             }
             "directory.bind" => {
@@ -298,10 +356,8 @@ impl Engine {
                 self.space(n.size)?;
                 let mut temp = tempfile::NamedTempFile::new_in(self.cfg.cache.join("staging"))?;
                 self.copy_content(&n, temp.as_file_mut())?;
-                let new = self.create(string(args, "to")?, false)?;
-                fs::copy(temp.path(), self.dirty(&new.id))?;
-                let new = self.truncate(&new.id, n.size)?;
-                self.flush(&new.id)?;
+                temp.as_file().sync_all()?;
+                let new = self.create_with(string(args, "to")?, false, None, Some(temp))?;
                 self.info(&new)
             }
             "file.export" | "file.revision" => {

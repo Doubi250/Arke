@@ -1,0 +1,50 @@
+//! Blocking permits used by the HTTP and transfer workers. Waiting never owns
+//! a database transaction, and a failed request returns its permits on drop.
+use parking_lot::{Condvar, Mutex};
+use std::collections::HashMap;
+
+pub struct Gate<const N: usize> {
+    used: Mutex<usize>,
+    ready: Condvar,
+}
+impl<const N: usize> Default for Gate<N> {
+    fn default() -> Self {
+        Self {
+            used: Mutex::default(),
+            ready: Condvar::new(),
+        }
+    }
+}
+pub struct Permit<'a, const N: usize>(&'a Gate<N>);
+impl<const N: usize> Gate<N> {
+    pub fn enter(&self) -> Permit<'_, N> {
+        let mut used = self.used.lock();
+        self.ready.wait_while(&mut used, |count| *count >= N);
+        *used += 1;
+        Permit(self)
+    }
+}
+impl<const N: usize> Drop for Permit<'_, N> {
+    fn drop(&mut self) {
+        *self.0.used.lock() -= 1;
+        self.0.ready.notify_one();
+    }
+}
+#[derive(Default)]
+pub struct Uploads {
+    global: Gate<3>,
+    accounts: Mutex<HashMap<String, std::sync::Arc<Gate<2>>>>,
+}
+impl Uploads {
+    pub fn run<T>(&self, alias: &str, job: impl FnOnce() -> T) -> T {
+        let account = self
+            .accounts
+            .lock()
+            .entry(alias.to_owned())
+            .or_default()
+            .clone();
+        let _local = account.enter();
+        let _global = self.global.enter();
+        job()
+    }
+}

@@ -24,6 +24,9 @@ pub struct Google {
     http: Client,
     api: String,
     media: String,
+    metadata: crate::limits::Gate<4>,
+    downloads: crate::limits::Gate<4>,
+    thumbnails: crate::limits::Gate<4>,
 }
 fn string(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().into()
@@ -106,6 +109,9 @@ impl Google {
             http,
             api: API.into(),
             media: MEDIA.into(),
+            metadata: Default::default(),
+            downloads: Default::default(),
+            thumbnails: Default::default(),
         })
     }
     fn send(&self, a: &str, req: RequestBuilder) -> Result<Response> {
@@ -120,6 +126,7 @@ impl Google {
         Ok(res)
     }
     fn json(&self, a: &str, req: RequestBuilder) -> Result<Value> {
+        let _permit = self.metadata.enter();
         Ok(checked(self.send(a, req)?)?
             .json()
             .map_err(reqwest::Error::without_url)?)
@@ -327,6 +334,7 @@ impl Drive for Google {
         })
     }
     fn stat(&self, a: &str, remote: &str) -> Result<Option<Remote>> {
+        let _permit = self.metadata.enter();
         let res = self.send(
             a,
             self.http
@@ -339,6 +347,7 @@ impl Drive for Google {
         Ok(Some(checked(res)?.json()?))
     }
     fn range(&self, a: &str, remote: &str, offset: u64, size: u64) -> Result<Vec<u8>> {
+        let _permit = self.downloads.enter();
         ensure!(size > 0 && size <= BLOCK, "invalid range");
         let res = checked(
             self.send(
@@ -440,6 +449,7 @@ impl Drive for Google {
         Ok(serde_json::from_value(self.json(a, r)?)?)
     }
     fn thumbnail(&self, a: &str, remote: &str) -> Result<Vec<u8>> {
+        let _permit = self.thumbnails.enter();
         let v = self.json(
             a,
             self.http
@@ -461,6 +471,7 @@ impl Drive for Google {
         Ok(out)
     }
     fn export(&self, a: &str, remote: &str, mime: &str) -> Result<Vec<u8>> {
+        let _permit = self.downloads.enter();
         let res = checked(
             self.send(
                 a,
@@ -497,6 +508,7 @@ impl Drive for Google {
         Ok(Value::Array(items))
     }
     fn revision(&self, a: &str, remote: &str, rev: &str, out: &mut File) -> Result<()> {
+        let _permit = self.downloads.enter();
         let url = format!("{}/revisions/{}?alt=media", self.file(remote)?, id(rev)?);
         let mut res = checked(self.send(a, self.http.get(url))?)?;
         std::io::copy(&mut res, out)?;

@@ -61,6 +61,8 @@ enum Cmd {
     Status,
     Doctor,
     RebuildIndex,
+    /// Save and check a private point-in-time copy of the SQLite index and journal.
+    BackupIndex,
     List {
         path: String,
     },
@@ -165,6 +167,18 @@ enum AccountCommand {
 #[derive(Subcommand)]
 enum Pool {
     Usage,
+    /// Export only pool topology, preferred placement and snapshot checksums.
+    Export {
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Compare a rebuilt index with a topology manifest. Write local preferences only on --apply.
+    Reconcile {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        apply: bool,
+    },
     Bind {
         path: String,
         #[arg(long)]
@@ -364,6 +378,7 @@ fn run(cmd: Cmd) -> Result<Value> {
         Cmd::Status => simple("pool.status"),
         Cmd::Doctor => simple("doctor"),
         Cmd::RebuildIndex => simple("pool.rebuild"),
+        Cmd::BackupIndex => simple("index.backup"),
         Cmd::Client {
             action: Client::Import { file },
         } => {
@@ -404,6 +419,11 @@ fn run(cmd: Cmd) -> Result<Value> {
         },
         Cmd::Pool { action } => match action {
             Pool::Usage => simple("pool.usage"),
+            Pool::Export { to } => rpc("pool.export", json!({"to":std::path::absolute(to)?})),
+            Pool::Reconcile { from, apply } => rpc(
+                "pool.reconcile",
+                json!({"from":std::path::absolute(from)?,"apply":apply}),
+            ),
             Pool::Online => rpc("pool.online", json!({"online":true})),
             Pool::Offline => rpc("pool.online", json!({"online":false})),
             Pool::Bind { path, account } => {

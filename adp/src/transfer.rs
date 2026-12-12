@@ -128,13 +128,21 @@ impl Engine {
             }
             n
         };
-        let op = match n.state.as_str() {
-            "delete" => self.recycle(&n, true),
-            "restore" => self.recycle(&n, false),
-            "mkdir" | "rename" if n.dir => self.folder_change(&n),
-            _ => self.push(&n),
-        };
+        // Keep the claim through error publication. Otherwise a second worker can
+        // start the same generation while the first is still committing a retry.
+        let result = self.run_claimed(&n);
         self.active.lock().remove(id);
+        self.notify(&n.path);
+        result
+    }
+    fn run_claimed(&self, n: &Node) -> Result<bool> {
+        let id = n.id.as_str();
+        let op = match n.state.as_str() {
+            "delete" => self.recycle(n, true),
+            "restore" => self.recycle(n, false),
+            "mkdir" | "rename" if n.dir => self.folder_change(n),
+            _ => self.push(n),
+        };
         if let Err(e) = op {
             let msg = format!("{e:#}");
             let state = if msg.contains("conflict:") {
@@ -168,10 +176,8 @@ impl Engine {
                 }
                 tx.commit()?;
             }
-            self.notify(&n.path);
             return Err(e);
         }
-        self.notify(&n.path);
         Ok(true)
     }
     pub fn retry(&self, id: &str) -> Result<()> {
@@ -251,7 +257,7 @@ impl Engine {
                 name: n.name().into(),
                 parent: parent.clone(),
                 pool: self.cfg.pool.clone(),
-                node: n.id.clone(),
+                node: n.logical_id().into(),
                 directory: true,
                 ..Default::default()
             };
@@ -310,7 +316,7 @@ impl Engine {
                     name: n.name().to_string(),
                     parent: par,
                     pool: self.cfg.pool.clone(),
-                    node: n.id.clone(),
+                    node: n.logical_id().into(),
                     version: old.version,
                     existing: true,
                     directory: true,
@@ -391,11 +397,6 @@ impl Engine {
                 && a.available() >= needed,
             "target account unavailable or insufficient free space"
         );
-        let count:i64=tx.query_row("SELECT count(*) FROM uploads WHERE account=? AND node IN (SELECT id FROM nodes WHERE state='uploading')",[&alias],|r|r.get(0))?;
-        ensure!(
-            count < 2,
-            "retry: two transfers already running for this account"
-        );
         tx.execute(
             "INSERT INTO uploads(node,account,bytes,remote,generation) VALUES(?,?,?,?,?)",
             params![n.id, alias, needed as i64, remote, n.generation as i64],
@@ -471,6 +472,22 @@ impl Engine {
         forced: Option<&str>,
     ) -> Result<()> {
         let u = self.reserve(n, n.size, forced)?;
+        self.uploads.run(&u.account, || {
+            self.send_reserved(n, detail, body, forced, &u)
+        })
+    }
+    fn send_reserved(
+        &self,
+        n: &Node,
+        detail: &serde_json::Value,
+        body: Option<&Path>,
+        forced: Option<&str>,
+        u: &Upload,
+    ) -> Result<()> {
+        ensure!(
+            self.online() && !self.stop.load(std::sync::atomic::Ordering::Relaxed),
+            "retry: suspended"
+        );
         let a = &u.account;
         let par = self.physical_parent(parent(&n.path), a)?;
         let t = Target {
@@ -479,7 +496,7 @@ impl Engine {
             name: n.name().into(),
             parent: par,
             pool: self.cfg.pool.clone(),
-            node: n.id.clone(),
+            node: n.logical_id().into(),
             existing: !n.remote.is_empty() && forced.is_none(),
             version: n.version.clone(),
             directory: false,
@@ -512,7 +529,7 @@ impl Engine {
         };
         let mut recovered = None;
         if let Some(previous) = self.drive.stat(a, &u.id)? {
-            if previous.property("node") == n.id
+            if previous.property("node") == n.logical_id()
                 && previous.property("adp") == self.cfg.pool
                 && !previous.trashed
                 && previous.parent() == t.parent
@@ -533,6 +550,10 @@ impl Engine {
             bail!("conflict: original file removed")
         }
         let progress = |secret: &str, done: u64| -> Result<()> {
+            self.events.publish(
+                "progress",
+                serde_json::json!({"id":n.id,"account":a,"sent":done,"size":n.size}),
+            );
             let enc = if secret.is_empty() {
                 None
             } else {
@@ -584,7 +605,7 @@ impl Engine {
         ensure!(
             obj.id == t.id
                 && obj.parent() == t.parent
-                && obj.property("node") == n.id
+                && obj.property("node") == n.logical_id()
                 && obj.property("adp") == self.cfg.pool
                 && obj.owned_by_me
                 && obj.is_app_authorized
@@ -709,6 +730,26 @@ impl Engine {
         }
         Ok(())
     }
+    // Drive trashes an entire folder subtree. The local enumeration can lag
+    // behind a mobile upload, so require an empty remote listing on each member.
+    fn check_empty_folder(&self, alias: &str, id: &str) -> Result<()> {
+        let mut token = String::new();
+        let query = format!("trashed=false and '{id}' in parents");
+        loop {
+            let page = self.drive.files(alias, &token, &query)?;
+            if let Some(item) = page.rows.first() {
+                let n = db::bound(&self.db.lock(), alias, &item.id)?;
+                if n.is_some_and(|v| v.deleted && v.state == "delete") {
+                    bail!("retry: waiting for child trash operations")
+                }
+                bail!("conflict: remote folder contains unremoved items on {alias}")
+            }
+            token = page.next;
+            if token.is_empty() {
+                return Ok(());
+            }
+        }
+    }
     fn recycle(&self, n: &Node, trash: bool) -> Result<()> {
         let mut all = db::bindings(&self.db.lock(), &n.id)?;
         if all.is_empty() && !n.remote.is_empty() {
@@ -733,6 +774,9 @@ impl Engine {
                 old.is_app_authorized && old.owned_by_me && (!trash || old.capabilities.can_trash),
                 "denied: item not trashable"
             );
+            if n.dir && trash {
+                self.check_empty_folder(&a, &id)?;
+            }
             if !n.dir {
                 ensure!(
                     old.version == n.version,
@@ -770,6 +814,10 @@ impl Engine {
     pub fn restore(&self, id: &str) -> Result<()> {
         let c = self.db.lock();
         let mut n = db::node(&c, id)?;
+        ensure!(
+            !self.active.lock().contains(id),
+            "wait for the current trash operation"
+        );
         ensure!(
             matches!(n.state.as_str(), "trashed" | "delete"),
             "not in the pool trash"
@@ -837,7 +885,7 @@ impl Engine {
         );
         let digest = hash_file(source)?;
         let size = source.metadata()?.len();
-        let n = self.create_with(dest, false, Some((source, size, &digest)))?;
+        let n = self.create_with(dest, false, Some((source, size, &digest)), None)?;
         self.notify(&n.path);
         Ok(n)
     }

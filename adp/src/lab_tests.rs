@@ -191,6 +191,7 @@ fn spillover_keeps_existing_and_next_files_together() -> Result<()> {
     let saved = p.stat(&first.path)?;
     assert_eq!(saved.account, "A");
     assert_eq!(saved.remote, first.remote);
+    assert_eq!(saved.logical_id(), first.id);
     assert_eq!(db::accounts(&p.db.lock())?.len(), 4);
     assert!(p.register("E", "E", false).is_err());
     assert!(p.register("Different", "A", false).is_err());
@@ -390,6 +391,12 @@ fn resumable_migration_does_not_trash_a_changed_source() -> Result<()> {
     assert_eq!(source.version, newer.version);
     assert!(!source.trashed);
     assert_eq!(p.get(&n.id)?.state, "conflict");
+    p.conflicts(&n.id)?;
+    assert_eq!(p.stat("/newer content on A")?.id, n.id);
+    assert_eq!(db::account(&p.db.lock(), "B")?.reserved, 0);
+    p.migrate(&n.id, "B", false)?;
+    assert!(p.process(&n.id)?);
+    assert_eq!(p.get(&n.id)?.account, "B");
     Ok(())
 }
 
@@ -428,6 +435,9 @@ fn import_can_be_read_pending_and_never_modifies_a_changed_external_source() -> 
     fs::write(&path, b"other")?;
     assert!(p.process(&n.id).is_err());
     assert_eq!(p.get(&n.id)?.state, "conflict");
+    p.conflicts(&n.id)?;
+    assert!(p.stat("/new").is_err());
+    assert!(db::import_source(&p.db.lock(), &n.id)?.is_none());
     assert_eq!(fs::read(path)?, b"other");
     Ok(())
 }
@@ -470,5 +480,101 @@ fn scoped_queries_and_directory_badges_do_not_hydrate_content() -> Result<()> {
     p.create("/A/Pending.txt", false)?;
     let rows = p.dispatch("directory.states", &json!({"path":"/a"}), &a)?;
     assert_eq!(rows, json!([{"name":"Pending.txt","state":"dirty"}]));
+    Ok(())
+}
+
+#[test]
+fn concurrent_cloud_child_prevents_recursive_trash() -> Result<()> {
+    use crate::provider::Drive;
+    let (_tmp, d, p) = members(2)?;
+    let dir = p.create("/photos", true)?;
+    p.process(&dir.id)?;
+    let id = p.get(&dir.id)?.remote;
+    p.delete(&dir.id)?;
+    d.external(
+        "A",
+        Remote {
+            name: "mobile.jpg".into(),
+            parents: vec![id.clone()],
+            ..Default::default()
+        },
+    )?;
+    assert!(p.process(&dir.id).is_err());
+    assert_eq!(p.get(&dir.id)?.state, "conflict");
+    assert!(!d.stat("A", &id)?.unwrap().trashed);
+    p.conflicts(&dir.id)?;
+    p.sync_account("A", false)?;
+    assert!(p.stat("/photos/mobile.jpg")?.readonly);
+    Ok(())
+}
+
+#[test]
+fn keep_both_after_cloud_change_commits_the_exact_local_version() -> Result<()> {
+    use crate::provider::Drive;
+    let (_tmp, d, p) = members(2)?;
+    let n = put(&p, "/source.txt", b"one")?;
+    p.write(&n.id, 0, b"two", false, false)?;
+    let mut remote = d.stat("A", &n.remote)?.unwrap();
+    remote.name = "mobile.txt".into();
+    d.external("A", remote)?;
+    p.sync_account("A", false)?;
+    let result = p.conflicts(&n.id)?;
+    let copy = p.stat(result["retained_local_copy"].as_str().unwrap())?;
+    assert_ne!(copy.id, n.id);
+    assert!(p.process(&copy.id)?);
+    let mut buf = [0; 3];
+    p.release(&copy.id)?;
+    p.read(&copy.id, 0, &mut buf)?;
+    assert_eq!(&buf, b"two");
+    p.read(&p.stat("/mobile.txt")?.id, 0, &mut buf)?;
+    assert_eq!(&buf, b"one");
+    Ok(())
+}
+
+#[test]
+fn lost_database_restores_members_roots_preferences_and_content() -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    let (tmp, d, p) = members(2)?;
+    let dir = p.create("/books", true)?;
+    p.process(&dir.id)?;
+    let doc = put(&p, "/books/a.txt", b"first")?;
+    p.bind_folder("/books", "B")?;
+    let next = put(&p, "/books/b.txt", b"second")?;
+    let map = tmp.path().join("topology.json");
+    p.export_map(&map)?;
+    assert!(p.export_map(&map).is_err());
+    let text = fs::read_to_string(&map)?;
+    for key in [
+        "\"sub\"", "cursor", "token", "session", "message", "ticket", "secret",
+    ] {
+        assert!(!text.contains(key));
+    }
+    assert_eq!(p.reconcile_map(&map, false)?["files"], 2);
+    let backup = p.backup_index()?;
+    assert_eq!(
+        db::accounts(&rusqlite::Connection::open(&backup)?)?.len(),
+        2
+    );
+    let cfg = p.cfg.clone();
+    p.release(&doc.id)?;
+    drop(p);
+    let root = tmp.path().join("metadata");
+    fs::rename(root.join("pool.db"), root.join("lost.db"))?;
+    let p = Engine::open(tmp.path(), cfg, d)?;
+    assert_eq!(p.summary()?["files"], 0);
+    let result = p.dispatch(
+        "pool.rebuild",
+        &serde_json::Value::Null,
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(result["files"], 2);
+    let report = p.reconcile_map(&map, true)?;
+    assert_eq!(report["directories"], 1);
+    assert_eq!(p.stat("/books")?.account, "B");
+    assert_eq!(p.stat("/books/a.txt")?.id, doc.id);
+    assert_eq!(p.stat("/books/b.txt")?.id, next.id);
+    let mut buf = [0; 5];
+    p.read(&doc.id, 0, &mut buf)?;
+    assert_eq!(&buf, b"first");
     Ok(())
 }
