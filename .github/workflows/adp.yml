@@ -151,13 +151,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           git init -q
           git fetch "$RUNNER_TEMP/verified.bundle" refs/heads/adp-verified
           test "$(git rev-parse FETCH_HEAD)" = "$SHA"
           git merge-base --is-ancestor "$BASE" "$SHA"
           git merge-base --is-ancestor "$SOURCE" "$SHA"
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/adp/stable" --jq .object.sha)" = "$BASE"
-          (cd packages && sha256sum -c SHA256SUMS && test "$(cat commit.txt)" = "$SHA")
+          (cd packages && sha256sum -c SHA256SUMS && printf '%s\n' "$SHA" | cmp - commit.txt)
+          python3 - <<'PY'
+          import hashlib, pathlib, zipfile
+          dist = pathlib.Path("packages")
+          archive, = dist.glob("*.zip")
+          with zipfile.ZipFile(archive) as z:
+              root = archive.stem + "/"
+              assert z.read(root + "commit.txt") == (dist / "commit.txt").read_bytes()
+              hashes = {k: v for v,k in (row.split("  ",1) for row in z.read(root + "SHA256FILES").decode().splitlines())}
+              assert {"arke.exe", "adp.exe", "adpd.exe", "Install.ps1", "portable"} <= hashes.keys()
+              files = [p for p in z.namelist() if not p.endswith("/")]
+              assert len(files) == len(set(files)) == len(hashes) + 1
+              for rel, digest in hashes.items():
+                  assert "\\" not in rel and ".." not in rel.split("/") and not rel.startswith("/")
+                  assert hashlib.sha256(z.read(root + rel)).hexdigest() == digest, rel
+          PY
           gh auth setup-git
           git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
           if [[ "$MODE" == release ]]; then
