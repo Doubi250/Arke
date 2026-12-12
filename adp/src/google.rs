@@ -235,7 +235,7 @@ impl Google {
     }
 }
 impl Drive for Google {
-    fn verify_member(&self, alias: &str, subject: &str) -> Result<()> {
+    fn verify_member(&self, alias: &str, subject: &str) -> Result<String> {
         self.auth.verify_member(alias, subject)
     }
     fn quota(&self, a: &str) -> Result<Quota> {

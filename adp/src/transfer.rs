@@ -89,7 +89,7 @@ impl Engine {
     pub fn pending(&self) -> Result<Vec<Node>> {
         db::many(
             &self.db.lock(),
-            "SELECT data FROM nodes WHERE state NOT IN ('clean','trashed','removed','replaced') ORDER BY updated",
+            "SELECT data FROM nodes INDEXED BY outstanding WHERE state NOT IN ('clean','trashed','removed','replaced') ORDER BY updated",
             [],
         )
     }
@@ -169,8 +169,8 @@ impl Engine {
                 if matches!(msg.split(':').next(), Some("limited" | "auth" | "full")) {
                     let alias = upload(&tx, id)?.map_or_else(|| n.account.clone(), |u| u.account);
                     if let Some(mut a) = db::accounts(&tx)?.into_iter().find(|a| a.alias == alias) {
-                        a.status = crate::index::error_status(&msg).into();
-                        a.message = msg.clone();
+                        a.health(crate::index::error_status(&msg), &msg);
+                        self.events.publish("account", crate::api::identity(&a));
                         db::put_account(&tx, &a)?;
                     }
                 }
@@ -355,6 +355,7 @@ impl Engine {
                         "account cannot accommodate updated file"
                     );
                     u.session.clear();
+                    u.generation = n.generation;
                     c.execute(
                         "UPDATE uploads SET bytes=?,session=NULL,generation=?,done=0 WHERE node=?",
                         params![charge as i64, n.generation as i64, n.id],
@@ -365,7 +366,13 @@ impl Engine {
         }
         let existing = !n.remote.is_empty() && forced.is_none();
         let accounts = db::accounts(&self.db.lock())?;
-        let alias = if existing {
+        ensure!(
+            !accounts
+                .iter()
+                .any(|a| a.alias == forced.unwrap_or(&n.account) && a.rate_limited()),
+            "retry: account rate limited"
+        );
+        let mut alias = if existing {
             n.account.to_owned()
         } else if let Some(a) = forced {
             a.into()
@@ -373,7 +380,21 @@ impl Engine {
             choose(&accounts, &n.account, size)?.alias.clone()
         };
         if size >= 64 * MIB {
-            self.quota(&alias)?;
+            loop {
+                self.quota(&alias)?;
+                if existing || forced.is_some() {
+                    break;
+                }
+                let accounts = db::accounts(&self.db.lock())?;
+                let a = accounts
+                    .iter()
+                    .find(|a| a.alias == alias)
+                    .context("unknown account")?;
+                if a.eligible() && a.available() >= size {
+                    break;
+                }
+                alias = choose(&accounts, &n.account, size)?.alias.clone();
+            }
         }
         let remote = if existing {
             n.remote.clone()
@@ -489,6 +510,11 @@ impl Engine {
             "retry: suspended"
         );
         let a = &u.account;
+        let account = db::account(&self.db.lock(), a)?;
+        ensure!(
+            account.changes_allowed() && account.active(),
+            "account unavailable"
+        );
         let par = self.physical_parent(parent(&n.path), a)?;
         let t = Target {
             alias: a.clone(),
@@ -626,6 +652,14 @@ impl Engine {
                 "conflict: source changed during transfer"
             );
         }
+        if n.state == "migrate" {
+            ensure!(
+                self.drive
+                    .stat(&n.account, &n.remote)?
+                    .is_some_and(|s| !s.trashed && s.version == n.version),
+                "conflict: migration source changed before publication"
+            );
+        }
         let _guard = self.writes[bucket(&n.id)].lock();
         let mut updated = self.get(&n.id)?;
         let same = updated.generation == n.generation;
@@ -634,6 +668,7 @@ impl Engine {
         updated.version = obj.version.clone();
         updated.mime = obj.mime_type.clone();
         updated.link = obj.web_view_link.clone();
+        updated.synced = now();
         if same {
             updated.state = "clean".into();
             updated.message.clear();
@@ -648,6 +683,10 @@ impl Engine {
             let c = self.db.lock();
             let tx = c.unchecked_transaction()?;
             if n.state == "migrate" {
+                tx.execute(
+                    "INSERT OR IGNORE INTO retained VALUES(?,?)",
+                    params![n.account, n.remote],
+                )?;
                 tx.execute("DELETE FROM bindings WHERE node=?", [&n.id])?;
             }
             db::put_object(&tx, a, &obj, "local")?;
@@ -669,6 +708,9 @@ impl Engine {
                 db::save(&tx, &folder)?;
             }
             tx.commit()?;
+            if n.state == "migrate" {
+                self.save_members(&c)?;
+            }
         }
         if same && n.state == "dirty" {
             unlink(&self.dirty(&n.id))?;

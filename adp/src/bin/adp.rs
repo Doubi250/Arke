@@ -109,6 +109,12 @@ enum Cmd {
     Resolve {
         path: String,
     },
+    /// Save a pool file to a new local file, also usable in headless mode.
+    Download {
+        path: String,
+        #[arg(long)]
+        to: PathBuf,
+    },
     Revisions {
         path: String,
     },
@@ -205,6 +211,20 @@ enum Trash {
 enum Snapshot {
     Create {
         source: PathBuf,
+        /// Add a normally ignored relative file. Repeat for more files.
+        #[arg(long)]
+        include: Vec<String>,
+    },
+    /// Export working files without Git history.
+    Export {
+        id: String,
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Compare two stored snapshot IDs.
+    Diff {
+        left: String,
+        right: String,
     },
     Restore {
         id: String,
@@ -464,6 +484,10 @@ fn run(cmd: Cmd) -> Result<Value> {
             Trash::Restore { id } => rpc("trash.restore", json!({"id":id})),
         },
         Cmd::Resolve { path } => file("conflict.resolve", path),
+        Cmd::Download { path, to } => rpc(
+            "file.download",
+            json!({"path":path,"to":std::path::absolute(to)?}),
+        ),
         Cmd::Revisions { path } => file("file.revisions", path),
         Cmd::Revision { path, revision, to } => rpc(
             "file.revision",
@@ -474,10 +498,17 @@ fn run(cmd: Cmd) -> Result<Value> {
             json!({"path":path,"format":format,"to":std::path::absolute(to)?}),
         ),
         Cmd::Snapshot { action } => match action {
-            Snapshot::Create { source } => rpc(
+            Snapshot::Create { source, include } => rpc(
                 "snapshot.create",
-                json!({"source":std::path::absolute(source)?}),
+                json!({"source":std::path::absolute(source)?,"include":include}),
             ),
+            Snapshot::Export { id, to } => rpc(
+                "snapshot.export",
+                json!({"id":id,"to":std::path::absolute(to)?}),
+            ),
+            Snapshot::Diff { left, right } => {
+                rpc("snapshot.diff", json!({"left":left,"right":right}))
+            }
             Snapshot::Restore { id, to } => rpc(
                 "snapshot.restore",
                 json!({"id":id,"to":std::path::absolute(to)?}),

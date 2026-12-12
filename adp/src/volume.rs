@@ -15,6 +15,7 @@ pub struct Volume {
 pub struct Handle {
     id: String,
     dirs: DirBuffer,
+    last_read: std::sync::atomic::AtomicU64,
 }
 fn status(e: anyhow::Error) -> FspError {
     if let Ok(io) = e.downcast::<std::io::Error>() {
@@ -67,6 +68,7 @@ impl Volume {
         self.engine.hold(&n.id);
         Handle {
             id: n.id.clone(),
+            last_read: std::sync::atomic::AtomicU64::new(0),
             dirs: DirBuffer::new(),
         }
     }
@@ -211,6 +213,16 @@ impl FileSystemContext for Volume {
         let count = self.engine.read(&h.id, offset, buf).map_err(status)?;
         if count == 0 && !buf.is_empty() {
             return Err(FspError::NTSTATUS(0xc0000011u32 as i32));
+        }
+        let end = offset + count as u64;
+        let last = h.last_read.swap(end, std::sync::atomic::Ordering::Relaxed);
+        if count > 0
+            && offset > 0
+            && offset == last
+            && offset / BLOCK != (end + BLOCK / 4) / BLOCK
+            && offset % BLOCK < 3 * BLOCK / 4
+        {
+            self.engine.prefetch_next(&h.id, offset / BLOCK + 1);
         }
         Ok(count as u32)
     }

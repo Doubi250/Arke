@@ -37,11 +37,16 @@ fn uploader(pool: Arc<Engine>) {
     }
 }
 fn maintenance(pool: Arc<Engine>) {
-    let mut next = HashMap::<String, i64>::new();
+    let mut last = HashMap::<String, i64>::new();
+    let mut tick = now();
     let mut sweep = 0;
-    let mut workers = Vec::<thread::JoinHandle<()>>::new();
+    let mut workers = HashMap::<String, thread::JoinHandle<()>>::new();
     while !pool.stop.load(Ordering::Relaxed) {
         let t = now();
+        if t - tick > 10000 || t < tick {
+            last.clear();
+        }
+        tick = t;
         if t > sweep {
             if let Err(e) = pool.evict(0).and_then(|_| pool.trim_thumbnails()) {
                 eprintln!("cache: {e:#}")
@@ -56,34 +61,43 @@ fn maintenance(pool: Arc<Engine>) {
             match accounts {
                 Ok(list) => {
                     for a in list {
-                        if !a.active() || next.get(&a.alias).is_some_and(|x| *x > t) {
+                        if !a.active() || workers.contains_key(&a.alias) {
                             continue;
                         }
                         let interval = if t - pool.last_view.load(Ordering::Relaxed) < 60000
                             || a.cursor.is_empty()
+                            || matches!(a.status.as_str(), "offline" | "limited")
                         {
                             30000
                         } else {
                             300000
                         };
-                        next.insert(a.alias.clone(), t + interval);
+                        if last.get(&a.alias).is_some_and(|time| t - time < interval) {
+                            continue;
+                        }
+                        last.insert(a.alias.clone(), t);
                         let p = pool.clone();
-                        workers.push(thread::spawn(move || {
-                            if let Err(e) = p.sync_account(&a.alias, false) {
-                                eprintln!("sync {}: {e:#}", a.alias);
-                            }
-                        }));
+                        workers.insert(
+                            a.alias.clone(),
+                            thread::spawn(move || {
+                                if let Err(e) = p.sync_account(&a.alias, false) {
+                                    eprintln!("sync {}: {e:#}", a.alias);
+                                } else if let Err(e) = p.refresh_pins(&a.alias) {
+                                    eprintln!("pin {}: {e:#}", a.alias);
+                                }
+                            }),
+                        );
                     }
                 }
                 Err(e) => eprintln!("account index: {e:#}"),
             }
         } else {
-            next.clear();
+            last.clear();
         }
-        workers.retain(|w| !w.is_finished());
+        workers.retain(|_, w| !w.is_finished());
         thread::sleep(Duration::from_millis(1000));
     }
-    for worker in workers {
+    for worker in workers.into_values() {
         let _ = worker.join();
     }
 }
@@ -116,6 +130,8 @@ fn main() -> Result<()> {
         let p = pool.clone();
         jobs.push(thread::spawn(move || uploader(p)));
     }
+    let p = pool.clone();
+    jobs.push(thread::spawn(move || p.prefetch_worker()));
     let p = pool.clone();
     jobs.push(thread::spawn(move || maintenance(p)));
     let runtime = tokio::runtime::Builder::new_multi_thread()

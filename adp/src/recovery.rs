@@ -20,6 +20,8 @@ use std::{
 struct Members {
     pool: String,
     accounts: Vec<Account>,
+    #[serde(default)]
+    retained: Vec<(String, String)>,
 }
 #[derive(Serialize, Deserialize)]
 struct Member {
@@ -80,6 +82,10 @@ impl Engine {
         let members = Members {
             pool: self.cfg.pool.clone(),
             accounts,
+            retained: c
+                .prepare("SELECT account,remote FROM retained")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?,
         };
         persist(
             &self.home.join("members.dpapi"),
@@ -105,6 +111,12 @@ impl Engine {
         );
         let c = self.db.lock();
         let tx = c.unchecked_transaction()?;
+        for (alias, id) in members.retained {
+            tx.execute(
+                "INSERT OR IGNORE INTO retained VALUES(?,?)",
+                params![alias, id],
+            )?;
+        }
         for a in members.accounts {
             db::put_account(&tx, &a)?;
             db::bind(&tx, ROOT, &a.alias, &a.root)?;

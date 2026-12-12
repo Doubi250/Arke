@@ -35,6 +35,7 @@ struct Filter {
     extension: String,
     account: String,
     offline: bool,
+    recent: bool,
     pending: bool,
     conflict: bool,
     star: bool,
@@ -85,6 +86,7 @@ impl Filter {
                 "ext" => f.extension = value.trim_start_matches('.').into(),
                 "account" => f.account = value.into(),
                 "offline" => f.offline = true,
+                "recent" => f.recent = true,
                 "pending" => f.pending = true,
                 "conflict" => f.conflict = true,
                 "starred" => f.star = true,
@@ -239,11 +241,6 @@ impl Engine {
         }
         let mut found = Vec::new();
         let mut seen = HashSet::new();
-        let mut names = self.names.lock();
-        {
-            let c = self.db.lock();
-            names.refresh(&c)?;
-        }
         let mut candidates = vec![];
         let resolve = |rows: &mut Vec<(i64, u32)>,
                        out: &mut Vec<Hit>,
@@ -304,7 +301,18 @@ impl Engine {
             }
             Ok(())
         };
-        for (idx, (row, name)) in names.rows.iter().enumerate() {
+        let mut names = self.names.lock();
+        let recent;
+        let rows = if f.recent {
+            let c = self.db.lock();
+            recent=c.prepare_cached("SELECT nodes.rowid,name FROM recents JOIN nodes ON recents.node=nodes.id WHERE deleted=0 ORDER BY touched DESC LIMIT 5000")?
+              .query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            &recent
+        } else {
+            names.refresh(&self.db.lock())?;
+            &names.rows
+        };
+        for (idx, (row, name)) in rows.iter().enumerate() {
             if idx % 1024 == 0 && cancel.load(Ordering::Relaxed) {
                 return Ok(vec![]);
             }

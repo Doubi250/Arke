@@ -17,6 +17,8 @@ pub struct Manifest {
     pub format: u32,
     pub created: i64,
     pub head: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
     pub files: BTreeMap<String, String>,
     pub dependencies: Vec<String>,
 }
@@ -105,6 +107,28 @@ fn add(w: &mut ZipWriter<File>, name: &str, path: &Path, m: &mut Manifest) -> Re
     Ok(())
 }
 pub fn pack(dir: &Path, output: &Path) -> Result<Manifest> {
+    pack_with(dir, output, &[])
+}
+fn pack_with(dir: &Path, output: &Path, include: &[String]) -> Result<Manifest> {
+    use std::os::windows::fs::MetadataExt;
+    let mut list = vec![];
+    for rel in include {
+        let rel = rel.replace('\\', "/");
+        ensure!(
+            safe(&rel) && !rel.split('/').any(|p| excluded(&lower(p))),
+            "invalid or protected include path: {rel}"
+        );
+        let mut path = dir.to_owned();
+        for part in rel.split('/') {
+            path.push(part);
+            ensure!(
+                path.symlink_metadata()?.file_attributes() & 0x400 == 0,
+                "links cannot be explicitly included: {rel}"
+            );
+        }
+        ensure!(path.is_file(), "include a relative file, not a directory");
+        list.push(rel);
+    }
     ensure!(
         dir.is_dir() && !output.starts_with(dir),
         "bundle output must be outside the source"
@@ -115,14 +139,18 @@ pub fn pack(dir: &Path, output: &Path) -> Result<Manifest> {
         format: 1,
         created: now(),
         head: None,
+        branch: None,
         files: BTreeMap::new(),
         dependencies: vec![],
     };
-    let mut list = vec![];
     if dir.join(".git").exists() {
         let head = String::from_utf8(git(dir, &["rev-parse", "--verify", "HEAD"])?)?
             .trim()
             .to_owned();
+        let branch = String::from_utf8(git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])?)?;
+        if branch.trim() != "HEAD" {
+            m.branch = Some(branch.trim().to_owned());
+        }
         let bundle = tmp.path().join("repo.bundle");
         git(
             dir,
@@ -145,6 +173,25 @@ pub fn pack(dir: &Path, output: &Path) -> Result<Manifest> {
             fs::write(&path, index)?;
             add(&mut w, "index.patch", &path, &mut m)?;
         }
+        let index_entries = git(dir, &["ls-files", "--stage", "-z"])?;
+        for entry in index_entries
+            .split(|v| *v == 0)
+            .filter(|s| s.starts_with(b"160000 "))
+        {
+            let entry = std::str::from_utf8(entry)?;
+            let (object, name) = entry.split_once('\t').context("missing submodule name")?;
+            let expected = object
+                .split_whitespace()
+                .nth(1)
+                .context("missing submodule ID")?;
+            let status = match git(&dir.join(name), &["rev-parse", "--verify", "HEAD"]) {
+                Ok(s) if String::from_utf8_lossy(&s).trim() == expected => "checked out",
+                _ => "missing or changed",
+            };
+            m.dependencies.push(format!(
+                "submodule: {name}, commit {expected} ({status}, fetch separately)"
+            ));
+        }
         let names = git(
             dir,
             &[
@@ -163,7 +210,6 @@ pub fn pack(dir: &Path, output: &Path) -> Result<Manifest> {
                 continue;
             }
             if path.is_dir() {
-                m.dependencies.push(format!("submodule: {name}"));
                 continue;
             }
             if path.is_symlink() {
@@ -180,6 +226,27 @@ pub fn pack(dir: &Path, output: &Path) -> Result<Manifest> {
         {
             m.dependencies
                 .push("Git LFS history requires the original LFS remote".into());
+            if let Ok(files) = git(dir, &["lfs", "ls-files", "-l"]) {
+                let inventory = String::from_utf8(files)?;
+                for row in inventory.lines() {
+                    if let Some((oid, rel)) =
+                        row.split_once(" * ").or_else(|| row.split_once(" - "))
+                        && safe(rel)
+                    {
+                        let status = if hash_file(&dir.join(rel)).is_ok_and(|digest| digest == oid)
+                        {
+                            "content verified"
+                        } else {
+                            "object missing or modified"
+                        };
+                        m.dependencies.push(format!("LFS: {rel} {oid} ({status})"));
+                    }
+                }
+            } else {
+                m.dependencies.push(
+                    "LFS inventory unavailable, install git-lfs to verify current objects".into(),
+                );
+            }
         }
         m.head = Some(head);
     } else {
@@ -241,7 +308,18 @@ pub fn unpack(source: &Path, dst: &Path) -> Result<Manifest> {
                 "--update-head-ok",
             ],
         )?;
-        git(&work, &["update-ref", "--no-deref", "HEAD", head])?;
+        if let Some(branch) = &m.branch {
+            let reference = format!("refs/heads/{branch}");
+            git(&work, &["check-ref-format", &reference])?;
+            let commit = git(&work, &["rev-parse", "--verify", &reference])?;
+            ensure!(
+                String::from_utf8(commit)?.trim() == head,
+                "branch changed during capture"
+            );
+            git(&work, &["symbolic-ref", "HEAD", &reference])?;
+        } else {
+            git(&work, &["update-ref", "--no-deref", "HEAD", head])?;
+        }
         git(&work, &["read-tree", head])?;
         if m.files.contains_key("index.patch") {
             git(&work, &["apply", "--cached", "--binary", "../index.patch"])?;
@@ -273,6 +351,16 @@ pub fn compare(a: &Path, b: &Path) -> Result<serde_json::Value> {
 }
 impl Engine {
     pub fn snapshot(&self, source: &Path) -> Result<(Node, Manifest)> {
+        self.snapshot_with(source, &[])
+    }
+    pub fn snapshot_with(&self, source: &Path, include: &[String]) -> Result<(Node, Manifest)> {
+        ensure!(
+            !source
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with(&format!("{}:", self.cfg.letter)),
+            "select a project on a local volume"
+        );
         let name = source
             .file_name()
             .context("choose a project directory")?
@@ -283,7 +371,7 @@ impl Engine {
             .cache
             .join("staging")
             .join(format!("snap-{id}.zip"));
-        let m = pack(source, &path)?;
+        let m = pack_with(source, &path, include)?;
         let hash = hash_file(&path)?;
         let mut parent = "/".to_owned();
         for part in ["01-Projects", &name, "Snapshots"] {
@@ -299,7 +387,7 @@ impl Engine {
         )?;
         Ok((n, m))
     }
-    pub fn restore_snapshot(&self, id: &str, to: &Path) -> Result<Manifest> {
+    fn verified_archive(&self, id: &str) -> Result<tempfile::NamedTempFile> {
         let (node, hash): (String, String) = self.db.lock().query_row(
             "SELECT node,sha256 FROM snapshots WHERE id=? OR node=?",
             params![id, id],
@@ -313,7 +401,38 @@ impl Engine {
             hash_file(temp.path())? == hash,
             "snapshot checksum mismatch"
         );
-        unpack(temp.path(), to)
+        Ok(temp)
+    }
+    pub fn restore_snapshot(&self, id: &str, to: &Path) -> Result<Manifest> {
+        let file = self.verified_archive(id)?;
+        unpack(file.path(), to)
+    }
+    pub fn diff_snapshots(&self, a: &str, b: &str) -> Result<serde_json::Value> {
+        let left = self.verified_archive(a)?;
+        let right = self.verified_archive(b)?;
+        compare(left.path(), right.path())
+    }
+    /// Produce a history-free delivery ZIP. The source archive SHA was checked
+    /// above. Never include repo.bundle, index.patch or recovery metadata here.
+    pub fn export_snapshot(&self, id: &str, to: &Path) -> Result<usize> {
+        let file = self.verified_archive(id)?;
+        let manifest = manifest(file.path())?;
+        let mut input = ZipArchive::new(file)?;
+        let mut temp =
+            tempfile::NamedTempFile::new_in(to.parent().context("select output folder")?)?;
+        let mut zip = ZipWriter::new(temp.as_file_mut());
+        let mut count = 0;
+        for key in manifest.files.keys() {
+            if let Some(rel) = key.strip_prefix("files/") {
+                ensure!(safe(rel), "invalid archive path");
+                zip.start_file(rel, SimpleFileOptions::default().large_file(true))?;
+                std::io::copy(&mut input.by_name(key)?, &mut zip)?;
+                count += 1;
+            }
+        }
+        zip.finish()?.sync_all()?;
+        temp.persist_noclobber(to)?;
+        Ok(count)
     }
 }
 
@@ -349,8 +468,19 @@ mod tests {
         fs::write(dir.join(".env"), "private")?;
         let dest = tmp.path().join("restore");
         let z = tmp.path().join("project.zip");
-        pack(&dir, &z)?;
+        fs::write(dir.join(".gitignore"), "ignored.*\n")?;
+        fs::write(dir.join("ignored.doc"), "required")?;
+        fs::write(dir.join("ignored.tmp"), "skip")?;
+        assert!(pack_with(&dir, &z, &[".env".into()]).is_err());
+        assert!(pack_with(&dir, &z, &["../other".into()]).is_err());
+        pack_with(&dir, &z, &["ignored.doc".into()])?;
         unpack(&z, &dest)?;
+        assert_eq!(
+            git(&dest, &["branch", "--show-current"])?,
+            git(&dir, &["branch", "--show-current"])?
+        );
+        assert!(dest.join("ignored.doc").exists());
+        assert!(!dest.join("ignored.tmp").exists());
         assert_eq!(fs::read_to_string(dest.join("hello"))?, "unstaged");
         assert_eq!(git(&dest, &["show", ":hello"])?, b"staged");
         assert!(!dest.join("gone").exists());

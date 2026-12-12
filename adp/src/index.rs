@@ -43,7 +43,7 @@ impl Engine {
         let _registration = self.registration.lock();
         ensure!(self.online(), "offline");
         self.check_member(alias, subject)?;
-        self.drive.verify_member(alias, subject)?;
+        let email = self.drive.verify_member(alias, subject)?;
         let existing = db::accounts(&self.db.lock())?
             .into_iter()
             .find(|a| a.alias == alias);
@@ -101,10 +101,13 @@ impl Engine {
         let a = Account {
             alias: alias.into(),
             sub: subject.into(),
+            email,
             root: root.id.clone(),
             primary: primary || all.is_empty() || prev.is_some_and(|a| a.primary),
             policy: prev.map(|a| a.policy.clone()).unwrap_or_default(),
             status: "ready".into(),
+            limited_until: 0,
+            failures: 0,
             capacity: quota.capacity,
             used: quota.used,
             reserved: 0,
@@ -140,8 +143,9 @@ impl Engine {
             if status == "ready" {
                 a.policy.clear();
             }
-            a.status = status.into();
-            a.message = message.into();
+            if status != "ready" || !(a.rate_limited() || a.status == "auth") {
+                a.health(status, message);
+            }
         }
         db::put_account(&c, &a)?;
         if matches!(status, "paused" | "draining" | "readonly" | "ready") {
@@ -151,6 +155,10 @@ impl Engine {
         Ok(())
     }
     pub fn quota(&self, alias: &str) -> Result<()> {
+        ensure!(
+            !db::account(&self.db.lock(), alias)?.rate_limited(),
+            "account rate limited, retry later"
+        );
         let q = self.drive.quota(alias)?;
         let c = self.db.lock();
         let mut a = db::account(&c, alias)?;
@@ -158,15 +166,14 @@ impl Engine {
         a.capacity = q.capacity;
         a.checked = now();
         if a.active() {
-            a.status = if a.available() == 0 {
+            let status = if a.available() == 0 {
                 "full"
             } else if a.available() < a.capacity / 20 {
                 "low"
             } else {
                 "ready"
-            }
-            .into();
-            a.message.clear();
+            };
+            a.health(status, "");
         }
         db::put_account(&c, &a)?;
         self.events.publish("capacity", crate::api::identity(&a));
@@ -315,11 +322,13 @@ impl Engine {
                 } else {
                     n.deleted = true;
                     n.state = "removed".into();
+                    self.drop_cached_content(c, &n)?;
                     if n.dir {
                         for mut child in db::descendants(c, &n.path)? {
                             if child.account == a.alias && child.state == "clean" {
                                 child.deleted = true;
                                 child.state = "removed".into();
+                                self.drop_cached_content(c, &child)?;
                                 db::save(c, &child)?;
                             }
                         }
@@ -354,6 +363,11 @@ impl Engine {
         let Some(o) = db::object(c, &a.alias, id)? else {
             return Ok(None);
         };
+        // A completed trash operation may still have a local object row when a
+        // full listing is replayed. Only an explicit untrash may bring it back.
+        if o.trashed {
+            return Ok(None);
+        }
         let current = db::bound(c, &a.alias, id)?;
         if let Some(n) = &current {
             if self.active.lock().contains(&n.id) {
@@ -374,11 +388,22 @@ impl Engine {
                 }
                 return Ok(current);
             }
-            if n.version == o.version && !n.deleted && !n.dir {
+            if n.version == o.version && !n.deleted && !n.dir && (o.writable() || n.readonly) {
                 return Ok(current);
             }
         }
-        let parent_node = if o.parent() == a.root {
+        // Migration preserves the old Drive object. Keep it readable in the
+        // owner's source view without creating a second editable pool file.
+        let retained = !o.dir()
+            && o.property("adp") == self.cfg.pool
+            && c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM retained WHERE account=? AND remote=?)",
+                params![a.alias, id],
+                |r| r.get::<_, bool>(0),
+            )?;
+        let parent_node = if retained {
+            db::resolve(c, &child(SOURCES, &a.alias))?
+        } else if o.parent() == a.root {
             db::node(c, ROOT)?
         } else if let Some(p) = db::bound(c, &a.alias, o.parent())?
             && !p.deleted
@@ -429,6 +454,9 @@ impl Engine {
         if n.path.is_empty() {
             n.pinned = parent_node.pinned;
         }
+        if n.version != o.version && !n.version.is_empty() && !n.dir {
+            self.drop_cached_content(c, &n)?;
+        }
         n.mime = o.mime_type.clone();
         n.link = o.web_view_link.clone();
         let name = if n.virtual_doc() {
@@ -453,6 +481,7 @@ impl Engine {
         n.modified = stamp(&o.modified_time).unwrap_or(n.modified);
         n.readonly = !managed || parent_node.readonly || !o.writable() || n.virtual_doc();
         n.updated = now();
+        n.synced = n.updated;
         if !previous.is_empty() && previous != path {
             db::relocate(c, &mut n, &path)?;
             self.notify(&previous);

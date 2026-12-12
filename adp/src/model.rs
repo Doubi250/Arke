@@ -191,6 +191,8 @@ pub fn display(name: &str, id: &str) -> String {
 pub struct Account {
     pub alias: String,
     pub sub: String,
+    #[serde(default)]
+    pub email: String,
     pub root: String,
     pub primary: bool,
     /// Independent of transient health, so a network error can never undo a read-only setting.
@@ -202,6 +204,10 @@ pub struct Account {
     pub reserved: u64,
     pub checked: i64,
     pub cursor: String,
+    #[serde(default)]
+    pub limited_until: i64,
+    #[serde(default)]
+    pub failures: u8,
     pub message: String,
 }
 impl Account {
@@ -217,8 +223,25 @@ impl Account {
     pub fn writable(&self) -> bool {
         self.policy.is_empty() && matches!(self.status.as_str(), "ready" | "low")
     }
+    pub fn rate_limited(&self) -> bool {
+        self.status == "limited" && self.limited_until > now()
+    }
+    pub fn health(&mut self, status: &str, message: &str) {
+        if status == "limited" {
+            let base = 5000i64 << self.failures.min(6);
+            self.limited_until = now() + (base + rand::random_range(0..1500)).min(300000);
+            self.failures = self.failures.saturating_add(1);
+        } else {
+            self.limited_until = 0;
+            self.failures = 0;
+        }
+        self.status = status.into();
+        self.message = message.into();
+    }
     pub fn active(&self) -> bool {
-        self.policy != "paused" && !matches!(self.status.as_str(), "paused" | "auth" | "disabled")
+        !self.rate_limited()
+            && self.policy != "paused"
+            && !matches!(self.status.as_str(), "paused" | "auth" | "disabled")
     }
     pub fn changes_allowed(&self) -> bool {
         !matches!(self.policy.as_str(), "paused" | "readonly")
@@ -262,6 +285,8 @@ pub struct Node {
     pub size: u64,
     pub created: i64,
     pub modified: i64,
+    #[serde(default)]
+    pub synced: i64,
     pub attr: u32,
     pub account: String,
     pub remote: String,
@@ -304,11 +329,21 @@ impl Node {
         !self.dir && self.mime.starts_with("application/vnd.google-apps.")
     }
     pub fn shortcut(&self) -> Vec<u8> {
-        format!(
-            "[InternetShortcut]\r\nURL={}\r\n",
-            self.link.replace(['\r', '\n'], "")
-        )
-        .into_bytes()
+        let link = if [
+            "https://drive.google.com/",
+            "https://docs.google.com/",
+            "https://sheets.google.com/",
+            "https://slides.google.com/",
+        ]
+        .iter()
+        .any(|prefix| self.link.starts_with(prefix))
+            && !self.link.chars().any(char::is_control)
+        {
+            self.link.as_str()
+        } else {
+            "https://drive.google.com/"
+        };
+        format!("[InternetShortcut]\r\nURL={link}\r\n").into_bytes()
     }
     pub fn writeable(&self) -> Result<()> {
         ensure!(
@@ -412,7 +447,10 @@ mod tests {
                 root: String::new(),
                 primary,
                 policy: String::new(),
+                email: String::new(),
                 status: "ready".into(),
+                limited_until: 0,
+                failures: 0,
                 capacity: capacity * GIB,
                 used: 0,
                 reserved: 0,
