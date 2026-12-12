@@ -523,15 +523,24 @@ fn chinese_file_names_sort_without_panic(cx: &mut TestAppContext) {
     );
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\zh");
     wait_until(cx, &view, "load", loaded(r"C:\zh"));
-    assert_eq!(
-        view.update(cx, |v, _| names(v)),
-        [
-            "專案",
-            "報告_2.docx",
-            "報告_10.docx",
-            "報表_10.xlsx",
-            "照片.png"
-        ]
+    // Windows sorts 表 before 告 on zh-CN, but after it on en-US.
+    // Assert the system's CJK collation as well as folder-first and numeric ordering.
+    let mut expected = [
+        "專案",
+        "報告_2.docx",
+        "報告_10.docx",
+        "報表_10.xlsx",
+        "照片.png",
+    ];
+    if !file("報表", 1).collation().is_empty() {
+        expected[1..].sort_by_cached_key(|s| file(s, 1).collation().to_vec());
+    }
+    let actual = view.update(cx, |v, _| names(v));
+    assert_eq!(actual, expected);
+    assert!(
+        actual
+            .windows(2)
+            .any(|pair| pair == ["報告_2.docx", "報告_10.docx"])
     );
 }
 
