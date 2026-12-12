@@ -71,6 +71,18 @@ fn render(path: &Path, page: u32, max: (u32, u32)) -> Result<PdfRender, Platform
     let decoded = arke_core::thumbs::load_image(&png, image::ImageFormat::Png)
         .map_err(|e| PlatformError::Io(std::io::Error::other(e)))?
         .into_rgba8();
+    // Windows.Data.Pdf may apply the desktop scale again (e.g. 560 × 280
+    // instead of 400 × 200 at 140%). Keep the caller's pixel budget.
+    let decoded = if decoded.width() > width || decoded.height() > height {
+        image::imageops::resize(
+            &decoded,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        decoded
+    };
     Ok(PdfRender {
         pages,
         image: Thumbnail {

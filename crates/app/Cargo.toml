@@ -19,6 +19,7 @@ name = "arke"
 path = "src/main.rs"
 
 [dependencies]
+arke-adp-client.workspace = true
 arke-core.workspace = true
 arke-notes.workspace = true
 arke-platform.workspace = true

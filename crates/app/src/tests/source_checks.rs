@@ -780,6 +780,10 @@ const SHARED_STATE: &[(&str, &str)] = &[
         "index handle for background searches; views draw the GlobalSearch store",
     ),
     (
+        "adp.rs ACTIVE",
+        "private pipe routing for background requests. Places are sent by the places worker and panel data is drawn from the notified Panel entity.",
+    ),
+    (
         "global_search.rs NET_SERVICES",
         "index handles for background searches; views draw the GlobalSearch store",
     ),

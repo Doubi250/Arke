@@ -1,0 +1,291 @@
+//! The searchable namespace and the write queue are committed in one SQLite transaction.
+use crate::model::*;
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::Path;
+
+pub fn open(file: &Path) -> Result<Connection> {
+    let c = Connection::open(file)?;
+    c.busy_timeout(std::time::Duration::from_secs(8))?;
+    ensure!(
+        c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? <= 1,
+        "this database requires a newer ADP"
+    );
+    c.execute_batch(r#"
+        PRAGMA journal_mode=WAL;
+        PRAGMA synchronous=FULL;
+        PRAGMA foreign_keys=ON;
+        PRAGMA cache_size=-32768;
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS accounts(alias TEXT PRIMARY KEY COLLATE NOCASE, sub TEXT UNIQUE NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS nodes(
+            id TEXT PRIMARY KEY, key TEXT NOT NULL, parent TEXT NOT NULL, name TEXT NOT NULL,
+            account TEXT NOT NULL, remote TEXT NOT NULL, state TEXT NOT NULL, updated INTEGER NOT NULL,
+            deleted INTEGER NOT NULL, dir INTEGER NOT NULL, size INTEGER NOT NULL, pinned INTEGER NOT NULL,
+            data TEXT NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS path ON nodes(key) WHERE deleted=0;
+        CREATE INDEX IF NOT EXISTS by_parent ON nodes(parent,deleted,name);
+        CREATE INDEX IF NOT EXISTS by_remote ON nodes(account,remote) WHERE remote!='';
+        CREATE INDEX IF NOT EXISTS tasks ON nodes(state,updated);
+        CREATE INDEX IF NOT EXISTS cloud_states ON nodes(parent) WHERE deleted=0 AND state!='clean';
+        CREATE INDEX IF NOT EXISTS by_shared_id ON nodes(remote,account) WHERE remote!='' AND deleted=0;
+        CREATE TABLE IF NOT EXISTS revisions(id INTEGER PRIMARY KEY,val INTEGER);
+        INSERT OR IGNORE INTO revisions VALUES(1,0);
+        CREATE TABLE IF NOT EXISTS changed(row INTEGER PRIMARY KEY,rev INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS recent_changes ON changed(rev);
+        CREATE TRIGGER IF NOT EXISTS node_insert AFTER INSERT ON nodes BEGIN
+            UPDATE revisions SET val=val+1;
+            INSERT INTO changed VALUES(NEW.rowid,(SELECT val FROM revisions WHERE id=1)) ON CONFLICT(row) DO UPDATE SET rev=excluded.rev;
+        END;
+        CREATE TRIGGER IF NOT EXISTS node_change AFTER UPDATE OF name,deleted ON nodes WHEN NEW.name!=OLD.name OR NEW.deleted!=OLD.deleted BEGIN
+            UPDATE revisions SET val=val+1;
+            INSERT INTO changed VALUES(NEW.rowid,(SELECT val FROM revisions WHERE id=1)) ON CONFLICT(row) DO UPDATE SET rev=excluded.rev;
+        END;
+        CREATE TABLE IF NOT EXISTS bindings(node TEXT NOT NULL,account TEXT NOT NULL,remote TEXT NOT NULL,
+            PRIMARY KEY(node,account),UNIQUE(account,remote));
+        CREATE TABLE IF NOT EXISTS objects(account TEXT NOT NULL,remote TEXT NOT NULL,parent TEXT NOT NULL,
+            data TEXT NOT NULL,epoch TEXT NOT NULL, PRIMARY KEY(account,remote));
+        CREATE INDEX IF NOT EXISTS obj_parent ON objects(account,parent);
+        CREATE TABLE IF NOT EXISTS uploads(node TEXT PRIMARY KEY,account TEXT NOT NULL,bytes INTEGER NOT NULL,
+            remote TEXT NOT NULL,generation INTEGER NOT NULL,session BLOB,done INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS blocks(node TEXT NOT NULL,version TEXT NOT NULL,part INTEGER NOT NULL,
+            bytes INTEGER NOT NULL,touched INTEGER NOT NULL,PRIMARY KEY(node,version,part));
+        CREATE INDEX IF NOT EXISTS block_lru ON blocks(touched);
+        CREATE TABLE IF NOT EXISTS ops(seq INTEGER PRIMARY KEY AUTOINCREMENT,ts INTEGER,node TEXT,op TEXT,detail TEXT);
+        CREATE INDEX IF NOT EXISTS op_history ON ops(node,op,seq);
+        CREATE TABLE IF NOT EXISTS tickets(node TEXT PRIMARY KEY,task TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY,node TEXT NOT NULL,created INTEGER,sha256 TEXT NOT NULL);
+        PRAGMA user_version=1;
+        COMMIT;
+    "#)?;
+    let tx = c.unchecked_transaction()?;
+    for (path, id) in [("/", ROOT), (SOURCES, ACCOUNTS)] {
+        if get(&tx, id)?.is_none() {
+            let mut n = Node::new(path, true);
+            n.id = id.to_string();
+            n.readonly = id == ACCOUNTS;
+            save(&tx, &n)?;
+        }
+    }
+    tx.commit()?;
+    Ok(c)
+}
+fn decode<T: serde::de::DeserializeOwned>(row: &rusqlite::Row<'_>) -> rusqlite::Result<T> {
+    let s = row.get_ref(0)?.as_str()?;
+    serde_json::from_str(s).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
+    })
+}
+pub fn many<T: serde::de::DeserializeOwned>(
+    c: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+) -> Result<Vec<T>> {
+    let mut stmt = c.prepare_cached(sql)?;
+    Ok(stmt
+        .query_map(args, decode)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+pub fn accounts(c: &Connection) -> Result<Vec<Account>> {
+    let mut all: Vec<Account> = many(c, "SELECT data FROM accounts ORDER BY alias", [])?;
+    for a in &mut all {
+        a.reserved = c.query_row(
+            "SELECT COALESCE(sum(bytes),0) FROM uploads WHERE account=?",
+            [&a.alias],
+            |r| r.get::<_, i64>(0),
+        )? as u64;
+    }
+    Ok(all)
+}
+pub fn account(c: &Connection, alias: &str) -> Result<Account> {
+    accounts(c)?
+        .into_iter()
+        .find(|a| a.alias.eq_ignore_ascii_case(alias))
+        .context("account not registered")
+}
+/// A paused or read-only owner remains protected while cached data is offline.
+pub fn writable(c: &Connection, n: &Node) -> Result<()> {
+    n.writeable()?;
+    ensure!(
+        !matches!(
+            n.state.as_str(),
+            "conflict" | "migrate" | "import" | "restore"
+        ),
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+    );
+    if matches!(n.state.as_str(), "retry" | "blocked") {
+        let special: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tickets WHERE node=?)",
+            [&n.id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !special,
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        );
+    }
+    if n.dir {
+        for (alias, _) in bindings(c, &n.id)? {
+            ensure!(
+                account(c, &alias)?.changes_allowed(),
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+            );
+        }
+    } else if !n.remote.is_empty() {
+        ensure!(
+            account(c, &n.account)?.changes_allowed(),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        );
+    }
+    Ok(())
+}
+pub fn import_source(c: &Connection, id: &str) -> Result<Option<std::path::PathBuf>> {
+    let path: Option<String> = c
+        .query_row(
+            "SELECT json_extract(task,'$.source') FROM tickets WHERE node=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(path.map(std::path::PathBuf::from))
+}
+pub fn put_account(c: &Connection, a: &Account) -> Result<()> {
+    c.execute("INSERT INTO accounts(alias,sub,data) VALUES(?,?,?) ON CONFLICT(alias) DO UPDATE SET data=excluded.data WHERE accounts.sub=excluded.sub",
+        params![a.alias,a.sub,serde_json::to_string(a)?]).and_then(|n|if n==1{Ok(())}else{Err(rusqlite::Error::InvalidQuery)})?;
+    Ok(())
+}
+pub fn get(c: &Connection, id: &str) -> Result<Option<Node>> {
+    Ok(c.prepare_cached("SELECT data FROM nodes WHERE id=?")?
+        .query_row([id], decode)
+        .optional()?)
+}
+pub fn lookup(c: &Connection, path: &str) -> Result<Option<Node>> {
+    Ok(
+        c.prepare_cached("SELECT data FROM nodes WHERE key=? AND deleted=0")?
+            .query_row([lower(path)], decode)
+            .optional()?,
+    )
+}
+pub fn missing() -> anyhow::Error {
+    std::io::Error::from(std::io::ErrorKind::NotFound).into()
+}
+pub fn node(c: &Connection, id: &str) -> Result<Node> {
+    get(c, id)?.ok_or_else(missing)
+}
+pub fn resolve(c: &Connection, path: &str) -> Result<Node> {
+    lookup(c, path)?.ok_or_else(missing)
+}
+pub fn list(c: &Connection, p: &str) -> Result<Vec<Node>> {
+    many(
+        c,
+        "SELECT data FROM nodes WHERE parent=? AND deleted=0 ORDER BY name",
+        [lower(p)],
+    )
+}
+pub fn descendants(c: &Connection, p: &str) -> Result<Vec<Node>> {
+    let key = lower(p);
+    many(
+        c,
+        "SELECT data FROM nodes WHERE key>=?1||'/' AND key<?1||'0' AND deleted=0 ORDER BY length(key)",
+        [key.trim_end_matches('/')],
+    )
+}
+pub fn bound(c: &Connection, account: &str, remote: &str) -> Result<Option<Node>> {
+    Ok(c.prepare_cached("SELECT data FROM nodes JOIN bindings ON nodes.id=bindings.node WHERE bindings.account=? AND bindings.remote=?")?
+       .query_row(params![account,remote],decode).optional()?)
+}
+pub fn binding(c: &Connection, id: &str, alias: &str) -> Result<Option<String>> {
+    Ok(
+        c.prepare_cached("SELECT remote FROM bindings WHERE node=? AND account=?")?
+            .query_row(params![id, alias], |r| r.get(0))
+            .optional()?,
+    )
+}
+pub fn bindings(c: &Connection, id: &str) -> Result<Vec<(String, String)>> {
+    let mut s = c.prepare("SELECT account,remote FROM bindings WHERE node=? ORDER BY account")?;
+    Ok(s.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+pub fn bind(c: &Connection, id: &str, alias: &str, remote: &str) -> Result<()> {
+    c.execute("INSERT INTO bindings VALUES(?,?,?) ON CONFLICT(node,account) DO UPDATE SET remote=excluded.remote",params![id,alias,remote])?;
+    Ok(())
+}
+pub fn save(c: &Connection, n: &Node) -> Result<()> {
+    let par = if n.path == "/" {
+        String::new()
+    } else {
+        lower(parent(&n.path))
+    };
+    c.prepare_cached("INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET key=excluded.key,parent=excluded.parent,name=excluded.name,account=excluded.account,
+        remote=excluded.remote,state=excluded.state,updated=excluded.updated,deleted=excluded.deleted,dir=excluded.dir,
+        size=excluded.size,pinned=excluded.pinned,data=excluded.data")?.execute(params![n.id,lower(&n.path),par,lower(n.name()),n.account,n.remote,n.state,n.updated,n.deleted,n.dir,n.size as i64,n.pinned,serde_json::to_string(n)?])?;
+    Ok(())
+}
+pub fn record(c: &Connection, id: &str, op: &str, detail: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO ops(ts,node,op,detail) VALUES(?,?,?,?)",
+        params![now(), id, op, detail],
+    )?;
+    Ok(())
+}
+pub fn object(c: &Connection, alias: &str, id: &str) -> Result<Option<Remote>> {
+    Ok(
+        c.prepare_cached("SELECT data FROM objects WHERE account=? AND remote=?")?
+            .query_row(params![alias, id], decode)
+            .optional()?,
+    )
+}
+pub fn put_object(c: &Connection, alias: &str, o: &Remote, epoch: &str) -> Result<()> {
+    c.prepare_cached("INSERT INTO objects VALUES(?,?,?,?,?) ON CONFLICT(account,remote) DO UPDATE SET parent=excluded.parent,data=excluded.data,epoch=excluded.epoch")?
+        .execute(params![alias,o.id,o.parent(),serde_json::to_string(o)?,epoch])?;
+    Ok(())
+}
+pub fn available_name(c: &Connection, dir: &str, name: &str, id: &str) -> Result<String> {
+    let base = display(name, id);
+    let mut path = child(dir, &base);
+    let mut k = 0;
+    while let Some(found) = lookup(c, &path)? {
+        if found.id == id {
+            break;
+        }
+        k += 1;
+        let tag = if k == 1 {
+            id[..8].to_string()
+        } else {
+            format!("{}-{k}", &id[..8])
+        };
+        path = child(dir, &suffix(&base, &tag));
+    }
+    Ok(path)
+}
+/// Update paths of live descendants, leaving physical Google IDs and queued writes intact.
+pub fn relocate(c: &Connection, n: &mut Node, new: &str) -> Result<()> {
+    if n.dir {
+        ensure!(
+            !under(&lower(new), &lower(&n.path)) || lower(new) == lower(&n.path),
+            "cannot move a directory inside itself"
+        );
+        for mut kid in descendants(c, &n.path)? {
+            let rest = kid
+                .path
+                .split('/')
+                .skip(n.path.split('/').count())
+                .collect::<Vec<_>>()
+                .join("/");
+            kid.path = child(new, &rest);
+            save(c, &kid)?;
+        }
+    }
+    n.path = new.into();
+    save(c, n)
+}
+pub fn set_error(c: &Connection, id: &str, status: &str, msg: &str) -> Result<()> {
+    let mut n = node(c, id)?;
+    n.state = status.into();
+    n.message = msg.into();
+    n.updated = now();
+    save(c, &n)?;
+    record(c, id, status, msg)
+}

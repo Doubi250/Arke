@@ -740,14 +740,15 @@ impl Shell for WinShell {
             kind: PlaceKind::Cloud,
         }));
 
+        let pool = crate::adp::add_places(&mut places);
         let mask = listed_drives();
         // Removable drives left out for having no disk, logged when that set changes.
         let mut hidden = 0u32;
         for i in 0..26u8 {
-            if mask & (1 << i) == 0 {
+            let letter = char::from(b'A' + i);
+            if mask & (1 << i) == 0 || pool == Some(letter) {
                 continue;
             }
-            let letter = char::from(b'A' + i);
             let root = format!("{letter}:\\");
             let root_w = wide(&root);
             // SAFETY: root_w is NUL-terminated. GetDriveTypeW reads local mount info only.
@@ -2060,6 +2061,12 @@ impl Shell for WinShell {
         };
         use windows::core::Owned;
         debug_assert!(!arke_core::fs::is_ui_thread());
+        if paths.iter().any(|p| crate::adp::contains(p)) {
+            if !paths.iter().all(|p| crate::adp::contains(p)) {
+                return Err(ShellError::Unsupported);
+            }
+            return crate::adp::pin(paths, pin).map_err(ShellError::Io);
+        }
         // The menu items are hidden without the Cloud Files API; this is the backstop, so a
         // delayed load can't fail.
         if !crate::platform::windows::cloud::available() {
@@ -2234,6 +2241,9 @@ impl Shell for WinShell {
     }
 
     fn cloud_scan(&self, dir: &Path, items: &[std::sync::Arc<str>]) -> crate::shell::CloudScan {
+        if crate::adp::contains(dir) {
+            return crate::adp::scan(dir);
+        }
         crate::platform::windows::cloud::scan(dir, items)
     }
 

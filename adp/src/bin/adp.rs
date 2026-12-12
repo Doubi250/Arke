@@ -1,0 +1,504 @@
+//! Arke Drive Pool user CLI.
+use adp::{api, engine::Engine, google::Google, ipc::call, model::*, provider::Lab, security};
+use anyhow::{Result, bail, ensure};
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+    time::Duration,
+};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Arke Drive Pool · Windows user-session Google Drive storage",
+    after_help = "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\nhttps://github.com/winfsp/winfsp"
+)]
+struct Cli {
+    /// Emit machine-readable compact JSON.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create the local profile. No Google data is accessed.
+    Init {
+        #[arg(long, default_value = "G")]
+        drive: char,
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        #[arg(long)]
+        pool: Option<String>,
+        /// Local test accounts (requires ADP_HOME).
+        #[arg(long,value_parser=clap::value_parser!(u8).range(2..=4))]
+        lab: Option<u8>,
+    },
+    Client {
+        #[command(subcommand)]
+        action: Client,
+    },
+    Account {
+        #[command(subcommand)]
+        action: AccountCommand,
+    },
+    Pool {
+        #[command(subcommand)]
+        action: Pool,
+    },
+    Mount {
+        letter: Option<String>,
+        #[arg(long)]
+        headless: bool,
+    },
+    Unmount,
+    Status,
+    Doctor,
+    RebuildIndex,
+    /// Save and check a private point-in-time copy of the SQLite index and journal.
+    BackupIndex,
+    List {
+        path: String,
+    },
+    Info {
+        path: String,
+    },
+    Pin {
+        path: String,
+    },
+    Release {
+        path: String,
+    },
+    Sync {
+        path: Option<String>,
+    },
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 200)]
+        limit: u32,
+    },
+    Migrate {
+        path: String,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        trash_source: bool,
+    },
+    Import {
+        source: PathBuf,
+        path: String,
+    },
+    Copy {
+        path: String,
+        to: String,
+    },
+    Transfer {
+        #[command(subcommand)]
+        action: Transfer,
+    },
+    Trash {
+        #[command(subcommand)]
+        action: Trash,
+    },
+    Resolve {
+        path: String,
+    },
+    Revisions {
+        path: String,
+    },
+    Revision {
+        path: String,
+        revision: String,
+        #[arg(long)]
+        to: PathBuf,
+    },
+    Export {
+        path: String,
+        #[arg(long)]
+        format: String,
+        #[arg(long)]
+        to: PathBuf,
+    },
+    Snapshot {
+        #[command(subcommand)]
+        action: Snapshot,
+    },
+    /// Call any public ADP v1 method with JSON parameters.
+    Call {
+        method: String,
+        #[arg(default_value = "{}")]
+        params: String,
+    },
+}
+#[derive(Subcommand)]
+enum Client {
+    Import { file: PathBuf },
+}
+#[derive(Subcommand)]
+enum AccountCommand {
+    Add {
+        #[arg(long)]
+        alias: String,
+        #[arg(long)]
+        primary: bool,
+        #[arg(long)]
+        no_browser: bool,
+    },
+    List,
+    Pause {
+        alias: String,
+    },
+    Drain {
+        alias: String,
+    },
+    Resume {
+        alias: String,
+    },
+    Readonly {
+        alias: String,
+    },
+}
+#[derive(Subcommand)]
+enum Pool {
+    Usage,
+    /// Export only pool topology, preferred placement and snapshot checksums.
+    Export {
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Compare a rebuilt index with a topology manifest. Write local preferences only on --apply.
+    Reconcile {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        apply: bool,
+    },
+    Bind {
+        path: String,
+        #[arg(long)]
+        account: String,
+    },
+    Online,
+    Offline,
+}
+#[derive(Subcommand)]
+enum Transfer {
+    List,
+    Retry {
+        path: Option<String>,
+        #[arg(long)]
+        failed: bool,
+    },
+}
+#[derive(Subcommand)]
+enum Trash {
+    List,
+    Restore { id: String },
+}
+#[derive(Subcommand)]
+enum Snapshot {
+    Create {
+        source: PathBuf,
+    },
+    Restore {
+        id: String,
+        #[arg(long)]
+        to: PathBuf,
+    },
+    Compare {
+        source: PathBuf,
+        to: PathBuf,
+    },
+    List,
+}
+
+fn start(home: &Path, letter: Option<String>, headless: bool) -> Result<Value> {
+    let cfg = api::config(home)?;
+    if let Some(letter) = letter {
+        ensure!(
+            letter
+                .trim_end_matches([':', '\\', '/'])
+                .eq_ignore_ascii_case(&cfg.letter.to_string()),
+            "profile is configured for {}:",
+            cfg.letter
+        );
+    }
+    if let Ok(s) = call(home, "pool.status", &Value::Null) {
+        return Ok(s);
+    }
+    let out = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join("daemon.log"))?;
+    let mut cmd = Command::new(std::env::current_exe()?.with_file_name("adpd.exe"));
+    cmd.creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(out));
+    if headless {
+        cmd.arg("--headless");
+    }
+    // PowerShell captures stdout and stderr via inheritable pipe handles. A detached
+    // daemon inheriting either original handle prevents the CLI pipeline from reaching EOF.
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    for handle in [
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+        io::stdin().as_raw_handle(),
+    ] {
+        if !handle.is_null() {
+            // SAFETY: these are this short-lived CLI's own handles; no handle is closed.
+            unsafe {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+    let mut proc = cmd.spawn()?;
+    for _ in 0..200 {
+        if let Some(status) = proc.try_wait()? {
+            bail!(
+                "adpd exited ({status}). See {}",
+                home.join("daemon.log").display()
+            )
+        }
+        if home.join("runtime.json").is_file()
+            && let Ok(v) = call(home, "pool.status", &Value::Null)
+        {
+            return Ok(v);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!(
+        "startup still pending. See {}",
+        home.join("daemon.log").display()
+    )
+}
+fn restrict(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    let sid = security::sid()?;
+    let acl = Command::new("icacls.exe")
+        .arg(path)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            &format!("*{sid}:(OI)(CI)F"),
+            "*S-1-5-18:(OI)(CI)F",
+        ])
+        .output()?;
+    ensure!(
+        acl.status.success(),
+        "could not make storage private: {}",
+        path.display()
+    );
+    Ok(())
+}
+fn init(
+    home: &Path,
+    drive: char,
+    cache: Option<PathBuf>,
+    pool: Option<String>,
+    lab: Option<u8>,
+) -> Result<Value> {
+    ensure!(!home.join("config.toml").exists(), "already initialized");
+    if lab.is_some() {
+        ensure!(
+            std::env::var_os("ADP_HOME").is_some(),
+            "use a separate ADP_HOME for lab testing"
+        );
+    }
+    let mut cfg = Config {
+        letter: drive.to_ascii_uppercase(),
+        ..Config::default()
+    };
+    if let Some(pool) = pool {
+        cfg.pool = uuid::Uuid::parse_str(&pool)?.to_string();
+    }
+    if let Some(cache) = cache {
+        cfg.cache = std::path::absolute(cache)?.join(&cfg.pool);
+    }
+    if lab.is_some() {
+        cfg.demo = true;
+        cfg.min_free = 0;
+        cfg.settle_ms = 250;
+        cfg.cache = home.join("lab-cache");
+    }
+    cfg.validate()?;
+    ensure!(
+        home.is_absolute() && (!home.exists() || home.read_dir()?.next().is_none()),
+        "choose a new or empty ADP_HOME"
+    );
+    ensure!(
+        !cfg.cache.exists() || cfg.cache.read_dir()?.next().is_none(),
+        "use a new empty cache"
+    );
+    restrict(home)?;
+    restrict(&cfg.cache)?;
+    api::init(home, &cfg)?;
+    if let Some(count) = lab {
+        let drive = Arc::new(Lab::new(home)?);
+        let pool = Engine::open(home, cfg.clone(), drive.clone())?;
+        for i in 0..count {
+            let alias = ((b'A' + i) as char).to_string();
+            drive.set_limit(
+                &alias,
+                if i == 0 {
+                    5 * 1024 * GIB
+                } else {
+                    (5 + i as u64) * GIB
+                },
+            )?;
+            pool.register(&alias, &alias, i == 0)?;
+            pool.sync_account(&alias, true)?;
+        }
+    }
+    Ok(json!({"profile":home,"volume":cfg.letter,"pool":cfg.pool,"demo":cfg.demo}))
+}
+fn run(cmd: Cmd) -> Result<Value> {
+    let home = data_home();
+    let rpc = |method: &str, args: Value| call(&home, method, &args);
+    let simple = |method: &str| rpc(method, json!({}));
+    let file = |method: &str, path: String| rpc(method, json!({"path":path}));
+    let named = |method: &str, alias: String| rpc(method, json!({"alias":alias}));
+    match cmd {
+        Cmd::Init {
+            drive,
+            cache,
+            pool,
+            lab,
+        } => init(&home, drive, cache, pool, lab),
+        Cmd::Mount { letter, headless } => start(&home, letter, headless),
+        Cmd::Unmount => simple("pool.stop"),
+        Cmd::Status => simple("pool.status"),
+        Cmd::Doctor => simple("doctor"),
+        Cmd::RebuildIndex => simple("pool.rebuild"),
+        Cmd::BackupIndex => simple("index.backup"),
+        Cmd::Client {
+            action: Client::Import { file },
+        } => {
+            ensure!(!api::config(&home)?.demo, "lab credentials are simulated");
+            Google::new(&home)?.auth.import(&file)?;
+            Ok(json!({"imported":true}))
+        }
+        Cmd::Account { action } => match action {
+            AccountCommand::Add {
+                alias,
+                primary,
+                no_browser,
+            } => {
+                adp::index::check_alias(&alias)?;
+                ensure!(!api::config(&home)?.demo, "lab credentials are simulated");
+                let g = Google::new(&home)?;
+                start(&home, None, false)?;
+                let (sub, token) = g.auth.login(|url| {
+                    if no_browser {
+                        writeln!(io::stderr(), "{url}")?;
+                    } else {
+                        Command::new("rundll32.exe")
+                            .args(["url.dll,FileProtocolHandler", url])
+                            .spawn()?;
+                    }
+                    Ok(())
+                })?;
+                let args = json!({"alias":alias,"primary":primary,"sub":sub});
+                rpc("account.check", args.clone())?;
+                g.auth.store(&alias, sub, token)?;
+                rpc("account.add", args)
+            }
+            AccountCommand::List => simple("account.list"),
+            AccountCommand::Pause { alias } => named("account.pause", alias),
+            AccountCommand::Resume { alias } => named("account.resume", alias),
+            AccountCommand::Drain { alias } => named("account.drain", alias),
+            AccountCommand::Readonly { alias } => named("account.readonly", alias),
+        },
+        Cmd::Pool { action } => match action {
+            Pool::Usage => simple("pool.usage"),
+            Pool::Export { to } => rpc("pool.export", json!({"to":std::path::absolute(to)?})),
+            Pool::Reconcile { from, apply } => rpc(
+                "pool.reconcile",
+                json!({"from":std::path::absolute(from)?,"apply":apply}),
+            ),
+            Pool::Online => rpc("pool.online", json!({"online":true})),
+            Pool::Offline => rpc("pool.online", json!({"online":false})),
+            Pool::Bind { path, account } => {
+                rpc("directory.bind", json!({"path":path,"alias":account}))
+            }
+        },
+        Cmd::List { path } => file("directory.list", path),
+        Cmd::Info { path } => file("file.status", path),
+        Cmd::Pin { path } => file("file.pin", path),
+        Cmd::Release { path } => file("file.release", path),
+        Cmd::Sync { path } => match path {
+            Some(p) => file("file.sync", p),
+            None => simple("pool.refresh"),
+        },
+        Cmd::Search { query, limit } => rpc("search.query", json!({"query":query,"limit":limit})),
+        Cmd::Migrate {
+            path,
+            account,
+            trash_source,
+        } => rpc(
+            "file.migrate",
+            json!({"path":path,"alias":account,"trash_source":trash_source}),
+        ),
+        Cmd::Import { source, path } => rpc(
+            "file.import",
+            json!({"source":std::path::absolute(source)?,"path":path}),
+        ),
+        Cmd::Copy { path, to } => rpc("file.copy", json!({"path":path,"to":to})),
+        Cmd::Transfer { action } => match action {
+            Transfer::List => simple("transfer.list"),
+            Transfer::Retry { path, failed } => {
+                ensure!(path.is_some() || failed, "specify path or --failed");
+                rpc("transfer.retry", json!({"path":path,"failed":failed}))
+            }
+        },
+        Cmd::Trash { action } => match action {
+            Trash::List => simple("trash.list"),
+            Trash::Restore { id } => rpc("trash.restore", json!({"id":id})),
+        },
+        Cmd::Resolve { path } => file("conflict.resolve", path),
+        Cmd::Revisions { path } => file("file.revisions", path),
+        Cmd::Revision { path, revision, to } => rpc(
+            "file.revision",
+            json!({"path":path,"revision":revision,"to":std::path::absolute(to)?}),
+        ),
+        Cmd::Export { path, format, to } => rpc(
+            "file.export",
+            json!({"path":path,"format":format,"to":std::path::absolute(to)?}),
+        ),
+        Cmd::Snapshot { action } => match action {
+            Snapshot::Create { source } => rpc(
+                "snapshot.create",
+                json!({"source":std::path::absolute(source)?}),
+            ),
+            Snapshot::Restore { id, to } => rpc(
+                "snapshot.restore",
+                json!({"id":id,"to":std::path::absolute(to)?}),
+            ),
+            Snapshot::Compare { source, to } => rpc(
+                "snapshot.compare",
+                json!({"source":std::path::absolute(source)?,"to":std::path::absolute(to)?}),
+            ),
+            Snapshot::List => simple("snapshot.list"),
+        },
+        Cmd::Call { method, params } => rpc(&method, serde_json::from_str(&params)?),
+    }
+}
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let value = run(cli.cmd)?;
+    if cli.json {
+        serde_json::to_writer(io::stdout(), &value)?
+    } else {
+        serde_json::to_writer_pretty(io::stdout(), &value)?
+    }
+    writeln!(io::stdout())?;
+    Ok(())
+}

@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "arke-drive-pool"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "AGPL-3.0-only"
+publish = false
+default-run = "adp"
+
+[lib]
+name = "adp"
+doctest = false
+
+[dependencies]
+arke-adp-client = { path = "../crates/adp-client" }
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+fs2 = "0.4"
+jiff = "0.2"
+memchr = "2"
+parking_lot = "0.12"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["blocking","json","rustls-tls","system-proxy"] }
+rusqlite = { version = "0.38", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread","net","io-util","time","macros"] }
+toml = "0.9"
+url = "2"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+windows-sys = {version = "0.61", features = ["Win32_Foundation","Win32_System_Memory","Win32_Security","Win32_Security_Authorization","Win32_Security_Cryptography","Win32_System_Threading","Win32_System_ProcessStatus","Win32_Storage_FileSystem","Win32_System_IO","Win32_System_Pipes"]}
+winfsp = {version = "0.13.2", features = ["system"]}
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+winfsp = {version = "0.13.2", features = ["system"]}
+
+[profile.dev]
+debug = 0
+[profile.release]
+lto = "thin"
+strip = "debuginfo"

@@ -732,7 +732,39 @@ impl PreviewPane {
             return;
         }
         if entry.is_cloud_placeholder() {
-            // OneDrive online-only: downloading on cursor hover would be alarming, so only on open.
+            // An ADP preview is only the provider thumbnail, never the original data.
+            if crate::adp::contains(&path) && !entry.is_dir_like() {
+                let photo = path.clone();
+                let tx = self.events_tx.clone();
+                self.previewer.task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(PREVIEW_DELAY).await;
+                    if !this
+                        .read_with(cx, |this, _| this.previewer.generation == generation)
+                        .unwrap_or(false)
+                    {
+                        return;
+                    }
+                    spawn_thread("adp-thumbnail", move || {
+                        let Ok(value) = crate::adp::call(
+                            "file.thumbnail",
+                            &serde_json::json!({"path":photo}),
+                            std::time::Duration::from_secs(15),
+                        ) else {
+                            return;
+                        };
+                        let Some(bytes) = value.as_str().and_then(|p| std::fs::read(p).ok()) else {
+                            return;
+                        };
+                        if let Ok(thumb) = arke_core::thumbs::decode_photo(&bytes, 1024) {
+                            let _ = tx.send(AppEvent::Preview {
+                                generation,
+                                data: picture_data(thumb.image),
+                            });
+                        }
+                    });
+                }));
+            }
+            // Other providers stay online-only until the user opens the file.
             self.set_preview(
                 Some(Preview {
                     path,

@@ -216,6 +216,7 @@ pub(crate) enum MenuCommand {
     PinPending(usize),
     /// Cloud files: toggle "Always keep on this device".
     KeepOnDevice,
+    DrivePool,
     /// Windows "Open with" dialog.
     ChooseApp,
     /// Shortcut: go to its target and select it.
@@ -310,7 +311,7 @@ const fn glyph_for(command: MenuCommand) -> Option<Icon> {
         C::KeepOnDevice => Icon::Drive,
         C::OpenFileLocation | C::OpenHitLocation | C::GoToLinkTarget => Icon::Folder,
         C::ToggleSearchNetwork | C::SearchInFolder => Icon::Search,
-        C::FreeUpSpace => Icon::Cloud,
+        C::DrivePool | C::FreeUpSpace => Icon::Cloud,
         C::AddToShelf => Icon::Shelf,
         C::ToggleSync => Icon::Link,
         C::ToggleCompare => Icon::Compare,

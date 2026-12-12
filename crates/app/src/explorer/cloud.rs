@@ -418,7 +418,9 @@ impl Explorer {
         if !model.complete || self.cloud.inflight || self.cloud.version == Some(model.version) {
             return;
         }
-        if !self.media.update(cx, |m, _| m.media_allowed(&model.path)) {
+        if !crate::adp::contains(&model.path)
+            && !self.media.update(cx, |m, _| m.media_allowed(&model.path))
+        {
             return;
         }
         if let Some(last) = self.cloud.last_scan
@@ -452,7 +454,7 @@ impl Explorer {
                 .map(|e| Arc::clone(&e.name))
                 .collect();
             let mut scan = shell.cloud_scan(&path, &items);
-            if scan.sync_root {
+            if scan.sync_root && !crate::adp::contains(&path) {
                 // What the attributes call not synced, checked with the items themselves: a
                 // placeholder can list as a plain item (#319).
                 let plain = unsynced_by_attributes(&entries);
@@ -514,7 +516,7 @@ impl Explorer {
         self.cloud.reads.rescan();
         self.cloud.inflight = false;
         self.cloud.last_scan = Some(Instant::now());
-        if self.cloud.visit_rule.scanned(sync_root) {
+        if self.cloud.visit_rule.scanned(sync_root) && !crate::adp::contains(&dir) {
             self.announce_visit(dir, cx);
         }
         if self.cloud.states != states {
@@ -535,7 +537,10 @@ impl Explorer {
         range: std::ops::Range<usize>,
         cx: &mut Context<Self>,
     ) {
-        if !self.current_path().is_some_and(|dir| self.in_cloud(dir)) {
+        if !self
+            .current_path()
+            .is_some_and(|dir| self.in_cloud(dir) && !crate::adp::contains(dir))
+        {
             return;
         }
         let unread = self.cloud.reads.unread(entries, range);

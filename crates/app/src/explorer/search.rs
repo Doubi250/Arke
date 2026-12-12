@@ -109,6 +109,7 @@ impl Explorer {
             self.run_global(cx);
             return;
         }
+        self.pc_query.cancel();
         if self.nothing_to_search() {
             // No query means no walk; keep an existing walk so typing again doesn't restart it.
             self.search.results = None;
@@ -129,6 +130,10 @@ impl Explorer {
         else {
             return;
         };
+        if crate::adp::contains(&root) {
+            self.run_pool_query(Some(root), cx);
+            return;
+        }
         let key = (root.clone(), self.display.show_hidden);
         // Names as typed first; similar ones once asked for (#396, `explorer/similar.rs`).
         let query = self.search_query();

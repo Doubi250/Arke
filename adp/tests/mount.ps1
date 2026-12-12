@@ -1,0 +1,164 @@
+# Real WinFsp + real user service with isolated, local Google-shaped accounts.
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$Bin, [string]$Drive = 'W', [switch]$Office)
+$ErrorActionPreference = 'Stop'
+$adp = (Resolve-Path (Join-Path $Bin 'adp.exe')).Path
+$originalHome = $env:ADP_HOME
+$root = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) ('adp-mount-' + [guid]::NewGuid())))
+$env:ADP_HOME = $root
+if ($Drive -notmatch '^[D-Z]$') {throw 'Invalid test volume'}
+$volume = $Drive + ':\'
+if ([IO.Directory]::Exists($volume)) {throw "Drive $Drive in use"}
+function Invoke-Pool {
+    $result = & $adp --json @args
+    if ($LASTEXITCODE -ne 0) {throw "ADP failed: $($args -join ' ')"}
+    return ($result | ConvertFrom-Json -NoEnumerate)
+}
+function Wait-PoolCondition([scriptblock]$Check, [string]$Description) {
+    $deadline = [datetime]::UtcNow.AddSeconds(50)
+    while (-not (& $Check)) {
+        if ([datetime]::UtcNow -gt $deadline) {
+            Invoke-Pool transfer list | ConvertTo-Json -Depth 4 | Write-Host
+            throw "Timed out waiting for $Description"
+        }
+        Start-Sleep -Milliseconds 200
+    }
+}
+function Assert-Pool([bool]$Value,[string]$Message) {
+    if (-not $Value) {throw $Message}
+}
+function Stop-PoolTest {
+    $null = Invoke-Pool unmount
+    Wait-PoolCondition { -not [IO.Directory]::Exists($volume) } 'unmount'
+    Wait-PoolCondition {
+        try {$s = [IO.File]::Open((Join-Path $root 'session.lock'),'Open','ReadWrite','None'); $s.Dispose(); $true}
+        catch [IO.IOException] {$false}
+    } 'process shutdown'
+}
+function Wait-PoolClean {
+    Wait-PoolCondition { (Invoke-Pool status).pending -eq 0 } 'cloud queue'
+}
+function Test-Office([string]$Dir) {
+    $word = New-Object -ComObject Word.Application
+    $word.Visible=$false
+    $word.DisplayAlerts=0
+    $doc=$null
+    try {
+        $doc=$word.Documents.Add()
+        $doc.Content.Text = 'First version'
+        $file=[IO.Path]::Combine($Dir,'Word 验收.docx')
+        $doc.SaveAs2($file,16)
+        $doc.Content.Text = 'ADP round trip 中文'
+        $doc.Save()
+        $doc.Close(0)
+        $doc=$null
+        Wait-PoolClean
+        $doc = $word.Documents.Open($file,$false,$true)
+        Assert-Pool ($doc.Content.Text.Contains('ADP round trip 中文')) 'Word round trip failed'
+        Write-Host 'PASS Word save, edit, reopen'
+    } finally {
+        if ($doc) {$doc.Close(0)}
+        $word.Quit()
+        $null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($word)
+    }
+    $excel=New-Object -ComObject Excel.Application
+    $excel.Visible=$false
+    $excel.DisplayAlerts=$false
+    $book=$null
+    try {
+        $book=$excel.Workbooks.Add()
+        $book.Worksheets.Item(1).Range('A1').Value2 = 'First version'
+        $file=[IO.Path]::Combine($Dir,'Excel 验收.xlsx')
+        $book.SaveAs($file,51)
+        $book.Worksheets.Item(1).Range('A1').Value2 = 'ADP spreadsheet'
+        $book.Save()
+        $book.Close($false)
+        $book=$null
+        Wait-PoolClean
+        $book=$excel.Workbooks.Open($file,0,$true)
+        Assert-Pool ($book.Worksheets.Item(1).Range('A1').Value2 -eq 'ADP spreadsheet') 'Excel round trip failed'
+        Write-Host 'PASS Excel save, edit, reopen'
+    } finally {
+        if ($book) {$book.Close($false)}
+        $excel.Quit()
+        $null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($excel)
+    }
+}
+$success=$false
+try {
+    $null=Invoke-Pool init --lab 2 --drive $Drive
+    $summary=Invoke-Pool mount
+    Assert-Pool ($summary.demo -and $summary.accounts.Count -eq 2) 'expected two local accounts'
+    Write-Host 'Mounted local test volume'
+    $dir=[IO.Path]::Combine($volume,'测试 ADP')
+    $null=[IO.Directory]::CreateDirectory($dir)
+    $file=[IO.Path]::Combine($dir,'文档.txt')
+    [IO.File]::WriteAllText($file,'first')
+    Wait-PoolClean
+    Write-Host 'Initial write uploaded'
+    $old=Invoke-Pool info $file
+    Assert-Pool ($old.account -eq 'A' -and $old.remote) 'first write must use primary'
+    $temp=[IO.Path]::Combine($dir,'~tmp.tmp')
+    [IO.File]::WriteAllText($temp,'second')
+    [IO.File]::Move($temp,$file,$true)
+    Wait-PoolClean
+    Assert-Pool ((Invoke-Pool info $file).remote -eq $old.remote) 'replace changed remote ID'
+    $null=Invoke-Pool release $file
+    Assert-Pool ((Invoke-Pool info $file).cached -eq 0) 'release did not evict data'
+    $null=Invoke-Pool pin $file
+    Write-Host 'Verified replacement and pinning'
+    $null=Invoke-Pool pool offline
+    Assert-Pool ([IO.File]::ReadAllText($file) -ceq 'second') 'offline read failed'
+    [IO.File]::WriteAllText($file,'recovered')
+    Assert-Pool ((Invoke-Pool status).pending -gt 0) 'offline write not queued'
+    Stop-PoolTest
+    $null=Invoke-Pool mount
+    Wait-PoolClean
+    Assert-Pool ([IO.File]::ReadAllText($file) -ceq 'recovered') 'offline changes did not survive restart'
+    Write-Host 'Restarted and verified offline edits'
+    $null=Invoke-Pool call lab.quota '{"alias":"A","capacity":268435456}'
+    $big=[IO.Path]::Combine($dir,'chunk-test.bin')
+    $data=[byte[]]::new(9MB + 13)
+    [Random]::new(42).NextBytes($data)
+    [IO.File]::WriteAllBytes($big,$data)
+    Wait-PoolClean
+    Assert-Pool ((Invoke-Pool info $big).account -eq 'B') 'spillover failed'
+    $null=Invoke-Pool release $big
+    $hits=Invoke-Pool search 'account:B ext:bin'
+    Assert-Pool ($hits.Count -eq 1 -and $hits[0].path -eq $big) 'wrong search result'
+    $arke = Join-Path (Split-Path $adp) 'arke.exe'
+    if (Test-Path -LiteralPath $arke) {
+        $report = & $arke --drive-pool 'account:B ext:bin' | ConvertFrom-Json
+        Assert-Pool ($LASTEXITCODE -eq 0 -and $report.drive -eq $Drive -and $report.places.Count -eq 3) 'Arke did not discover the volume and accounts'
+        Assert-Pool ($report.hits.Count -eq 1 -and $report.hits[0].path -eq $big -and $report.hits[0].attributes -ne 0) 'Arke lost the provider hit or recalled its data'
+        Write-Host 'PASS Arke provider discovery, sidebar places and online-only search'
+    }
+    Assert-Pool ((Invoke-Pool info $big).cached -eq 0) 'name search downloaded content'
+    $actual=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($big)))
+    Assert-Pool ($actual -eq [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))) 'block boundary SHA mismatch'
+    [IO.File]::Delete($big)
+    Wait-PoolClean
+    $trash=Invoke-Pool trash list
+    $deleted=$trash | ForEach-Object {$_} | Where-Object path -eq $big
+    Assert-Pool ($null -ne $deleted) 'trash entry missing'
+    $null=Invoke-Pool trash restore $deleted.id
+    Wait-PoolClean
+    Assert-Pool ([IO.File]::Exists($big)) 'trash restore failed'
+    if ($Office) {Test-Office $dir}
+    Wait-PoolClean
+    $health=Invoke-Pool doctor
+    Assert-Pool ($health.integrity -eq 'ok' -and $health.missing_writes.Count -eq 0) 'integrity check failed'
+    Stop-PoolTest
+    $success=$true
+    Write-Host 'PASS WinFsp, IPC, 2 accounts, allocation, replace, offline restart, SHA-256 range reads, search, trash'
+} finally {
+    if (-not $success) {
+        Write-Host "Test data at $root"
+        if (Test-Path (Join-Path $root 'daemon.log')) {Get-Content (Join-Path $root 'daemon.log') -Tail 8}
+        if (Test-Path (Join-Path $root 'runtime.json')) {& $adp unmount}
+    }
+    $env:ADP_HOME=$originalHome
+    if ($success -and [IO.Path]::GetDirectoryName($root) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and [IO.Path]::GetFileName($root) -match '^adp-mount-[\da-f-]{36}$') {
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
+}
