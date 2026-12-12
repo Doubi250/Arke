@@ -1,0 +1,129 @@
+//! User-only ACLs and Windows DPAPI, shared by OAuth, upload sessions and IPC.
+use anyhow::{Result, ensure};
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, LocalFree},
+    Security::{
+        Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        },
+        Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        },
+        GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    },
+    System::Threading::{GetCurrentProcess, OpenProcessToken},
+};
+
+pub fn sid() -> Result<String> {
+    let mut handle = null_mut();
+    // SAFETY: handle points to an owned token, opened for query only.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: process is the current process, handle is writable.
+    ensure!(
+        unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut handle) } != 0,
+        std::io::Error::last_os_error()
+    );
+    let mut buf = [0usize; 32];
+    let mut size = 0;
+    // SAFETY: the aligned buffer is large enough for TOKEN_USER plus SECURITY_MAX_SID_SIZE.
+    let ok = unsafe {
+        GetTokenInformation(
+            handle,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            &mut size,
+        )
+    };
+    let err = std::io::Error::last_os_error();
+    // SAFETY: this is the only token reference.
+    unsafe { CloseHandle(handle) };
+    ensure!(ok != 0, err);
+    // SAFETY: GetTokenInformation initialized the TOKEN_USER in buf.
+    let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    let mut text = null_mut();
+    // SAFETY: the SID is valid while buf is live, Windows allocates a UTF-16 string.
+    ensure!(
+        unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } != 0,
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: ConvertSidToStringSidW returned a terminated wide string.
+    let value = unsafe { winfsp::U16CStr::from_ptr_str(text) }.to_string_lossy();
+    // SAFETY: Windows specifies LocalFree for the SID string.
+    unsafe { LocalFree(text.cast()) };
+    Ok(value)
+}
+pub fn descriptor() -> Result<Vec<u8>> {
+    let sid = sid()?;
+    let s: Vec<u16> = format!("O:{sid}G:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)\0")
+        .encode_utf16()
+        .collect();
+    let mut ptr = null_mut();
+    let mut len = 0;
+    // SAFETY: s is a NUL-terminated SDDL. Both outputs are writable.
+    ensure!(
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(s.as_ptr(), 1, &mut ptr, &mut len)
+        } != 0,
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: descriptor is a self-relative buffer of len bytes returned by Windows.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len as usize) }.to_vec();
+    // SAFETY: Windows owns the original allocation until here.
+    unsafe { LocalFree(ptr) };
+    Ok(bytes)
+}
+pub fn crypt(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(bytes.len())?,
+        pbData: bytes.as_ptr().cast_mut(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    let ok = if encrypt {
+        // SAFETY: input remains valid, out is a Windows-allocated result. No machine-wide flag.
+        unsafe {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        }
+    } else {
+        // SAFETY: same bounded input and output buffers as above.
+        unsafe {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        }
+    };
+    ensure!(ok != 0, std::io::Error::last_os_error());
+    // SAFETY: successful DPAPI result stays valid until LocalFree.
+    let data = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
+    // SAFETY: DPAPI allocates with LocalAlloc.
+    unsafe { LocalFree(out.pbData.cast()) };
+    Ok(data)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn user_only() -> Result<()> {
+        assert!(sid()?.starts_with("S-1-"));
+        assert!(!descriptor()?.is_empty());
+        let v = crypt(b"refresh", true)?;
+        assert_ne!(v, b"refresh");
+        assert_eq!(crypt(&v, false)?, b"refresh");
+        Ok(())
+    }
+}

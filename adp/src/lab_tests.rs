@@ -1,0 +1,257 @@
+use crate::{db, engine::Engine, model::*, provider::Lab, volume};
+use anyhow::{Context, Result, ensure};
+use std::{
+    fs,
+    io::{Seek, SeekFrom, Write},
+    path::PathBuf,
+    sync::Arc,
+};
+pub fn lab(count: usize) -> Result<(tempfile::TempDir, Arc<Lab>, Arc<Engine>)> {
+    let temp = tempfile::tempdir()?;
+    let cfg = Config {
+        cache: temp.path().join("cache"),
+        demo: true,
+        min_free: 0,
+        settle_ms: 0,
+        letter: std::env::var("ADP_TEST_DRIVE")
+            .unwrap_or("W".into())
+            .chars()
+            .next()
+            .unwrap(),
+        ..Default::default()
+    };
+    let drive = Arc::new(Lab::new(temp.path())?);
+    let pool = Arc::new(Engine::open(temp.path(), cfg, drive.clone())?);
+    for i in 0..count {
+        let alias = ((b'A' + i as u8) as char).to_string();
+        db::put_account(
+            &pool.db.lock(),
+            &Account {
+                alias: alias.clone(),
+                sub: alias.clone(),
+                root: "root".into(),
+                primary: i == 0,
+                status: "ready".into(),
+                capacity: (10 + i as u64) * GIB,
+                used: 0,
+                reserved: 0,
+                checked: now(),
+                cursor: String::new(),
+                message: String::new(),
+            },
+        )?;
+    }
+    Ok((temp, drive, pool))
+}
+#[test]
+fn disk_write_survives_restart() -> Result<()> {
+    let (dir, drive, pool) = lab(2)?;
+    pool.create("/Test", true)?;
+    let f = pool.create("/test/你好.txt", false)?;
+    pool.write(&f.id, 0, b"abcdef", false, false)?;
+    pool.write(&f.id, 2, b"XYZ", false, false)?;
+    pool.flush(&f.id)?;
+    let cfg = pool.cfg.clone();
+    drop(pool);
+    let p = Engine::open(dir.path(), cfg, drive)?;
+    assert_eq!(
+        p.stat(&format!(
+            "{}:\\TEST\\你好.txt",
+            p.cfg.letter.to_ascii_lowercase()
+        ))?
+        .path,
+        "/Test/你好.txt"
+    );
+    let mut out = [0; 6];
+    assert_eq!(p.read(&f.id, 0, &mut out)?, 6);
+    assert_eq!(&out, b"abXYZf");
+    assert!(p.release(&f.id).is_err());
+    assert!(p.delete(&p.stat("/test")?.id).is_err());
+    assert!(p.create("/@accounts/fake", false).is_err());
+    Ok(())
+}
+#[test]
+#[ignore = "requires installed WinFsp and a free W: drive"]
+fn windows_mount() -> Result<()> {
+    let (_dir, _drive, pool) = lab(2)?;
+    let root = PathBuf::from(format!("{}:\\", pool.cfg.letter));
+    ensure!(!root.exists(), "test letter already in use");
+    let mut host = volume::mount(pool.clone())?;
+    let base = root.join("中文 Office");
+    fs::create_dir(&base).context("create directory")?;
+    let report = base.join("report.docx");
+    fs::write(&report, b"original").context("first save")?;
+    assert_eq!(fs::read(&report)?, b"original");
+    let tmp = base.join("~save.tmp");
+    {
+        let mut f = fs::File::create_new(&tmp)?;
+        f.write_all(b"updated contents")?;
+        f.seek(SeekFrom::Start(1))?;
+        f.write_all(b"P")?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, &report).context("replace original with temporary file")?;
+    assert_eq!(fs::read(base.join("REPORT.docX"))?, b"uPdated contents");
+    let listing = fs::read_dir(&base)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(listing.len(), 1);
+    assert_eq!(listing[0].file_name(), "report.docx");
+    drop(listing);
+    let new = root.join("renamed");
+    fs::rename(&base, &new)?;
+    assert_eq!(fs::read(new.join("report.docx"))?, b"uPdated contents");
+    fs::remove_file(new.join("report.docx"))?;
+    fs::remove_dir(new)?;
+    host.stop();
+    host.unmount();
+    drop(host);
+    ensure!(!root.exists(), "volume left behind");
+    Ok(())
+}
+
+fn members(count: usize) -> Result<(tempfile::TempDir, Arc<Lab>, Arc<Engine>)> {
+    let (tmp, d, p) = lab(0)?;
+    for i in 0..count {
+        let a = ((b'A' + i as u8) as char).to_string();
+        d.set_limit(&a, (10 + i as u64) * GIB)?;
+        p.register(&a, &a, i == 0)?;
+        p.sync_account(&a, true)?;
+    }
+    Ok((tmp, d, p))
+}
+fn put(p: &Engine, path: &str, data: &[u8]) -> Result<Node> {
+    let n = p.create(path, false)?;
+    p.write(&n.id, 0, data, false, false)?;
+    p.flush(&n.id)?;
+    assert!(p.process(&n.id)?);
+    p.get(&n.id)
+}
+#[test]
+fn pool_offline_cache_and_rebuild() -> Result<()> {
+    let (_tmp, _d, p) = members(2)?;
+    let folder = p.create("/Documents", true)?;
+    p.process(&folder.id)?;
+    let file = put(&p, "/Documents/笔记.txt", b"hello")?;
+    assert_eq!(file.account, "A");
+    assert!(!file.remote.is_empty());
+    p.release(&file.id)?;
+    assert_eq!(p.cache_bytes(&file)?, 0);
+    p.pin(&file.id, true)?;
+    p.online.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut out = [0; 5];
+    p.read(&file.id, 0, &mut out)?;
+    assert_eq!(&out, b"hello");
+    p.write(&file.id, 0, b"world", false, false)?;
+    assert!(!p.sync_next()?);
+    p.online.store(true, std::sync::atomic::Ordering::Relaxed);
+    p.process(&file.id)?;
+    p.sync_account("A", false)?;
+    assert_eq!(p.get(&file.id)?.state, "clean");
+    assert_eq!(p.get(&file.id)?.remote, file.remote);
+    p.release(&file.id)?;
+    p.read(&file.id, 0, &mut out)?;
+    assert_eq!(&out, b"world");
+    p.delete(&file.id)?;
+    p.process(&file.id)?;
+    p.sync_account("A", false)?;
+    assert_eq!(p.get(&file.id)?.state, "trashed");
+    p.restore(&file.id)?;
+    p.process(&file.id)?;
+    p.sync_account("A", false)?;
+    assert_eq!(p.stat(&file.path)?.id, file.id);
+    p.rename(&folder.id, "/Renamed", false)?;
+    p.process(&folder.id)?;
+    p.sync_account("A", false)?;
+    assert_eq!(p.stat("/Renamed/笔记.txt")?.remote, file.remote);
+    let db2 = tempfile::tempdir()?;
+    let rebuilt = Engine::open(db2.path(), p.cfg.clone(), p.drive.clone())?;
+    rebuilt.register("A", "A", true)?;
+    rebuilt.sync_account("A", true)?;
+    assert_eq!(rebuilt.stat("/Renamed/笔记.txt")?.id, file.id);
+    Ok(())
+}
+#[test]
+fn spillover_keeps_existing_and_next_files_together() -> Result<()> {
+    let (_tmp, d, p) = members(4)?;
+    let dir = p.create("/documents", true)?;
+    p.process(&dir.id)?;
+    let first = put(&p, "/documents/a", b"one")?;
+    d.set_limit("A", 256 * MIB)?;
+    p.quota("A")?;
+    let next = put(&p, "/documents/b", b"two")?;
+    assert_eq!(next.account, "D");
+    d.set_limit("A", 20 * GIB)?;
+    p.quota("A")?;
+    let third = put(&p, "/documents/c", b"three")?;
+    assert_eq!(third.account, "D");
+    let tmp = p.create("/documents/office.tmp", false)?;
+    p.write(&tmp.id, 0, b"replacement", false, false)?;
+    p.rename(&tmp.id, &first.path, true)?;
+    p.process(&tmp.id)?;
+    let saved = p.stat(&first.path)?;
+    assert_eq!(saved.account, "A");
+    assert_eq!(saved.remote, first.remote);
+    assert_eq!(db::accounts(&p.db.lock())?.len(), 4);
+    assert!(p.register("E", "E", false).is_err());
+    assert!(p.register("Different", "A", false).is_err());
+    Ok(())
+}
+#[test]
+fn independent_failures_and_conflicts() -> Result<()> {
+    use crate::provider::Drive;
+    let (_tmp, d, p) = members(2)?;
+    let f = put(&p, "/edit", b"version one")?;
+    let mut o = d.stat("A", &f.remote)?.unwrap();
+    p.write(&f.id, 0, b"saved", false, false)?;
+    o.name = "externally changed".into();
+    d.external("A", o)?;
+    p.sync_account("A", false)?;
+    assert_eq!(p.get(&f.id)?.state, "conflict");
+    assert!(p.dirty(&f.id).exists());
+    d.fault("A", "auth: revoked")?;
+    assert!(p.sync_account("A", false).is_err());
+    assert_eq!(db::account(&p.db.lock(), "A")?.status, "auth");
+    let second = put(&p, "/another", b"healthy")?;
+    assert_eq!(second.account, "B");
+    p.migrate(&second.id, "A", true).unwrap_err();
+    assert!(d.stat("B", &second.remote)?.is_some());
+    Ok(())
+}
+#[test]
+fn failed_migration_retains_original_then_retries() -> Result<()> {
+    use crate::provider::Drive;
+    let (_tmp, d, p) = members(2)?;
+    let f = put(&p, "/migrate", b"important")?;
+    p.migrate(&f.id, "B", true)?;
+    d.fault("B", "remote: timeout")?;
+    assert!(p.process(&f.id).is_err());
+    assert!(!d.stat("A", &f.remote)?.unwrap().trashed);
+    d.fault("B", "")?;
+    p.retry(&f.id)?;
+    p.process(&f.id)?;
+    assert!(d.stat("A", &f.remote)?.unwrap().trashed);
+    assert_eq!(p.stat(&f.path)?.account, "B");
+    Ok(())
+}
+#[test]
+fn simultaneous_view_of_shared_objects_is_read_only() -> Result<()> {
+    let (_tmp, d, p) = members(2)?;
+    for a in ["A", "B"] {
+        for remote in ["shared", "same-name"] {
+            d.external(
+                a,
+                Remote {
+                    id: remote.into(),
+                    parents: vec!["root".into()],
+                    name: "name?.txt".into(),
+                    ..Default::default()
+                },
+            )?;
+        }
+        p.sync_account(a, false)?;
+        let files = p.list(&format!("/@Accounts/{a}"))?;
+        assert_eq!(files.len(), 2);
+        assert_ne!(files[0].path, files[1].path);
+        assert!(p.write(&files[0].id, 0, b"x", false, false).is_err());
+    }
+    Ok(())
+}

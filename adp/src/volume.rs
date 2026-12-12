@@ -1,0 +1,360 @@
+//! WinFsp front end. One handle always follows a logical ID, never a mutable path.
+use crate::{db, engine::Engine, model::*, security};
+use std::{ffi::c_void, sync::Arc};
+use winfsp::{
+    FspError, Result, U16CStr,
+    filesystem::*,
+    host::{FileSystemHost, FileSystemParams, VolumeParams},
+    notify::{Notifier, NotifyInfo, NotifyingFileSystemContext},
+};
+
+pub struct Volume {
+    engine: Arc<Engine>,
+    sd: Vec<u8>,
+}
+pub struct Handle {
+    id: String,
+    dirs: DirBuffer,
+}
+fn status(e: anyhow::Error) -> FspError {
+    if let Ok(io) = e.downcast::<std::io::Error>() {
+        return io.into();
+    }
+    FspError::WIN32(1117)
+}
+const EPOCH: u64 = 116444736000000000;
+fn time(millis: i64) -> u64 {
+    EPOCH.saturating_add_signed(millis.saturating_mul(10000))
+}
+fn unix(value: u64) -> i64 {
+    (value.saturating_sub(EPOCH) / 10000) as i64
+}
+fn info(n: &Node) -> FileInfo {
+    let mut flags = n.attr | if n.dir { 16 } else { 32 };
+    if n.readonly {
+        flags |= 1
+    }
+    // Keep the ordinary Explorer from automatically reading online-only files.
+    if !n.dir && !n.pinned && !n.virtual_doc() && n.state == "clean" && !n.remote.is_empty() {
+        flags |= 0x1000
+    }
+    let id = uuid::Uuid::parse_str(&n.id).map_or(0, |v| v.as_u128() as u64);
+    FileInfo {
+        file_attributes: flags,
+        file_size: n.size,
+        allocation_size: n.size.next_multiple_of(4096),
+        creation_time: time(n.created),
+        last_access_time: time(n.modified),
+        last_write_time: time(n.modified),
+        change_time: time(n.updated),
+        index_number: id.wrapping_add(1),
+        ..Default::default()
+    }
+}
+fn name(p: &U16CStr) -> Result<String> {
+    p.to_string().map_err(|_| FspError::WIN32(123))
+}
+impl Volume {
+    fn handle(&self, n: &Node, out: &mut OpenFileInfo) -> Handle {
+        *out.as_mut() = info(n);
+        let s: Vec<_> = n.path.replace('/', "\\").encode_utf16().collect();
+        if s.len() * 2 <= out.normalized_name_size() as usize {
+            out.set_normalized_name(&s, None);
+        }
+        self.engine.hold(&n.id);
+        Handle {
+            id: n.id.clone(),
+            dirs: DirBuffer::new(),
+        }
+    }
+    fn sd(&self, out: Option<&mut [c_void]>) -> Result<u64> {
+        if let Some(dest) = out {
+            if dest.len() < self.sd.len() {
+                return Err(FspError::WIN32(122));
+            }
+            // SAFETY: WinFsp supplies a writable byte slice; checked length above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.sd.as_ptr(),
+                    dest.as_mut_ptr().cast(),
+                    self.sd.len(),
+                )
+            }
+        }
+        Ok(self.sd.len() as u64)
+    }
+    fn stat(&self, h: &Handle) -> Result<Node> {
+        self.engine.get(&h.id).map_err(status)
+    }
+}
+impl FileSystemContext for Volume {
+    type FileContext = Handle;
+    fn get_security_by_name(
+        &self,
+        p: &U16CStr,
+        d: Option<&mut [c_void]>,
+        _: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
+    ) -> Result<FileSecurity> {
+        let n = self.engine.stat(&name(p)?).map_err(status)?;
+        Ok(FileSecurity {
+            reparse: false,
+            sz_security_descriptor: self.sd(d)?,
+            attributes: info(&n).file_attributes,
+        })
+    }
+    fn get_security(&self, _: &Handle, d: Option<&mut [c_void]>) -> Result<u64> {
+        self.sd(d)
+    }
+    fn get_volume_info(&self, out: &mut VolumeInfo) -> Result<()> {
+        let all = db::accounts(&self.engine.db.lock()).map_err(status)?;
+        out.total_size = all.iter().map(|a| a.capacity).sum();
+        out.free_size = all
+            .iter()
+            .filter(|a| a.eligible())
+            .map(Account::available)
+            .sum();
+        out.set_volume_label(if self.engine.cfg.demo {
+            "ADP Lab"
+        } else {
+            "Google Drive Pool"
+        });
+        Ok(())
+    }
+    fn open(&self, p: &U16CStr, opt: u32, access: u32, out: &mut OpenFileInfo) -> Result<Handle> {
+        let n = self.engine.stat(&name(p)?).map_err(status)?;
+        if opt & 1 != 0 && !n.dir {
+            return Err(FspError::WIN32(267));
+        }
+        if opt & 64 != 0 && n.dir {
+            return Err(FspError::WIN32(5));
+        }
+        if n.readonly && !n.dir && access & (2 | 4 | 0x10000) != 0 {
+            return Err(FspError::WIN32(5));
+        }
+        Ok(self.handle(&n, out))
+    }
+    fn create(
+        &self,
+        p: &U16CStr,
+        opt: u32,
+        _access: u32,
+        attr: u32,
+        _sd: Option<&[c_void]>,
+        _alloc: u64,
+        _buf: Option<&[u8]>,
+        reparse: bool,
+        out: &mut OpenFileInfo,
+    ) -> Result<Handle> {
+        if reparse {
+            return Err(FspError::WIN32(50));
+        }
+        let n = self
+            .engine
+            .create(&name(p)?, opt & 1 != 0)
+            .map_err(status)?;
+        let n = self.engine.basic(&n.id, attr, 0, 0).map_err(status)?;
+        Ok(self.handle(&n, out))
+    }
+    fn close(&self, h: Handle) {
+        self.engine.close(&h.id);
+    }
+    fn cleanup(&self, h: &Handle, _p: Option<&U16CStr>, flags: u32) {
+        if flags & 1 != 0
+            && let Err(e) = self.engine.delete(&h.id)
+        {
+            eprintln!("deferred delete failed for {}: {e}", h.id);
+        }
+    }
+    fn get_file_info(&self, h: &Handle, out: &mut FileInfo) -> Result<()> {
+        *out = info(&self.stat(h)?);
+        Ok(())
+    }
+    fn get_dir_info_by_name(&self, h: &Handle, p: &U16CStr, out: &mut DirInfo) -> Result<()> {
+        let par = self.stat(h)?;
+        let n = self
+            .engine
+            .stat(&child(&par.path, &name(p)?))
+            .map_err(status)?;
+        out.set_name(n.name())?;
+        *out.file_info_mut() = info(&n);
+        Ok(())
+    }
+    fn read_directory(
+        &self,
+        h: &Handle,
+        _pattern: Option<&U16CStr>,
+        marker: DirMarker,
+        buf: &mut [u8],
+    ) -> Result<u32> {
+        if let Ok(lock) = h.dirs.acquire(marker.is_none(), None) {
+            let dir = self.stat(h)?;
+            let add = |s: &str, n: &Node| -> Result<()> {
+                let mut entry = DirInfo::<260>::new();
+                entry.set_name(s)?;
+                *entry.file_info_mut() = info(n);
+                lock.write(&mut entry)
+            };
+            if dir.id != ROOT {
+                add(".", &dir)?;
+                add("..", &self.engine.stat(parent(&dir.path)).map_err(status)?)?;
+            }
+            for item in self.engine.list(&dir.path).map_err(status)? {
+                add(item.name(), &item)?;
+            }
+        }
+        Ok(h.dirs.read(marker, buf))
+    }
+    fn read(&self, h: &Handle, buf: &mut [u8], offset: u64) -> Result<u32> {
+        let count = self.engine.read(&h.id, offset, buf).map_err(status)?;
+        if count == 0 && !buf.is_empty() {
+            return Err(FspError::NTSTATUS(0xc0000011u32 as i32));
+        }
+        Ok(count as u32)
+    }
+    fn write(
+        &self,
+        h: &Handle,
+        buf: &[u8],
+        offset: u64,
+        eof: bool,
+        limit: bool,
+        out: &mut FileInfo,
+    ) -> Result<u32> {
+        let (count, n) = self
+            .engine
+            .write(&h.id, offset, buf, eof, limit)
+            .map_err(status)?;
+        *out = info(&n);
+        Ok(count as u32)
+    }
+    fn flush(&self, h: Option<&Handle>, out: &mut FileInfo) -> Result<()> {
+        if let Some(h) = h {
+            self.engine.flush(&h.id).map_err(status)?;
+            *out = info(&self.stat(h)?);
+        } else {
+            self.engine.flush_all().map_err(status)?;
+        }
+        Ok(())
+    }
+    fn overwrite(
+        &self,
+        h: &Handle,
+        attr: u32,
+        replace: bool,
+        _alloc: u64,
+        _extra: Option<&[u8]>,
+        out: &mut FileInfo,
+    ) -> Result<()> {
+        let n = self.engine.truncate(&h.id, 0).map_err(status)?;
+        *out = info(
+            &self
+                .engine
+                .basic(&h.id, if replace { attr } else { attr | n.attr }, 0, 0)
+                .map_err(status)?,
+        );
+        Ok(())
+    }
+    fn set_file_size(
+        &self,
+        h: &Handle,
+        value: u64,
+        allocation: bool,
+        out: &mut FileInfo,
+    ) -> Result<()> {
+        let n = self.stat(h)?;
+        if !allocation || value < n.size {
+            *out = info(&self.engine.truncate(&h.id, value).map_err(status)?);
+        } else {
+            *out = info(&n);
+            out.allocation_size = value.next_multiple_of(4096);
+        }
+        Ok(())
+    }
+    fn set_basic_info(
+        &self,
+        h: &Handle,
+        attr: u32,
+        created: u64,
+        _access: u64,
+        modified: u64,
+        _change: u64,
+        out: &mut FileInfo,
+    ) -> Result<()> {
+        *out = info(
+            &self
+                .engine
+                .basic(&h.id, attr, unix(created), unix(modified))
+                .map_err(status)?,
+        );
+        Ok(())
+    }
+    fn rename(&self, h: &Handle, _old: &U16CStr, new: &U16CStr, replace: bool) -> Result<()> {
+        self.engine
+            .rename(&h.id, &name(new)?, replace)
+            .map_err(status)?;
+        Ok(())
+    }
+    fn set_delete(&self, h: &Handle, _name: &U16CStr, delete: bool) -> Result<()> {
+        if delete {
+            self.engine.confirm_delete(&h.id).map_err(status)?
+        }
+        Ok(())
+    }
+}
+impl NotifyingFileSystemContext<Vec<String>> for Volume {
+    fn should_notify(&self) -> Option<Vec<String>> {
+        let mut q = self.engine.changes.lock();
+        if q.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut *q))
+        }
+    }
+    fn notify(&self, items: Vec<String>, notifier: &Notifier) {
+        for path in items {
+            let mut event = NotifyInfo::<2048>::new();
+            if event.set_name(path.replace('/', "\\")).is_ok() {
+                event.action = 3;
+                event.filter = 0x1f;
+                notifier.notify(&event);
+            }
+        }
+    }
+}
+pub fn mount(engine: Arc<Engine>) -> anyhow::Result<FileSystemHost<Volume>> {
+    let _init = winfsp::winfsp_init()
+        .map_err(|e| anyhow::anyhow!("WinFsp initialization failed: {e:?}"))?;
+    let letter = engine.cfg.letter;
+    let mut params = VolumeParams::new();
+    params
+        .filesystem_name("ADP")
+        .prefix(format!(r"\ADP\{}", &engine.cfg.pool[..8]))
+        .volume_serial_number(0x41445031)
+        .sector_size(512)
+        .sectors_per_allocation_unit(8)
+        .max_component_length(255)
+        .file_info_timeout(500)
+        .volume_info_timeout(3000)
+        .unicode_on_disk(true)
+        .case_preserved_names(true)
+        .case_sensitive_search(false)
+        .flush_and_purge_on_cleanup(true)
+        .post_cleanup_when_modified_only(false)
+        .persistent_acls(false)
+        .pass_query_directory_pattern(false);
+    let mut opts = FileSystemParams::default_params(params);
+    opts.use_dir_info_by_name = true;
+    let mut host = FileSystemHost::<Volume>::new_with_timer::<Vec<String>, 500>(
+        opts,
+        Volume {
+            engine,
+            sd: security::descriptor()?,
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("create WinFsp volume: {e:?}"))?;
+    host.mount(&format!("{letter}:"))
+        .map_err(|e| anyhow::anyhow!("mount {letter}: {e:?}"))?;
+    host.start()
+        .map_err(|e| anyhow::anyhow!("start {letter}: {e:?}"))?;
+    Ok(host)
+}

@@ -1,0 +1,410 @@
+//! Logical identity, Win32 naming and account placement rules.
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+pub const MIB: u64 = 1 << 20;
+pub const GIB: u64 = MIB * 1024;
+pub const BLOCK: u64 = 8 * MIB;
+pub const SOURCES: &str = "/@Accounts";
+pub const ROOT: &str = "00000000-0000-0000-0000-000000000000";
+pub const ACCOUNTS: &str = "00000000-0000-0000-0000-000000000001";
+pub const FOLDER: &str = "application/vnd.google-apps.folder";
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+pub fn uuid() -> String {
+    Uuid::new_v4().to_string()
+}
+pub fn stable(key: &str) -> String {
+    Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes()).to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub letter: char,
+    pub cache: PathBuf,
+    pub cache_max: u64,
+    pub thumbnails_max: u64,
+    pub min_free: u64,
+    pub settle_ms: i64,
+    pub pool: String,
+    pub demo: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        let mut cache = data_home().join("cache");
+        if Path::new("D:\\").exists() {
+            cache = PathBuf::from(r"D:\Cache\ArkeDrivePool")
+                .join(stable(&data_home().to_string_lossy()));
+        }
+        Self {
+            letter: 'G',
+            cache,
+            cache_max: 80 * GIB,
+            thumbnails_max: 2 * GIB,
+            min_free: 40 * GIB,
+            settle_ms: 3000,
+            pool: uuid(),
+            demo: false,
+        }
+    }
+}
+pub fn data_home() -> PathBuf {
+    std::env::var_os("ADP_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"))
+                .join("ArkeDrivePool")
+        })
+}
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.letter.is_ascii_uppercase() && self.letter >= 'D',
+            "choose a drive letter from D to Z"
+        );
+        ensure!(
+            self.cache.is_absolute()
+                && !self
+                    .cache
+                    .to_string_lossy()
+                    .to_uppercase()
+                    .starts_with(&format!("{}:", self.letter)),
+            "cache must be outside the mounted volume"
+        );
+        Uuid::parse_str(&self.pool)?;
+        ensure!(self.settle_ms >= 0, "invalid settle_ms");
+        Ok(())
+    }
+    pub fn path(&self, input: &str) -> Result<String> {
+        let value = input.replace('\\', "/");
+        let tail = if value.as_bytes().get(1) == Some(&b':') {
+            ensure!(
+                value
+                    .to_ascii_uppercase()
+                    .starts_with(&format!("{}:", self.letter)),
+                "not on the pool volume"
+            );
+            &value[2..]
+        } else {
+            &value
+        };
+        let tail = tail.trim_matches('/');
+        if tail.is_empty() {
+            return Ok("/".into());
+        }
+        for n in tail.split('/') {
+            ensure!(valid(n), "unsupported Windows component: {n:?}");
+        }
+        Ok(format!("/{tail}"))
+    }
+    pub fn windows_path(&self, path: &str) -> String {
+        format!("{}:{}", self.letter, path.replace('/', "\\"))
+    }
+}
+
+pub fn valid(s: &str) -> bool {
+    !s.is_empty()
+        && !s.ends_with([' ', '.'])
+        && s.encode_utf16().count() <= 255
+        && !s.chars().any(|c| c < ' ' || r#"<>:"/\|?*"#.contains(c))
+        && !device(s)
+}
+fn device(s: &str) -> bool {
+    let stem = s
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "AUX" | "PRN" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.starts_with("LPT") || stem.starts_with("COM"))
+        && matches!(
+            stem.get(3..),
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        )
+}
+pub fn parent(p: &str) -> &str {
+    match p.rsplit_once('/') {
+        Some((v, _)) if !v.is_empty() => v,
+        _ => "/",
+    }
+}
+pub fn leaf(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
+}
+pub fn child(p: &str, n: &str) -> String {
+    format!("{}/{n}", p.trim_end_matches('/'))
+}
+pub fn lower(p: &str) -> String {
+    p.to_lowercase()
+}
+pub fn under(path: &str, root: &str) -> bool {
+    path == root || path.strip_prefix(root).is_some_and(|p| p.starts_with('/'))
+}
+pub fn source(path: &str) -> bool {
+    under(&lower(path), "/@accounts")
+}
+pub fn suffix(s: &str, tag: &str) -> String {
+    let (stem, ext) = s
+        .rfind('.')
+        .filter(|i| *i > 0 && s.len() - i <= 32)
+        .map(|i| s.split_at(i))
+        .unwrap_or((s, ""));
+    let mut part = stem.to_string();
+    let tail = format!(" [{tag}]{ext}");
+    while part.encode_utf16().count() + tail.encode_utf16().count() > 255 {
+        part.pop();
+    }
+    part + &tail
+}
+/// Preserve the remote name in the catalog. Escape names that Win32 cannot represent.
+pub fn display(name: &str, id: &str) -> String {
+    if valid(name) {
+        return name.to_string();
+    }
+    let mut out = String::new();
+    for (i, c) in name.char_indices() {
+        if c < ' '
+            || r#"<>:"/\|?*%"#.contains(c)
+            || (i + c.len_utf8() == name.len() && matches!(c, ' ' | '.'))
+            || (i == 0 && device(name))
+        {
+            out.push_str(&format!("%{:02X}", c as u32));
+        } else {
+            out.push(c)
+        }
+    }
+    if out.is_empty() || out.encode_utf16().count() > 255 {
+        suffix(&out, &stable(id)[..8])
+    } else {
+        out
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Account {
+    pub alias: String,
+    pub sub: String,
+    pub root: String,
+    pub primary: bool,
+    pub status: String,
+    pub capacity: u64,
+    pub used: u64,
+    pub reserved: u64,
+    pub checked: i64,
+    pub cursor: String,
+    pub message: String,
+}
+impl Account {
+    pub fn reserve(&self) -> u64 {
+        (self.capacity / 50).clamp(256 * MIB, 20 * GIB)
+    }
+    pub fn available(&self) -> u64 {
+        self.capacity
+            .saturating_sub(self.used)
+            .saturating_sub(self.reserved)
+            .saturating_sub(self.reserve())
+    }
+    pub fn writable(&self) -> bool {
+        matches!(self.status.as_str(), "ready" | "low")
+    }
+    pub fn active(&self) -> bool {
+        !matches!(self.status.as_str(), "paused" | "auth" | "disabled")
+    }
+    pub fn eligible(&self) -> bool {
+        self.writable() && self.checked > now() - 1_800_000
+    }
+}
+pub fn choose<'a>(accounts: &'a [Account], affinity: &str, bytes: u64) -> Result<&'a Account> {
+    let find = accounts
+        .iter()
+        .filter(|a| a.eligible() && a.available() >= bytes)
+        .max_by(|a, b| {
+            (a.alias == affinity, a.primary, a.available())
+                .cmp(&(b.alias == affinity, b.primary, b.available()))
+                .then_with(|| b.alias.cmp(&a.alias))
+        });
+    match find {
+        Some(a) => Ok(a),
+        None => bail!("no ready account has enough free space for the entire file ({bytes} bytes)"),
+    }
+}
+
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+pub struct Node {
+    pub id: String,
+    pub path: String,
+    pub dir: bool,
+    pub size: u64,
+    pub created: i64,
+    pub modified: i64,
+    pub attr: u32,
+    pub account: String,
+    pub remote: String,
+    pub version: String,
+    pub state: String,
+    pub readonly: bool,
+    pub pinned: bool,
+    pub generation: u64,
+    pub deleted: bool,
+    pub mime: String,
+    pub link: String,
+    pub message: String,
+    pub updated: i64,
+}
+impl Node {
+    pub fn new(path: &str, dir: bool) -> Self {
+        let t = now();
+        Self {
+            id: uuid(),
+            path: path.to_string(),
+            dir,
+            created: t,
+            modified: t,
+            updated: t,
+            state: "clean".into(),
+            ..Default::default()
+        }
+    }
+    pub fn name(&self) -> &str {
+        leaf(&self.path)
+    }
+    pub fn virtual_doc(&self) -> bool {
+        !self.dir && self.mime.starts_with("application/vnd.google-apps.")
+    }
+    pub fn shortcut(&self) -> Vec<u8> {
+        format!(
+            "[InternetShortcut]\r\nURL={}\r\n",
+            self.link.replace(['\r', '\n'], "")
+        )
+        .into_bytes()
+    }
+    pub fn writeable(&self) -> Result<()> {
+        ensure!(
+            !self.readonly && !source(&self.path) && !self.deleted && self.path != "/",
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        );
+        Ok(())
+    }
+    pub fn mark(&mut self, state: &str) {
+        self.generation += 1;
+        self.updated = now();
+        self.message.clear();
+        self.state = state.into();
+    }
+}
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Caps {
+    pub can_edit: bool,
+    pub can_modify_content: bool,
+    pub can_trash: bool,
+    pub can_download: bool,
+    pub can_add_children: bool,
+    pub can_rename: bool,
+    pub can_copy: bool,
+    pub can_move_item_within_drive: bool,
+}
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Remote {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub size: Option<String>,
+    pub modified_time: String,
+    pub created_time: String,
+    pub version: String,
+    pub parents: Vec<String>,
+    pub app_properties: std::collections::HashMap<String, String>,
+    pub trashed: bool,
+    pub starred: bool,
+    pub is_app_authorized: bool,
+    pub owned_by_me: bool,
+    pub web_view_link: String,
+    pub sha256_checksum: String,
+    pub capabilities: Caps,
+}
+impl Remote {
+    pub fn dir(&self) -> bool {
+        self.mime_type == FOLDER
+    }
+    pub fn size(&self) -> u64 {
+        self.size.as_ref().and_then(|s| s.parse().ok()).unwrap_or(0)
+    }
+    pub fn parent(&self) -> &str {
+        self.parents.first().map(String::as_str).unwrap_or_default()
+    }
+    pub fn property(&self, key: &str) -> &str {
+        self.app_properties
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or_default()
+    }
+    pub fn writable(&self) -> bool {
+        self.is_app_authorized
+            && self.owned_by_me
+            && self.capabilities.can_edit
+            && if self.dir() {
+                self.capabilities.can_add_children
+            } else {
+                self.capabilities.can_modify_content
+            }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unsafe_components() {
+        for s in [
+            "", "..", "CON", "aux.txt", "LPT9.txt", "a/b", "?\\|", "aux. ", "末尾.", "name:ads",
+            "COM¹",
+        ] {
+            assert!(!valid(s));
+            assert!(valid(&display(s, "test")));
+        }
+        assert!(valid("计算 📦.pdf"));
+        assert_eq!(suffix("abc.pdf", "ab"), "abc [ab].pdf");
+        assert!(!source("/@AccountsOther"));
+        assert!(source("/@ACCOUNTS/abc"));
+    }
+    #[test]
+    fn directory_then_primary_then_free() {
+        let mut a = vec![];
+        for (alias, primary, capacity) in [("A", true, 10), ("B", false, 5), ("C", false, 15)] {
+            a.push(Account {
+                alias: alias.into(),
+                sub: alias.into(),
+                root: String::new(),
+                primary,
+                status: "ready".into(),
+                capacity: capacity * GIB,
+                used: 0,
+                reserved: 0,
+                checked: now(),
+                cursor: String::new(),
+                message: String::new(),
+            });
+        }
+        assert_eq!(choose(&a, "B", 1).unwrap().alias, "B");
+        assert_eq!(choose(&a, "", 1).unwrap().alias, "A");
+        a[0].reserved = 9 * GIB;
+        assert_eq!(choose(&a, "B", 7 * GIB).unwrap().alias, "C");
+        a[2].status = "auth".into();
+        assert!(choose(&a, "", 7 * GIB).is_err());
+    }
+}
