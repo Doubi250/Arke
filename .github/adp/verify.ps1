@@ -46,9 +46,10 @@ $dir = (New-Item -ItemType Directory -Path (Join-Path 'dist' ("stage-" + [guid]:
 $bin = (New-Item -ItemType Directory -Path "$dir/$name").FullName
 Copy-Item target/release/arke.exe,adp/target/release/adp.exe,adp/target/release/adpd.exe,LICENSE,NOTICE,THIRD_PARTY_LICENSES.md,THIRD_PARTY_NOTICES.md -Destination $bin
 Copy-Item adp/README.md,adp/scripts/*.ps1 -Destination $bin
+if (Test-Path adp/docs) { Copy-Item -LiteralPath adp/docs -Destination "$bin/docs" -Recurse }
 Copy-Item "${env:ProgramFiles(x86)}\WinFsp\License.txt" -Destination "$bin/WinFsp-License.txt"
 New-Item -ItemType File -Path "$bin/portable" | Out-Null
-$head | Set-Content -Encoding ascii "$bin/commit.txt"
+[IO.File]::WriteAllText("$bin/commit.txt","$head`n")
 Copy-Item "$bin/commit.txt" "$out/commit.txt"
 $notices = "$bin/ADP-LICENSES.txt"
 "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos`nhttps://github.com/winfsp/winfsp" | Set-Content -Encoding utf8 $notices
@@ -62,6 +63,11 @@ try {
         }
     }
 } finally { $licenseFile.Dispose() }
+$files = Get-ChildItem -File -Recurse -LiteralPath $bin | Sort-Object FullName | ForEach-Object {
+    $relative = [IO.Path]::GetRelativePath($bin, $_.FullName).Replace('\','/')
+    (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant() + '  ' + $relative
+}
+[IO.File]::WriteAllLines("$bin/SHA256FILES", [string[]]$files)
 [IO.Compression.ZipFile]::CreateFromDirectory($dir,"$out/$name.zip",[IO.Compression.CompressionLevel]::Optimal,$false)
 # Exercise the distributed archive, including Unicode paths and a real user-mode mount.
 $unpack = "$dir/验收"
@@ -74,7 +80,9 @@ $hash = (Get-FileHash "$out/$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant(
 @"
 Windows x64 · Based on Koimsurai/Arke v$base · AGPL-3.0 · [Source](https://github.com/Doubi250/Arke/tree/$head)
 
-个人维护的预发布版。请核对 SHA256SUMS，解压到可写目录，按包内 README.md 安装 WinFsp 和配置个人 Google OAuth 客户端。数据目录与原版隔离，未启用上游自动更新。
+个人维护的预发布版，适合小范围试用。将 2–4 个独立 Google Drive 账号挂成一个 Windows 盘符，可通过 Arke 管理整文件分配、搜索、离线固定、迁移、冲突、回收站和工程快照。原盘以只读账号视图展示。
+
+请核对 SHA256SUMS，安装 PowerShell 7.4+ 和 WinFsp 2.2，解压并运行 Install.ps1。按包内 README.md 配置桌面 OAuth 客户端。便携数据与原版隔离，未启用上游自动更新。此包未进行 Authenticode 签名。
 
 自动验证覆盖 Arke 回归、ADP 的离线提供程序和真实 WinFsp 盘符。未包含 Google 客户端密钥或账号，CI 不验证个人 Google 授权。首次使用请先测试可恢复的副本。
 
