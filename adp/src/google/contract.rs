@@ -224,6 +224,39 @@ fn desktop_pkce_state_grants_dpapi_and_refresh_identity() -> Result<()> {
 }
 
 #[test]
+fn drive_counter_only_change_allows_an_immediate_cold_read() -> Result<()> {
+    use crate::{db, lab_tests::lab};
+    use std::sync::Arc;
+    let r = Rig::authorized(vec![
+        ok(
+            r#"{"id":"unitID","name":"note","parents":["root"],"version":"1","headRevisionId":"rev1","sha256Checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":"3","appProperties":{"adp":"pool","node":"test"}}"#,
+        ),
+        (206, "Content-Range: bytes 0-2/3\r\n", "abc"),
+        ok(
+            r#"{"id":"unitID","name":"note","parents":["root"],"version":"3","headRevisionId":"rev1","sha256Checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":"3","appProperties":{"node":"test","adp":"pool"}}"#,
+        ),
+    ])?;
+    let (_dir, _lab, mut pool) = lab(1)?;
+    Arc::get_mut(&mut pool).unwrap().drive = Arc::new(r.google);
+    let file = pool.drive.stat("A", "unitID")?.unwrap();
+    let node = {
+        let c = pool.db.lock();
+        db::put_object(&c, "A", &file, "local")?;
+        let account = db::account(&c, "A")?;
+        pool.materialize(&c, &account, &file.id, &mut Default::default())?
+            .unwrap()
+    };
+    assert_eq!(pool.cache_bytes(&node)?, 0);
+    let mut data = [0; 3];
+    assert_eq!(pool.read(&node.id, 0, &mut data)?, 3);
+    assert_eq!(&data, b"abc");
+    assert_eq!(pool.cache_bytes(&node)?, 3);
+    let requests = r.server.join().unwrap()?;
+    assert!(requests[2].field("fields").contains("headRevisionId"));
+    Ok(())
+}
+
+#[test]
 fn pages_removals_quota_capabilities_and_byte_ranges() -> Result<()> {
     let r = Rig::authorized(vec![
         ok(r#"{"storageQuota":{"limit":"5000000000000","usage":"12345"}}"#),

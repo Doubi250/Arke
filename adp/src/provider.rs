@@ -57,7 +57,7 @@ impl Target {
             "permission denied on destination"
         );
         ensure!(
-            file.version == self.version,
+            file.matches_version(&self.version),
             "conflict: remote version changed"
         );
         Ok(())

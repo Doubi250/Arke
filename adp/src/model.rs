@@ -389,10 +389,37 @@ pub struct Remote {
     pub is_app_authorized: bool,
     pub owned_by_me: bool,
     pub web_view_link: String,
+    pub head_revision_id: String,
     pub sha256_checksum: String,
     pub capabilities: Caps,
 }
 impl Remote {
+    /// Drive can increment the server counter after upload with no visible change.
+    /// For verified managed blobs include the exact revision, digest and every
+    /// tracked metadata field in the cache and conflict key, excluding only that counter.
+    pub fn version_key(&self) -> String {
+        if self.property("adp").is_empty()
+            || self.head_revision_id.is_empty()
+            || self.sha256_checksum.len() != 64
+            || !self.sha256_checksum.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return self.version.clone();
+        }
+        let mut snapshot = serde_json::to_value(self).expect("Drive metadata is JSON");
+        snapshot["version"] = serde_json::Value::Null;
+        // appProperties is a map whose iteration order varies between responses.
+        snapshot.sort_all_objects();
+        format!(
+            "revision:{}",
+            crate::transfer::hex(snapshot.to_string().as_bytes())
+        )
+    }
+
+    /// Nodes persisted by earlier builds still have the raw Drive counter.
+    pub fn matches_version(&self, expected: &str) -> bool {
+        self.version == expected || self.version_key() == expected
+    }
+
     pub fn dir(&self) -> bool {
         self.mime_type == FOLDER
     }
@@ -423,6 +450,62 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_revision_key_preserves_changes_and_legacy_counters() {
+        let file = Remote {
+            id: "id".into(),
+            name: "report".into(),
+            version: "12".into(),
+            parents: vec!["home".into()],
+            app_properties: [("adp".into(), "pool".into())].into(),
+            head_revision_id: "rev-1".into(),
+            sha256_checksum: "a".repeat(64),
+            ..Default::default()
+        };
+        let key = file.version_key();
+        assert!(file.matches_version("12"));
+        let mut later = file.clone();
+        later.version = "14".into();
+        assert!(later.matches_version(&key));
+        assert!(!later.matches_version("12"));
+        for change in [
+            Remote {
+                head_revision_id: "rev-2".into(),
+                ..later.clone()
+            },
+            Remote {
+                sha256_checksum: "b".repeat(64),
+                ..later.clone()
+            },
+            Remote {
+                name: "renamed".into(),
+                ..later.clone()
+            },
+            Remote {
+                parents: vec!["elsewhere".into()],
+                ..later.clone()
+            },
+            Remote {
+                trashed: true,
+                ..later.clone()
+            },
+            Remote {
+                capabilities: Caps {
+                    can_edit: true,
+                    ..Default::default()
+                },
+                ..later.clone()
+            },
+        ] {
+            assert!(!change.matches_version(&key));
+        }
+        later.head_revision_id.clear();
+        assert_eq!(later.version_key(), "14");
+        let mut unknown = file;
+        unknown.sha256_checksum.clear();
+        assert_eq!(unknown.version_key(), "12");
+    }
+
     #[test]
     fn unsafe_components() {
         for s in [

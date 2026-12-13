@@ -377,7 +377,7 @@ impl Engine {
                 if !n.deleted
                     && !n.version.is_empty()
                     && n.account == a.alias
-                    && o.version != n.version
+                    && !o.matches_version(&n.version)
                 {
                     db::set_error(
                         c,
@@ -388,7 +388,8 @@ impl Engine {
                 }
                 return Ok(current);
             }
-            if n.version == o.version && !n.deleted && !n.dir && (o.writable() || n.readonly) {
+            if o.matches_version(&n.version) && !n.deleted && !n.dir && (o.writable() || n.readonly)
+            {
                 return Ok(current);
             }
         }
@@ -454,7 +455,8 @@ impl Engine {
         if n.path.is_empty() {
             n.pinned = parent_node.pinned;
         }
-        if n.version != o.version && !n.version.is_empty() && !n.dir {
+        let version = o.version_key();
+        if n.version != version && !n.version.is_empty() && !n.dir {
             self.drop_cached_content(c, &n)?;
         }
         n.mime = o.mime_type.clone();
@@ -473,7 +475,7 @@ impl Engine {
         };
         n.account = a.alias.clone();
         n.remote = id.into();
-        n.version = o.version.clone();
+        n.version = version;
         n.deleted = false;
         n.state = "clean".into();
         n.message.clear();

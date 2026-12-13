@@ -45,7 +45,7 @@ impl Engine {
             let current = self.get(&n.id)?;
             ensure!(
                 !after.trashed
-                    && after.version == n.version
+                    && after.matches_version(&n.version)
                     && !current.deleted
                     && current.version == n.version
                     && current.remote == n.remote,
@@ -310,7 +310,9 @@ impl Engine {
             .stat(&n.account, &n.remote)?
             .context("file removed")?;
         ensure!(
-            !after.trashed && after.version == n.version && self.get(&n.id)?.version == n.version,
+            !after.trashed
+                && after.matches_version(&n.version)
+                && self.get(&n.id)?.version == n.version,
             "file changed during preview"
         );
         Ok(data)
