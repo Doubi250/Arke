@@ -97,10 +97,10 @@ def resolve(source, mode, requested, expected, scheduled):
 
 
 def main():
-    scheduled = os.environ["GITHUB_EVENT_NAME"] == "schedule"
-    planned = resolve("latest" if scheduled else os.environ["SOURCE"],
-                      "sync" if scheduled else os.environ["MODE"],
-                      os.environ.get("TAG", ""), os.environ.get("EXPECTED", ""), scheduled)
+    auto = os.environ["GITHUB_EVENT_NAME"] == "schedule" or os.environ.get("CATCH_UP") == "true"
+    planned = resolve("latest" if auto else os.environ["SOURCE"],
+                      "sync" if auto else os.environ["MODE"],
+                      os.environ.get("TAG", ""), os.environ.get("EXPECTED", ""), auto)
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         print("active=" + ("true" if planned else "false"), file=out)
         for k, v in (planned or {}).items():
@@ -110,6 +110,8 @@ def main():
     print(summary)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
         print(summary, file=out)
+        if not planned:
+            print("\n当前版本已处理，无需重复构建。[查看已有发布包](https://github.com/Doubi250/Arke/releases)", file=out)
 
 
 if __name__ == "__main__":

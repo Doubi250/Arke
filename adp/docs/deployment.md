@@ -62,6 +62,8 @@ $old=Join-Path $env:LOCALAPPDATA 'ArkeDrivePool'
 
 ## GitHub Actions
 
+**[一键补同步上游](https://github.com/Doubi250/Arke/actions/workflows/adp-catchup.yml)** 适用于定时队列延迟或上次任务失败的情况。在 Actions 页面点 **Run workflow**，保留 `adp/stable` 并确认。无需输入标签、修订号或提交。它和定时任务共用版本选择、并发控制、测试与发包流程。若正在构建，补触发会排队。已有完整版本时，只有检查任务执行。若正式版和 RC 同时待处理，一次处理一个，优先正式版。
+
 [ADP verified merge and release](https://github.com/Doubi250/Arke/actions/workflows/adp.yml) 在默认分支 `adp/stable` 上运行。每小时的第 13 和第 43 分钟查询上游已发布的正式版和 RC。发现新版本时，先锁定标签对应的完整提交，再生成合并候选。若两个通道同时有新版本，先处理正式版，下一轮处理更新的 RC。草稿、夜间构建和不符合版本格式的标签不参与。已具备完整包时只做检查。
 
 正式版进入 `adp/stable`，候选版进入对应的 `adp/preview/X.Y.Z`，例如 `adp/preview/0.13.0`。同一版本的后续 RC 继承前次预览合并。正式版本从稳定分支和上游正式标签构建。上游的 Actions 文件不会替换本仓的工作流。遇到代码冲突、测试失败、来源提交变化或基线变化时停止晋级。
