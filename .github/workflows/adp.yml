@@ -67,6 +67,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Parse PowerShell verification scripts before starting Windows runners
+        shell: pwsh
+        run: |
+          foreach ($file in Get-ChildItem .github/adp -Filter '*.ps1') {
+            $null = [scriptblock]::Create([IO.File]::ReadAllText($file.FullName))
+          }
       - run: bash .github/adp/probe.sh
       - run: python3 .github/adp/gate.py probe
       - id: merge
