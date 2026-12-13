@@ -1,20 +1,17 @@
 #!/usr/bin/env bash
-# Run only from the trusted fork's default branch. Never execute code from the merge target here.
+# Only the trusted default branch runs this entry point. Candidate code is tested on isolated runners.
 set -euo pipefail
 base=$(git rev-parse HEAD)
-src=${SOURCE:-latest}
+src=$SOURCE
 export GIT_AUTHOR_NAME='github-actions[bot]' GIT_AUTHOR_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 upstream=https://github.com/Koimsurai/Arke.git
-if [[ "$src" == latest ]]; then
-  src=$(gh api repos/Koimsurai/Arke/releases/latest --jq .tag_name)
-fi
 if [[ "$src" == adp/integration ]]; then
   git fetch --no-tags origin "refs/heads/$src"
-elif [[ "$src" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+elif [[ "$src" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]; then
   git fetch --no-tags "$upstream" "refs/tags/$src"
 else
-  echo "Expected latest, a stable upstream vX.Y.Z tag or adp/integration" >&2
+  echo "Expected an upstream stable/RC tag or adp/integration" >&2
   exit 2
 fi
 head=$(git rev-parse 'FETCH_HEAD^{commit}')
@@ -23,26 +20,73 @@ if [[ -n "${EXPECTED:-}" && "$EXPECTED" != "$head" ]]; then
   exit 3
 fi
 git switch --detach "$base"
-if ! git merge-base --is-ancestor "$head" "$base"; then
-  git -c core.hooksPath=/dev/null merge --no-ff --no-edit -m "chore(sync): integrate $src at ${head:0:12}" "$head" || {
+
+# Only ignore the upstream repository's workflows. Refuse changes to our own
+# review code, and never resolve conflicts in program code by picking a side.
+merge_into_candidate() {
+  local rev=$1 title=$2 external=$3
+  if git merge-base --is-ancestor "$rev" HEAD; then return; fi
+  local rc=0
+  git -c core.hooksPath=/dev/null merge --no-ff --no-commit --no-edit "$rev" || rc=$?
+  git rev-parse --verify MERGE_HEAD >/dev/null
+  if [[ "$external" == yes ]] && ! git diff --quiet "$base" -- .github/workflows; then
+    git restore --source="$base" --staged --worktree -- .github/workflows
+  fi
+  if (( rc > 1 )) || [[ -n "$(git ls-files -u)" ]]; then
     git diff --name-only --diff-filter=U
     git merge --abort
     exit 4
-  }
+  fi
+  git -c core.hooksPath=/dev/null commit -q -m "$title"
+}
+target=${TARGET:-adp/stable}
+if [[ "$src" == adp/integration ]]; then
+  merge_into_candidate "$head" "chore(sync): integrate $src at ${head:0:12}" no
+else
+  if [[ "$src" == *-rc.* ]]; then
+    [[ "$target" == "adp/preview/$(echo "$src" | cut -d- -f1 | cut -c2-)" ]]
+    if git show-ref --verify --quiet "refs/remotes/origin/$target"; then
+      prior=$(git rev-parse "refs/remotes/origin/$target")
+      merge_into_candidate "$prior" "chore(sync): continue $target" no
+    fi
+  else
+    [[ "$target" == adp/stable ]]
+  fi
+  # A reviewed merge resolves the five overlaps introduced in the Linux port.
+  # Reuse that history only for releases descended from the exact upstream RC2.
+  rc2=a0d6fe84fb0c8c3865b60decaa9d27506015b3d3
+  port=37cb7ceffc3e5ed2fc9c4c6793ce5d2e52e76e98
+  if git cat-file -e "$rc2^{commit}" 2>/dev/null && git merge-base --is-ancestor "$rc2" "$head" &&
+     ! git merge-base --is-ancestor "$rc2" HEAD; then
+    anchor=$(git rev-list --first-parent --merges --max-count=1 "$port")
+    test "$(git rev-parse "$anchor^2")" = "$rc2"
+    git merge-base --is-ancestor "$anchor^1" "$base"
+    merge_into_candidate "$port" "chore(sync): reuse verified RC2 port for $src" no
+  fi
+  merge_into_candidate "$head" "chore(sync): integrate $src at ${head:0:12}" yes
 fi
 merge=$(git rev-parse HEAD)
 git merge-base --is-ancestor "$base" "$merge"
 git merge-base --is-ancestor "$head" "$merge"
-# No candidate can promote changes to the gate that verifies it.
 if ! git diff --quiet "$base" "$merge" -- .github/workflows .github/adp; then
   echo 'Review and install workflow changes separately on the protected base.' >&2
   exit 5
 fi
-version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml | head -1)
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 6
+workspace=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml | head -1)
+[[ "$workspace" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 6
+version=$workspace
+if [[ "$src" == v* ]]; then
+  version=${src#v}
+  # Arke sets ARKE_VERSION at release time. RC Cargo.toml can still name the
+  # previous stable version. A final release must match its workspace.
+  [[ "$src" == *-rc.* || "$version" == "$workspace" ]] || exit 6
+fi
 tag=${TAG:-}
-if [[ -n "$tag" && ! "$tag" =~ ^adp-v[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*$ ]]; then exit 6; fi
-if [[ -n "$tag" && "${tag%-*}" != "adp-v$version" ]]; then exit 6; fi
+if [[ "${MODE:-verify}" == sync ]]; then
+  [[ "$tag" == "adp-ci-v$version-0" ]] || exit 6
+elif [[ -n "$tag" ]]; then
+  [[ "${tag%-*}" == "adp-v$version" && "${tag##*-}" =~ ^[1-9][0-9]*$ ]] || exit 6
+fi
 git branch adp-verified "$merge"
 git bundle create "$RUNNER_TEMP/verified.bundle" refs/heads/adp-verified
 {

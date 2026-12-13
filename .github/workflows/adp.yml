@@ -1,9 +1,10 @@
 name: ADP verified merge and release
+run-name: "ADP · ${{ github.event_name }} · ${{ inputs.mode || 'sync' }} · ${{ inputs.source || 'published releases' }}"
 on:
   workflow_dispatch:
     inputs:
       source:
-        description: "latest, stable upstream vX.Y.Z or adp/integration"
+        description: "latest, stable, vX.Y.Z, vX.Y.Z-rc.N or adp/integration"
         required: true
         default: latest
       expected:
@@ -11,7 +12,7 @@ on:
         required: false
       mode:
         type: choice
-        options: [verify, merge, release]
+        options: [verify, merge, release, sync]
         default: verify
       tag:
         description: "Release only, e.g. adp-v0.12.3-1"
@@ -24,8 +25,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  prepare:
+  plan:
     if: github.repository == 'Doubi250/Arke' && github.ref == 'refs/heads/adp/stable'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      active: ${{ steps.pick.outputs.active }}
+      mode: ${{ steps.pick.outputs.mode }}
+      tag: ${{ steps.pick.outputs.tag }}
+      source: ${{ steps.pick.outputs.source }}
+      expected: ${{ steps.pick.outputs.expected }}
+      target: ${{ steps.pick.outputs.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/adp
+      - name: Check version ordering and stable / RC selection
+        run: python3 -B .github/adp/test_track.py
+      - name: Pin a published upstream tag and skip builds already available
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+          SOURCE: ${{ inputs.source }}
+          EXPECTED: ${{ inputs.expected }}
+          TAG: ${{ inputs.tag }}
+        run: python3 -B .github/adp/track.py
+
+  prepare:
+    needs: plan
+    if: needs.plan.outputs.active == 'true'
     runs-on: ubuntu-latest
     outputs:
       base: ${{ steps.merge.outputs.base }}
@@ -41,13 +71,14 @@ jobs:
       - run: python3 .github/adp/gate.py probe
       - id: merge
         env:
-          SOURCE: ${{ inputs.source }}
-          EXPECTED: ${{ inputs.expected }}
-          TAG: ${{ inputs.tag }}
-          MODE: ${{ inputs.mode }}
+          TARGET: ${{ needs.plan.outputs.target }}
+          SOURCE: ${{ needs.plan.outputs.source }}
+          EXPECTED: ${{ needs.plan.outputs.expected }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          MODE: ${{ needs.plan.outputs.mode }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$MODE" == release ]]; then
+          if [[ "$MODE" == release || "$MODE" == sync ]]; then
             test -n "$TAG"
             if git ls-remote --exit-code --refs origin "refs/tags/$TAG"; then exit 1; fi
           else
@@ -63,7 +94,7 @@ jobs:
 
   windows:
     name: Windows x64 · ${{ matrix.job }}
-    needs: prepare
+    needs: [plan, prepare]
     strategy:
       fail-fast: false
       matrix:
@@ -76,7 +107,7 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       CARGO_PROFILE_DEV_DEBUG: '0'
       SHA: ${{ needs.prepare.outputs.sha }}
-      TAG: ${{ inputs.tag }}
+      TAG: ${{ needs.plan.outputs.tag }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -129,7 +160,7 @@ jobs:
 
   service:
     name: Windows x64 · installed service
-    needs: [prepare, windows]
+    needs: [plan, prepare, windows]
     runs-on: windows-2025
     timeout-minutes: 25
     outputs:
@@ -153,7 +184,7 @@ jobs:
         shell: pwsh
         env:
           SHA: ${{ needs.prepare.outputs.sha }}
-          MODE: ${{ inputs.mode }}
+          MODE: ${{ needs.plan.outputs.mode }}
         run: |
           ./.github/adp/winfsp.ps1
           $PSNativeCommandUseErrorActionPreference=$true
@@ -166,8 +197,8 @@ jobs:
 
   live:
     name: Check physical device and consent evidence for this exact ZIP
-    needs: [prepare, windows, service]
-    if: inputs.mode == 'release'
+    needs: [plan, prepare, windows, service]
+    if: needs.plan.outputs.mode == 'release'
     environment: adp-release
     runs-on: ubuntu-latest
     permissions:
@@ -194,12 +225,12 @@ jobs:
           echo "Run $GITHUB_RUN_ID / merge $SHA / package $DIGEST / report $report" >> "$GITHUB_STEP_SUMMARY"
 
   promote:
-    needs: [prepare, windows, service, live]
+    needs: [plan, prepare, windows, service, live]
     if: >-
       !cancelled() && needs.prepare.result == 'success' &&
       needs.windows.result == 'success' && needs.service.result == 'success' &&
-      ((inputs.mode == 'merge' && needs.live.result == 'skipped') ||
-       (inputs.mode == 'release' && needs.live.result == 'success'))
+      (((needs.plan.outputs.mode == 'merge' || needs.plan.outputs.mode == 'sync') && needs.live.result == 'skipped') ||
+       (needs.plan.outputs.mode == 'release' && needs.live.result == 'success'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -209,8 +240,10 @@ jobs:
       BASE: ${{ needs.prepare.outputs.base }}
       SHA: ${{ needs.prepare.outputs.sha }}
       SOURCE: ${{ needs.prepare.outputs.source }}
-      MODE: ${{ inputs.mode }}
-      TAG: ${{ inputs.tag }}
+      UPSTREAM: ${{ needs.plan.outputs.source }}
+      TARGET: ${{ needs.plan.outputs.target }}
+      MODE: ${{ needs.plan.outputs.mode }}
+      TAG: ${{ needs.plan.outputs.tag }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -230,6 +263,16 @@ jobs:
           test "$(git rev-parse FETCH_HEAD)" = "$SHA"
           git merge-base --is-ancestor "$BASE" "$SHA"
           git merge-base --is-ancestor "$SOURCE" "$SHA"
+          git diff --quiet "$BASE" "$SHA" -- .github/workflows .github/adp
+          if [[ "$UPSTREAM" != adp/integration ]]; then
+            test "$(gh api "repos/Koimsurai/Arke/commits/$UPSTREAM" --jq .sha)" = "$SOURCE"
+            test "$(gh api "repos/Koimsurai/Arke/releases/tags/$UPSTREAM" --jq .draft)" = false
+          fi
+          if [[ "$UPSTREAM" == *-rc.* ]]; then
+            [[ "$TARGET" == "adp/preview/$(echo "$UPSTREAM" | cut -d- -f1 | cut -c2-)" ]]
+          else
+            test "$TARGET" = adp/stable
+          fi
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/adp/stable" --jq .object.sha)" = "$BASE"
           (cd packages && sha256sum -c SHA256SUMS && printf '%s\n' "$SHA" | cmp - commit.txt)
           [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
@@ -241,8 +284,15 @@ jobs:
           if [[ "$MODE" == release ]]; then
             [[ "$REPORT" =~ ^[0-9a-f]{64}$ ]]
             printf '\n[验收流程](%s/%s/actions/runs/%s) · 本机验收摘要 SHA-256 `%s`\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$REPORT" >> packages/RELEASE.md
-            git push --atomic origin "$SHA:refs/heads/adp/stable" "$SHA:refs/tags/$TAG"
+            git push --atomic origin "$SHA:refs/heads/$TARGET" "$SHA:refs/tags/$TAG"
             gh release create "$TAG" packages/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "Arke Drive Pool $TAG · Windows x64" --notes-file packages/RELEASE.md
+          elif [[ "$MODE" == sync ]]; then
+            test "$TAG" = "adp-ci-$UPSTREAM-0"
+            test -f "packages/arke-drive-pool-${UPSTREAM#v}-adp.0-windows-x64.zip"
+            printf '\n[Automated Windows CI](%s/%s/actions/runs/%s) · [Upstream %s](https://github.com/Koimsurai/Arke/releases/tag/%s) · ZIP SHA-256 %s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$UPSTREAM" "$UPSTREAM" "$DIGEST" >> packages/RELEASE.md
+            git push origin "$SHA:refs/heads/$TARGET"
+            gh release create "$TAG" packages/* --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --latest=false --title "Arke Drive Pool CI · $UPSTREAM · Windows x64" --notes-file packages/RELEASE.md
           else
-            git push origin "$SHA:refs/heads/adp/stable"
+            git push origin "$SHA:refs/heads/$TARGET"
           fi
+          echo "Verified $SHA from $SOURCE; destination $TARGET; ZIP $DIGEST" >> "$GITHUB_STEP_SUMMARY"
