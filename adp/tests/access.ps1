@@ -25,7 +25,7 @@ public static class AdpAccessCheck {
     struct Group {public IntPtr Sid;public uint Attributes;}
     [DllImport("advapi32.dll",SetLastError=true)]
     static extern bool CreateRestrictedToken(SafeAccessTokenHandle original,uint flags,uint denyCount,IntPtr deny,uint privilegeCount,IntPtr privileges,uint restrictCount,ref Group group,out SafeAccessTokenHandle reduced);
-    public static string Test(string account,string path,string pipe) {
+    public static string Test(string account,string path,string pipe,string[] privateFiles) {
         var sid=new SecurityIdentifier(account);
         var data=new byte[sid.BinaryLength];
         sid.GetBinaryForm(data,0);
@@ -41,6 +41,10 @@ public static class AdpAccessCheck {
                         try { if(File.ReadAllText(path)=="owner")ans+="R"; } catch(UnauthorizedAccessException) {}
                         try { using(var writer=File.Open(path,FileMode.Open,FileAccess.Write)) {ans+="W";} } catch(UnauthorizedAccessException) {}
                         try { using(var manager=File.Open(pipe,FileMode.Open,FileAccess.ReadWrite)){ans+="M";} } catch(UnauthorizedAccessException) {}
+                        foreach(string secret in privateFiles) {
+                            try { using(var f=File.Open(secret,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {ans+="P";} }
+                            catch(UnauthorizedAccessException) {}
+                        }
                         return ans;
                     });
                 }
@@ -56,15 +60,32 @@ $pipe=(Get-Content -Raw -LiteralPath "$env:ADP_HOME\runtime.json" | ConvertFrom-
 [IO.File]::WriteAllText($file,'owner')
 $null=Invoke-AccessAdp sync $file
 try {
-    foreach ($expected in '','R','RW','') {
-        $grants=@()
-        if ($expected) { $grants+=@{sid=$sid;write=($expected -eq 'RW')} }
-        $null=Invoke-AccessAdp call settings.apply (@{patch=@{access=$grants}}|ConvertTo-Json -Depth 5 -Compress)
-        $got=[AdpAccessCheck]::Test($sid,$file,$pipe)
-        Write-Host "effective flags [$got] expected [$expected]"
-        if ($got -cne $expected) { throw 'Volume or management permissions mismatch' }
+    $null=Invoke-AccessAdp client lab-check
+    $privateFiles=@("$env:ADP_HOME\metadata\pool.db","$env:ADP_HOME\test.dpapi")
+    $cache=@(Get-ChildItem -LiteralPath (Join-Path $status.settings.cache 'clean') -File)
+    if (!$cache) {throw 'No local sample to check'}
+    $privateFiles+=$cache[0].FullName
+    foreach ($secret in $privateFiles) {if (!(Test-Path -LiteralPath $secret -PathType Leaf)) {throw 'Missing private file'}}
+    foreach ($mode in 'disk','network') {
+        $paths=@($file)
+        if ($mode -eq 'network') {
+            $unc='\\ADP\'+$status.pool.Substring(0,8)+'\'+(Split-Path -Leaf $file)
+            $paths+=$unc
+        }
+        foreach ($expected in '','R','RW','') {
+            $grants=@()
+            if ($expected) { $grants+=@{sid=$sid;write=($expected -eq 'RW')} }
+            $null=Invoke-AccessAdp call settings.apply (@{patch=@{access=$grants;mount_type=$mode}}|ConvertTo-Json -Depth 5 -Compress)
+            foreach ($path in $paths) {
+                if ([IO.File]::ReadAllText($path) -cne 'owner') {throw 'Owner cannot access volume'}
+                $got=[AdpAccessCheck]::Test($sid,$path,$pipe,$privateFiles)
+                $channel=if ($path -eq $file) {$mode} else {'UNC'}
+                Write-Host "$channel effective flags [$got] expected [$expected]"
+                if ($got -cne $expected) { throw 'Volume, direct storage or management permissions mismatch' }
+            }
+        }
     }
 } finally {
-    $null=Invoke-AccessAdp call settings.apply '{"patch":{"access":[]}}'
+    $null=Invoke-AccessAdp call settings.apply (@{patch=@{access=@();mount_type=$status.settings.mount_type}}|ConvertTo-Json -Depth 5 -Compress)
     [IO.File]::Delete($file)
 }

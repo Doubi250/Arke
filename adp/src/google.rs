@@ -406,6 +406,24 @@ impl Drive for Google {
         ensure!(out.len() as u64 == size, "invalid download size");
         Ok(out)
     }
+    fn download_full(&self, a: &str, object: &Remote, out: &mut File) -> Result<()> {
+        let _permit = self.downloads.enter();
+        let stream = checked(
+            self.send(
+                a,
+                self.http
+                    .get(self.file(&object.id)?)
+                    .query(&[("alt", "media")])
+                    .timeout(Duration::from_secs(1200)),
+            )?,
+        )?;
+        let bytes = std::io::copy(
+            &mut std::io::BufReader::with_capacity(1024 * 1024, stream.take(object.size() + 1)),
+            out,
+        )?;
+        ensure!(bytes == object.size(), "incomplete direct download");
+        Ok(())
+    }
     fn put(
         &self,
         t: &Target,

@@ -34,6 +34,48 @@ fn alias_options(d: &State, others: bool) -> Vec<(usize, Label)> {
         .map(|(i, a)| (i, Label::Owned(value(a, "display_alias").to_owned())))
         .collect()
 }
+fn consent(cx: &Cx<'_>) -> AnyElement {
+    stack([
+        card(
+            Icon::Cloud,
+            t!("adp.full_access"),
+            Some(t!("adp.data_use")),
+            button("drive-policy", t!("adp.privacy"), cx, |_, _, cx| {
+                cx.open_url("https://doubi250.github.io/Arke/privacy.html");
+            }),
+        ),
+        sub_row(
+            t!("adp.members"),
+            line([
+                button(
+                    "drive-consent-cancel",
+                    t!("confirm.cancel"),
+                    cx,
+                    |this, _, cx| {
+                        this.drive.login = None;
+                        cx.notify();
+                    },
+                ),
+                button(
+                    "drive-consent",
+                    t!("adp.continue_google"),
+                    cx,
+                    |this, _, cx| {
+                        if let Some(alias) = this.drive.login.take() {
+                            let command = if alias.is_empty() {
+                                Action::Cli(vec!["account".into(), "add".into()])
+                            } else {
+                                login(alias)
+                            };
+                            this.request_drive(command, cx);
+                        }
+                    },
+                ),
+            ]),
+        ),
+    ])
+}
+
 fn login(alias: String) -> Action {
     Action::Cli(vec![
         "account".into(),
@@ -134,7 +176,8 @@ pub(in crate::workspace::settings_panel) fn members(p: &Page<'_>, cx: &mut Cx<'_
         }
         if d.status["demo"] != true {
             buttons.push(button("pool-auth", t!("adp.reauth"), cx, |this, _, cx| {
-                this.request_drive(login(this.drive.current.clone()), cx);
+                this.drive.login = Some(this.drive.current.clone());
+                cx.notify();
             }));
         }
         let policy = match value(a, "policy") {
@@ -170,11 +213,17 @@ pub(in crate::workspace::settings_panel) fn members(p: &Page<'_>, cx: &mut Cx<'_
             div().into_any_element(),
         ));
     }
+    if d.login.as_ref().is_some_and(|a| !a.is_empty()) {
+        rows.push(needs(d.available(), consent(cx)));
+    }
     stack(rows)
 }
 
 pub(in crate::workspace::settings_panel) fn add(p: &Page<'_>, cx: &mut Cx<'_>) -> AnyElement {
     let d = &p.panel.drive;
+    if d.login.as_deref() == Some("") {
+        return needs(d.available(), consent(cx));
+    }
     let mut actions = vec![button(
         "pool-client",
         t!("adp.import"),
@@ -188,7 +237,8 @@ pub(in crate::workspace::settings_panel) fn add(p: &Page<'_>, cx: &mut Cx<'_>) -
     )];
     if d.accounts().len() < 4 {
         actions.push(button("pool-add", t!("adp.add"), cx, |this, _, cx| {
-            this.request_drive(Action::Cli(vec!["account".into(), "add".into()]), cx);
+            this.drive.login = Some(String::new());
+            cx.notify();
         }));
     }
     card(

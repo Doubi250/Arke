@@ -198,6 +198,10 @@ fn discover() -> io::Result<(Connection, Value)> {
             root == format!("{}:\\", char::from(*l)) && status["volume"] == session["volume"]
         })
         .ok_or(io::ErrorKind::InvalidData)?;
+    arke_adp_client::verify_volume(
+        char::from(letter),
+        status["pool"].as_str().unwrap_or_default(),
+    )?;
     let mut aliases = HashMap::new();
     let mut sizes = vec![];
     let mut add = |p: PathBuf, v: &Value| {

@@ -42,8 +42,43 @@ fn report(state: u32, error: u32) -> Result<()> {
     );
     Ok(())
 }
-pub fn running() -> Result<()> {
-    report(SERVICE_RUNNING, 0)
+pub fn running(pool: &Engine, start: i64) -> Result<()> {
+    report(SERVICE_RUNNING, 0)?;
+    let cfg = pool.config();
+    let mounted = pool.mounted();
+    let matched = mounted && arke_adp_client::verify_volume(cfg.letter, &cfg.pool).is_ok();
+    let ready = adp::model::now();
+    let marker = pool.home.join("boot-probe.id");
+    // Only an explicitly provisioned, separate lab is allowed to write the
+    // startup probe. The real service records local mount timing only.
+    let mut verified = false;
+    if cfg.demo && matched && marker.try_exists()? {
+        let token = uuid::Uuid::parse_str(std::fs::read_to_string(marker)?.trim())?;
+        let sample = format!(r"{}:\boot-{token}-{}.bin", cfg.letter, uuid::Uuid::new_v4());
+        let content = format!("{token} {ready}");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create_new(&sample)?;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+        }
+        ensure!(
+            std::fs::read_to_string(&sample)? == content,
+            "mock startup read-back failed"
+        );
+        ensure!(
+            pool.stat(&sample)?.size == content.len() as u64,
+            "wrong lab volume"
+        );
+        verified = true;
+    }
+    let record = serde_json::json!({"start_ms":start,"ready_ms":ready,"end_ms":adp::model::now(),
+       "pid":std::process::id(),"mounted":mounted,"auto":cfg.auto_mount,
+       "mode":cfg.mount_type,"verified_volume":matched,"lab_read_write":verified});
+    adp::engine::persist(
+        &pool.home.join("last-start.json"),
+        &serde_json::to_vec(&record)?,
+    )
 }
 
 unsafe extern "system" fn control(

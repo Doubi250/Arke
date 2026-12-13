@@ -43,6 +43,7 @@ pub(super) struct State {
     watch: Option<Task<()>>,
     remount: Option<(Value, Value)>,
     remove: Option<Value>,
+    login: Option<String>,
     current: String,
     successor: String,
     unit: &'static str,
@@ -82,6 +83,7 @@ impl State {
             watch: None,
             remount: None,
             remove: None,
+            login: None,
             current: String::new(),
             successor: String::new(),
             unit: "auto",
@@ -110,6 +112,7 @@ impl State {
     fn select(&mut self, alias: String, cx: &mut App) {
         self.current = alias;
         self.remove = None;
+        self.login = None;
         self.successor = self
             .accounts()
             .iter()
@@ -247,6 +250,7 @@ impl SettingsPanel {
         self.drive.error = false;
         self.drive.remount = None;
         self.drive.remove = None;
+        self.drive.login = None;
         let (tx, rx) = flume::bounded(1);
         crate::explorer::spawn_thread("drive-settings", move || {
             let outcome = perform(action);

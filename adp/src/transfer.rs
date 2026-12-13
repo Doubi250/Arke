@@ -144,6 +144,7 @@ impl Engine {
             ) {
                 return Ok(false);
             }
+            self.permit_write(&n.path)?;
             if (!explicit && self.handles.lock().contains_key(id))
                 || !self.active.lock().insert(id.to_string())
             {
@@ -921,6 +922,7 @@ impl Engine {
             matches!(n.state.as_str(), "trashed" | "delete"),
             "not in the pool trash"
         );
+        self.permit_write(&n.path)?;
         let dest = db::available_name(&c, parent(&n.path), n.name(), &n.id)?;
         n.path = dest;
         ensure!(
@@ -951,6 +953,7 @@ impl Engine {
         let c = self.db.lock();
         let tx = c.unchecked_transaction()?;
         let mut n = db::node(&tx, id)?;
+        self.permit_write(&n.path)?;
         db::writable(&tx, &n)?;
         ensure!(
             !n.dir && n.state == "clean" && !n.remote.is_empty(),

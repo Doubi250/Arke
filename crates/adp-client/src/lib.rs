@@ -55,6 +55,45 @@ fn endpoint(data: &Value) -> io::Result<&str> {
     Ok(pipe)
 }
 
+/// A per-user DOS mapping can shadow the service's global letter. Check both
+/// the filesystem identity and the pool serial from the calling session.
+#[cfg(windows)]
+pub fn verify_volume(letter: char, pool: &str) -> io::Result<()> {
+    use std::ptr::null_mut;
+    let expected = pool
+        .get(..8)
+        .and_then(|s| u32::from_str_radix(s, 16).ok())
+        .ok_or_else(|| invalid("Invalid pool ID"))?;
+    if !letter.is_ascii_uppercase() {
+        return Err(invalid("Invalid ADP drive letter"));
+    }
+    let letter = [letter as u16, u16::from(b':'), u16::from(b'\\'), 0];
+    let mut serial = 0;
+    let mut kind = [0u16; 64];
+    // SAFETY: letter is terminated. Both outputs have their declared lengths.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW(
+            letter.as_ptr(),
+            null_mut(),
+            0,
+            &raw mut serial,
+            null_mut(),
+            null_mut(),
+            kind.as_mut_ptr(),
+            kind.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if serial != expected || !kind.starts_with(&[65, 68, 80, 0]) {
+        return Err(invalid(
+            "Drive letter points to a different volume in this session",
+        ));
+    }
+    Ok(())
+}
+
 /// Validated user-session discovery record. A stale record still needs a live handshake.
 pub fn runtime(root: &Path) -> io::Result<Value> {
     let data = serde_json::from_slice(&fs::read(root.join("runtime.json"))?)?;

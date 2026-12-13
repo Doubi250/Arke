@@ -134,6 +134,11 @@ pub fn prepare(
         [],
         |r| r.get(0),
     )?;
+    let outstanding: i64 = copy.query_row(
+        "SELECT count(*) FROM nodes WHERE state NOT IN ('clean','trashed','removed','replaced')",
+        [],
+        |r| r.get(0),
+    )?;
     let changes: Vec<Node> = db::many(
         &copy,
         "SELECT data FROM nodes WHERE state IN ('dirty','uploading') AND dir=0",
@@ -176,6 +181,6 @@ pub fn prepare(
     fs::rename(source.join("config.toml"), source.join(PARKED))?;
     Ok(
         json!({"pool":cfg.pool,"cache":cfg.cache,"letter":cfg.letter,"verified":copied,
-        "schema":version,"accounts":accounts,"files":files,"dirty":changes.len()}),
+        "schema":version,"accounts":accounts,"files":files,"dirty":changes.len(),"outstanding":outstanding}),
     )
 }

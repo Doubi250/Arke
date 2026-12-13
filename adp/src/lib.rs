@@ -27,5 +27,6 @@ pub mod settings;
 pub mod shell;
 pub mod snapshot;
 pub mod transfer;
+mod validation;
 pub mod vault;
 pub mod volume;

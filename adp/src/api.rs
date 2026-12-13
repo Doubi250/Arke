@@ -73,6 +73,7 @@ impl Engine {
         Ok(
             json!({"volume":format!("{}:\\",self.config().letter),"pool":self.config().pool,"demo":self.config().demo,"online":self.online(),
             "mounted":self.mounted(),"mount_error":self.mount_error(),"service":self.service,"settings": &*self.config(),
+            "validation_root":self.validation.as_ref().map(|t| self.config().windows_path(&t.root)),
             "owner":self.owner,"evacuate":evacuation,"accounts":rows,"files":count,"pending":pending,"conflicts":conflicts,
             "capacity":accounts.iter().map(|a|a.capacity).sum::<u64>(),
             "available":accounts.iter().filter(|a|a.eligible()).map(Account::available).sum::<u64>(),
@@ -259,6 +260,26 @@ impl Engine {
                 ),
                 "finish service migration first"
             );
+        }
+        if self.validation.is_some() {
+            ensure!(
+                !matches!(
+                    method,
+                    "account.remove"
+                        | "file.migrate"
+                        | "conflict.resolve"
+                        | "pool.reconcile"
+                        | "snapshot.create"
+                        | "cache.relocate"
+                ),
+                "disabled in acceptance mode"
+            );
+            if method == "directory.bind" {
+                self.permit_write(&by_path()?.path)?;
+            }
+            if method.starts_with("accept.") {
+                return self.validation_call(method, args);
+            }
         }
         match method {
             "vault.begin" | "vault.receive" => self.vault(method, args),

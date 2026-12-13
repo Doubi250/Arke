@@ -77,6 +77,10 @@ impl Engine {
         let existing = db::accounts(&self.db.lock())?
             .into_iter()
             .find(|a| a.alias == alias);
+        ensure!(
+            self.validation.is_none() || existing.is_some(),
+            "only reauthorize existing members during acceptance"
+        );
         let quota = self.drive.quota(alias)?;
         let mut page = String::new();
         let mut roots = vec![];

@@ -157,6 +157,9 @@ impl FileSystemContext for Volume {
         if opt & 64 != 0 && n.dir {
             return Err(FspError::WIN32(5));
         }
+        if access & (2 | 4 | 16 | 64 | 256 | 0x10000) != 0 {
+            self.engine.permit_write(&n.path).map_err(status)?;
+        }
         if n.readonly && !n.dir && access & (2 | 4 | 0x10000) != 0 {
             return Err(FspError::WIN32(5));
         }

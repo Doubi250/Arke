@@ -123,7 +123,16 @@ fn main() -> Result<()> {
 #[path = "../service.rs"]
 mod service;
 fn run(home: std::path::PathBuf, headless: bool, service: bool) -> Result<()> {
+    let started = adp::model::now();
     let cfg = api::config(&home)?;
+    if service {
+        // Recreating a missing cache on another disk can hide unsent edits.
+        ensure!(
+            cfg.cache.is_dir(),
+            "service cache unavailable at {}",
+            cfg.cache.display()
+        );
+    }
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -168,7 +177,11 @@ fn run(home: std::path::PathBuf, headless: bool, service: bool) -> Result<()> {
         .enable_all()
         .build()?;
     let result = runtime.block_on(ipc::serve(pool.clone(), || {
-        if service { service::running() } else { Ok(()) }
+        if service {
+            service::running(&pool, started)
+        } else {
+            Ok(())
+        }
     }));
     pool.stop.store(true, Ordering::Relaxed);
     pool.shutdown_volume();

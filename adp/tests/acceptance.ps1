@@ -1,0 +1,230 @@
+#requires -Version 7.4
+# Requires a validation profile. All mutations are restricted to an isolated,
+# per-installation, service-registered folder. Native Drive IDs stay local.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Bin,
+    [Parameter(Mandatory)][ValidatePattern('^[D-Z]$')][string]$Drive,
+    [ValidateSet('all','functional','benchmark','cleanup')][string]$Phase='all',
+    [ValidateRange(1,1024)][int]$MiB=32,
+    [ValidateRange(1,15)][int]$Trials=1,
+    [ValidateRange(0,35)][int]$Offset=0,
+    [string]$Member='A',
+    [string]$Scratch=[IO.Path]::GetTempPath(),
+    [string]$Report
+)
+$ErrorActionPreference='Stop'
+$PSNativeCommandUseErrorActionPreference=$true
+$cli=Join-Path (Resolve-Path -LiteralPath $Bin).Path 'adp.exe'
+$volume=$Drive+':\'
+function Invoke-AcceptRpc([string]$Method,[hashtable]$Body=@{}) {
+    $result=& $cli --json call $Method ($Body|ConvertTo-Json -Compress -Depth 8)
+    if ($LASTEXITCODE) {throw "RPC $Method failed"}
+    $result | ConvertFrom-Json -NoEnumerate
+}
+function Assert-Accept([bool]$Ok,[string]$Reason) {
+    if (!$Ok) {throw "FAIL $Reason"}
+}
+function Read-AcceptInfo([string]$Path) {Invoke-AcceptRpc file.status @{path=$Path}}
+function Read-AcceptOrigin([string]$Path) {Invoke-AcceptRpc accept.receipt @{path=$Path}}
+function Wait-AcceptInfo([string]$Id,[string]$State='clean') {
+    $deadline=[datetime]::UtcNow.AddMinutes(30)
+    do {
+        $n=Invoke-AcceptRpc file.status @{id=$Id}
+        if ($n.state -eq $State) {return $n}
+        if ($n.state -in 'conflict','blocked','retry','removed','replaced') {throw "Unexpected transfer state $($n.state). Inspect the private transfer log."}
+        if ([datetime]::UtcNow -gt $deadline) {throw "Timed out waiting for $State ($($n.state))"}
+        Start-Sleep -Milliseconds 150
+    } while ($true)
+}
+function Complete-AcceptWrite([string]$Path) {
+    $n=Read-AcceptInfo $Path
+    if ($n.state -ne 'clean') {
+        $null=Invoke-AcceptRpc file.sync @{id=$n.id}
+        $n=Wait-AcceptInfo $n.id
+    }
+    return $n
+}
+function Get-AcceptHash([string]$Path) {(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash}
+function Test-AcceptFusion {
+    $seed=Invoke-AcceptRpc accept.seed
+    Assert-Accept ($seed.root -ceq $root -and $seed.members -eq 2 -and $seed.registered -eq 10) 'native My Drive fixtures'
+    $first="$root\Merged\同名.txt"
+    $second="$root\Merged\同名 (2).txt"
+    $a=Read-AcceptInfo $first
+    $b=Read-AcceptInfo $second
+    Assert-Accept ($a.account -ne $b.account -and $a.remote -ne $b.remote -and !$a.readonly -and !$b.readonly) 'distinct writable accounts'
+    foreach ($n in $a,$b) {
+        Assert-Accept ([IO.File]::ReadAllText($n.path) -ceq ('Drive fixture '+$n.account)) 'direct fixture content'
+    }
+    $before=(Read-AcceptOrigin $second).origins[0]
+    [IO.File]::WriteAllText($second,'overwrite through the numbered Windows path')
+    $edited=Complete-AcceptWrite $second
+    $after=(Read-AcceptOrigin $second).origins[0]
+    Assert-Accept ($after.id -ceq $before.id -and $after.alias -ceq $b.account -and $after.parent -ceq $before.parent -and
+        $after.name -ceq '同名.txt' -and $after.hash -eq (Get-AcceptHash $second) -and $after.hash -ne $before.hash -and $edited.remote -ceq $b.remote) 'edit preserved Drive ID, parent, name, bytes and owner'
+    Write-Host 'PASS native Drive fusion and numbered original write-back'
+    $members=(Read-AcceptOrigin "$root\Web").origins
+    $null=Invoke-AcceptRpc accept.webRename @{alias=$Member}
+    $split=(Read-AcceptOrigin "$root\Web-renamed").origins
+    $stay=(Read-AcceptOrigin "$root\Web").origins
+    Assert-Accept ($split.Count -eq 1 -and $split[0].alias -ceq $Member -and $stay.Count -eq 1 -and $stay[0].alias -cne $Member -and
+        $stay[0].name -ceq 'Web' -and [IO.File]::Exists("$root\Web-renamed\member-$Member.txt") -and ![IO.File]::Exists("$root\Web\member-$Member.txt")) 'independent external rename'
+    $null=Invoke-AcceptRpc accept.webRename @{alias=$Member;undo=$true}
+    $back=(Read-AcceptOrigin "$root\Web").origins
+    Assert-Accept ($back.Count -eq 2 -and !($members.id | Where-Object {$_ -cnotin $back.id}) -and ![IO.Directory]::Exists("$root\Web-renamed")) 'external refusion'
+    Write-Host 'PASS single-account API rename, split and re-merge'
+    $prior=(Read-AcceptOrigin "$root\Merged").origins
+    [IO.Directory]::Move("$root\Merged","$root\Renamed")
+    $null=Complete-AcceptWrite "$root\Renamed"
+    $renamed=(Read-AcceptOrigin "$root\Renamed").origins
+    Assert-Accept ($renamed.Count -eq 2 -and !($renamed | Where-Object {$_.name -cne 'Renamed' -or $_.id -cnotin $prior.id})) 'fused rename'
+    [IO.Directory]::Move("$root\Renamed","$root\Web\Renamed")
+    $null=Complete-AcceptWrite "$root\Web\Renamed"
+    $moved=(Read-AcceptOrigin "$root\Web\Renamed").origins
+    Assert-Accept ($moved.Count -eq 2) 'fused move'
+    foreach ($r in $moved) {
+        $dest=$members | Where-Object alias -CEQ $r.alias
+        Assert-Accept ($r.parent -ceq $dest.id -and $r.id -cin $prior.id) 'move to correct physical parent'
+    }
+    Write-Host 'PASS both cloud folders renamed and moved in place'
+    $path="$root\Web\Renamed\同名 (2).txt"
+    $n=Read-AcceptInfo $path
+    Assert-Accept ($n.remote -ceq $b.remote) 'numbered entry stable through move'
+    [IO.File]::Delete($path)
+    $null=Invoke-AcceptRpc file.sync @{id=$n.id}
+    $null=Wait-AcceptInfo $n.id 'trashed'
+    $removed=(Invoke-AcceptRpc accept.receipt @{id=$n.id}).origins
+    Assert-Accept ($removed.Count -eq 1 -and $removed[0].trashed -and $removed[0].id -ceq $b.remote) 'cloud trash receipt'
+    $null=Invoke-AcceptRpc trash.restore @{id=$n.id}
+    $null=Complete-AcceptWrite $path
+    $restored=(Read-AcceptOrigin $path).origins[0]
+    Assert-Accept (!$restored.trashed -and $restored.id -ceq $b.remote -and (Get-AcceptHash $path) -eq $after.hash) 'same object restore'
+    Write-Host 'PASS native trash and restore of the edited version'
+}
+function Copy-AcceptBytes([string]$Source,[string]$Target) {
+    $buf=[byte[]]::new(1MB)
+    $count=0L
+    $epoch=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $inputFile=[IO.FileStream]::new($Source,'Open','Read','Read',1,'SequentialScan')
+    try {
+        $outputFile=[IO.FileStream]::new($Target,'CreateNew','Write','None',1,'SequentialScan')
+        try {
+            while (($n=$inputFile.Read($buf)) -gt 0) {
+                if (!$count) {$first=$watch.Elapsed.TotalMilliseconds}
+                $outputFile.Write($buf,0,$n)
+                $count+=$n
+            }
+            $outputFile.Flush($true)
+        } finally {$outputFile.Dispose()}
+    } finally {$inputFile.Dispose()}
+    $watch.Stop()
+    Assert-Accept ($count -eq $MiB*1MB) 'copy length'
+    return @{epoch=$epoch;seconds=$watch.Elapsed.TotalSeconds;first_ms=$first}
+}
+function Measure-AcceptUpload([int]$Index) {
+    $path="$root\via-$Member-$Index.bin"
+    $start=Invoke-AcceptRpc metrics.snapshot
+    $write=Copy-AcceptBytes $payload.source $path
+    $node=Read-AcceptInfo $path
+    $committed=Wait-AcceptInfo $node.id
+    $end=Invoke-AcceptRpc metrics.snapshot
+    $receipt=(Read-AcceptOrigin $path).origins
+    Assert-Accept ($receipt.Count -eq 1 -and $receipt[0].alias -ceq $Member -and !$receipt[0].trashed -and
+        $receipt[0].size -eq $payload.bytes -and $receipt[0].hash -eq $payload.sha256 -and $committed.remote -ceq $receipt[0].id) 'background upload receipt'
+    # The persisted sync timestamp is taken after provider confirmation and
+    # checksum verification. Exclude polling overhead and a redundant GET.
+    $seconds=($committed.synced-$write.epoch)/1000.0
+    Assert-Accept ($seconds -gt 0) 'monotonic receipt time'
+    return @{seconds=$seconds;stage_s=$write.seconds;remote_s=($end.remote_upload.ns-$start.remote_upload.ns)/1e9;hash_s=($end.upload_digest.ns-$start.upload_digest.ns)/1e9}
+}
+function Measure-AcceptDownload([string]$Path) {
+    $fresh=Read-AcceptInfo $Path
+    Assert-Accept ($fresh.cached -eq 0 -and $fresh.account -ceq $Member -and $fresh.size -eq $payload.bytes) 'cold unpinned source'
+    $scratchFile=Join-Path $Scratch ('adp-download-'+[guid]::NewGuid().ToString('N')+'.bin')
+    $start=Invoke-AcceptRpc metrics.snapshot
+    try {
+        $read=Copy-AcceptBytes $Path $scratchFile
+        $end=Invoke-AcceptRpc metrics.snapshot
+        $bytes=$end.download.bytes-$start.download.bytes
+        Assert-Accept ((Get-AcceptHash $scratchFile) -eq $payload.sha256 -and $bytes -ge $payload.bytes) 'mounted cold download hash and network bytes'
+        return @{seconds=$read.seconds;first_ms=$read.first_ms;download_bytes=$bytes;requests=$end.download.calls-$start.download.calls}
+    } finally {
+        if ([IO.File]::Exists($scratchFile)) {Remove-Item -LiteralPath $scratchFile}
+    }
+}
+function Measure-AcceptTransfers {
+    $targetVolume=[IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $Scratch).Path)
+    Assert-Accept ($targetVolume -ne $volume -and $targetVolume -eq [IO.Path]::GetPathRoot($status.settings.cache)) 'choose a local scratch folder on the cache volume'
+    $null=Invoke-AcceptRpc directory.bind @{alias=$Member;path=$root}
+    $payload=Invoke-AcceptRpc accept.source @{mib=$MiB}
+    Assert-Accept ((Get-AcceptHash $payload.source) -eq $payload.sha256) 'source hash'
+    $runs=@()
+    for ($i=$Offset; $i -lt $Trials+$Offset; $i++) {
+        $q=@{alias=$Member;index=$i}
+        if ($i%2) {$upload=Measure-AcceptUpload $i}
+        $direct=Invoke-AcceptRpc accept.upload $q
+        Assert-Accept ($direct.sha256 -eq $payload.sha256 -and $direct.bytes -eq $payload.bytes) 'direct upload hash'
+        if (!($i%2)) {$upload=Measure-AcceptUpload $i}
+        if (!($i%2)) {$download=Measure-AcceptDownload $direct.path}
+        $straight=Invoke-AcceptRpc accept.download $q
+        Assert-Accept ($straight.sha256 -eq $payload.sha256 -and $straight.bytes -eq $payload.bytes) 'direct download hash'
+        if ($i%2) {$download=Measure-AcceptDownload $direct.path}
+        $pair=[ordered]@{
+            round=$i;simulated=$status.demo;MiB=$MiB;sha256=$payload.sha256
+            upload=$upload;direct_up_s=$direct.seconds;T4=100*$direct.seconds/$upload.seconds
+            download=$download;direct_down_s=$straight.seconds;T3=100*$straight.seconds/$download.seconds
+        }
+        $runs+=$pair
+        Write-Host ('PASS hashes (round {0}, {1} MiB). T3 {2:F2}%, T4 {3:F2}%' -f $i,$MiB,$pair.T3,$pair.T4)
+        if ($Report) {ConvertTo-Json -InputObject $runs -Depth 8 | Set-Content -LiteralPath $Report -Encoding utf8NoBOM}
+    }
+}
+function Clear-AcceptSamples {
+    # Restrict removal to registered provider IDs, preflight every node,
+    # and never use recursive Windows deletion or permanent Drive deletion.
+    $registry=Join-Path $env:ADP_HOME (('validation-'+(Split-Path -Leaf $root).Substring(10))+'\receipts.json')
+    $registered=Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json
+    if ([IO.Directory]::Exists($root)) {
+        $known=@()
+        $items=@(Get-ChildItem -LiteralPath $root -Recurse -Force)+@(Get-Item -LiteralPath $root)
+        foreach ($entry in $items) {
+            $path=$entry.FullName
+            $n=Read-AcceptInfo $path
+            $record=Read-AcceptOrigin $path
+            Assert-Accept ($record.state -eq 'clean' -and $record.origins.Count -gt 0) 'pending or unbound item under sample root'
+            foreach ($origin in $record.origins) {
+                $match=@($registered | Where-Object {$_.id -ceq $origin.id -and $_.account -ceq $origin.alias})
+                Assert-Accept ($match.Count -eq 1 -and !$origin.trashed) 'unregistered entry, stopping cleanup'
+            }
+            $known+=[pscustomobject]@{path=$path;id=$n.id;dir=$n.dir;version=$n.version}
+        }
+        foreach ($item in ($known | Sort-Object {$_.path.Length} -Descending)) {
+            $live=Read-AcceptInfo $item.path
+            Assert-Accept ($live.id -ceq $item.id -and $live.state -eq 'clean' -and ($item.dir -or $live.version -ceq $item.version)) 'sample identity or version changed'
+            if ($item.dir) {[IO.Directory]::Delete($item.path,$false)} else {[IO.File]::Delete($item.path)}
+            $null=Invoke-AcceptRpc file.sync @{id=$item.id}
+            $null=Wait-AcceptInfo $item.id 'trashed'
+        }
+    }
+    $done=Invoke-AcceptRpc accept.complete
+    $health=Invoke-AcceptRpc doctor
+    Assert-Accept ($done.ok -and $done.checked -eq $registered.Count -and $health.integrity -eq 'ok' -and !$health.missing_writes.Count -and !(Invoke-AcceptRpc pool.status).pending) 'final cloud trash and integrity'
+    Write-Host "PASS $($done.checked) registered objects in provider trash, queue empty, index intact"
+}
+$status=Invoke-AcceptRpc pool.status
+$root=$status.validation_root
+Assert-Accept ($status.volume -eq $volume -and $status.mounted -and $status.online -and $status.accounts.Count -eq 2 -and
+    $root -cmatch ('^'+$Drive+':\\ADP-check-[a-f0-9-]{36}$') -and !$status.pending -and !$status.conflicts -and
+    $Member -cin $status.accounts.alias -and !($status.accounts|Where-Object {!$_.full_scope -or $_.health -ne 'ready'})) 'mounted and healthy two-member validation pool required'
+Assert-Accept ($status.settings.write_mode -eq 'local') 'use local-first mode for this control'
+if ($status.demo) {
+    $blocked=$false
+    try {[IO.File]::WriteAllText($root+'-outside.txt','write fence probe')}
+    catch [System.UnauthorizedAccessException] {$blocked=$true}
+    Assert-Accept $blocked 'sibling write fence'
+}
+if ($Phase -in 'functional','all') {Test-AcceptFusion}
+if ($Phase -in 'benchmark','all') {Measure-AcceptTransfers}
+if ($Phase -in 'cleanup','all') {Clear-AcceptSamples}

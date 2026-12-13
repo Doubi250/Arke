@@ -192,6 +192,7 @@ pub fn watch(home: &Path, once: bool, restore: bool) -> Result<()> {
                     let cfg: Config = serde_json::from_value(status["settings"].clone())?;
                     cfg.validate()?;
                     ensure!(status["pool"] == cfg.pool, "unexpected pool");
+                    arke_adp_client::verify_volume(cfg.letter, &cfg.pool)?;
                     apply(&record, &cfg)?;
                 }
             }

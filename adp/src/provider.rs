@@ -84,6 +84,17 @@ pub trait Drive: Send + Sync {
     fn changes(&self, a: &str, cursor: &str) -> Result<Page<Change>>;
     fn stat(&self, a: &str, id: &str) -> Result<Option<Remote>>;
     fn range(&self, a: &str, id: &str, offset: u64, size: u64) -> Result<Vec<u8>>;
+    fn download_full(&self, a: &str, object: &Remote, out: &mut File) -> Result<()> {
+        for offset in (0..object.size()).step_by(BLOCK as usize) {
+            out.write_all(&self.range(
+                a,
+                &object.id,
+                offset,
+                BLOCK.min(object.size() - offset),
+            )?)?;
+        }
+        Ok(())
+    }
     fn put(
         &self,
         t: &Target,
@@ -110,6 +121,9 @@ pub trait Drive: Send + Sync {
 }
 
 pub fn fields(t: &Target) -> std::collections::HashMap<String, String> {
+    if t.pool.is_empty() && t.node.is_empty() {
+        return Default::default();
+    }
     [
         ("adp", t.pool.clone()),
         ("node", t.node.clone()),

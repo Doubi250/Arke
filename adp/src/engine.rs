@@ -64,6 +64,7 @@ pub struct Engine {
     pub owner: String,
     pub(crate) channel: crate::vault::Channel,
     pub service: bool,
+    pub(crate) validation: Option<crate::validation::Trial>,
     pub storage: parking_lot::RwLock<()>,
     pub home: PathBuf,
     pub(crate) metrics: crate::metrics::Metrics,
@@ -115,6 +116,7 @@ impl Engine {
         let pool = Self {
             owner: crate::security::owner(home)?,
             service: home.join("service.json").is_file(),
+            validation: crate::validation::Trial::load(home)?,
             storage: Default::default(),
             mount: Default::default(),
             channel: Default::default(),
@@ -287,6 +289,7 @@ impl Engine {
         staged: Option<tempfile::NamedTempFile>,
     ) -> Result<Node> {
         let path = self.config().path(input)?;
+        self.permit_write(&path)?;
         ensure!(
             !source(&path) && path != "/",
             io(ErrorKind::PermissionDenied)
@@ -349,6 +352,7 @@ impl Engine {
     pub fn confirm_delete(&self, id: &str) -> Result<()> {
         let c = self.db.lock();
         let n = db::node(&c, id)?;
+        self.permit_write(&n.path)?;
         db::writable(&c, &n)?;
         ensure!(
             !n.dir || db::list(&c, &n.path)?.is_empty(),
@@ -388,6 +392,7 @@ impl Engine {
         let _guard = self.writes[bucket(id)].lock();
         self.commit_staged(id)?;
         let path = self.config().path(input)?;
+        self.permit_write(&path)?;
         ensure!(
             !source(&path) && path != "/",
             io(ErrorKind::PermissionDenied)
@@ -395,6 +400,7 @@ impl Engine {
         let c = self.db.lock();
         let tx = c.unchecked_transaction()?;
         let mut n = db::node(&tx, id)?;
+        self.permit_write(&n.path)?;
         db::writable(&tx, &n)?;
         let par = db::resolve(&tx, parent(&path))?;
         ensure!(par.dir && !par.readonly, io(ErrorKind::PermissionDenied));
@@ -466,6 +472,7 @@ impl Engine {
     pub fn basic(&self, id: &str, attributes: u32, creation: i64, modified: i64) -> Result<Node> {
         let c = self.db.lock();
         let mut n = db::node(&c, id)?;
+        self.permit_write(&n.path)?;
         db::writable(&c, &n)?;
         // Overwrite truncates before applying attributes. WinFsp uses this
         // returned EOF to decide whether the next cached write needs to extend.
@@ -486,6 +493,7 @@ impl Engine {
     }
     fn stage(&self, n: &Node, truncate: bool) -> Result<File> {
         ensure!(!n.dir, io(ErrorKind::IsADirectory));
+        self.permit_write(&n.path)?;
         db::writable(&self.db.lock(), n)?;
         let path = self.dirty(&n.id);
         if !path.exists() || matches!(n.state.as_str(), "clean" | "rename") {
