@@ -866,7 +866,16 @@ fn report<T: 'static>(
         && e.bounds.contains(&pos)
     {
         let area = f32::from(e.bounds.size.width) * f32::from(e.bounds.size.height);
-        if hover.place.as_ref().is_none_or(|p| area < p.area) {
+        // Explorer can repeat DragOver at the same pixel. Once the background
+        // folder check finishes the winning place can change its answer. Keep
+        // the first winner on ties with a different place.
+        if hover.place.as_ref().is_none_or(|p| {
+            if p.item == place.item && p.key == place.key {
+                area <= p.area
+            } else {
+                area < p.area
+            }
+        }) {
             hover.place = Some(HoveredPlace {
                 area,
                 key: place.key.clone(),
