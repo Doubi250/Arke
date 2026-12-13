@@ -224,7 +224,7 @@ fn discover() -> io::Result<(Connection, Value)> {
             settings: status["settings"].clone(),
             conflicts: status["conflicts"].as_u64().unwrap_or_default(),
             aliases,
-            badges: Default::default(),
+            badges: Arc::default(),
             capacities: Arc::new(sizes),
         },
         status,
@@ -286,7 +286,7 @@ pub(crate) fn add_places(places: &mut Vec<Place>) -> Option<char> {
         && a.settings["pool"] == conn.settings["pool"]
         && a.letter == conn.letter
     {
-        conn.badges = a.badges.clone();
+        conn.badges = Arc::clone(&a.badges);
     }
     *active = Some(conn);
     drop(active);

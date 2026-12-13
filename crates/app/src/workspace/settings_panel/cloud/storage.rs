@@ -96,7 +96,31 @@ pub(in crate::workspace::settings_panel) fn cache_path(
             Icon::Folder,
             t!("adp.cache_path"),
             Some(value(d.cfg(), "cache").to_owned().into()),
-            div().into_any_element(),
+            needs(
+                d.available(),
+                button("pool-browse", t!("settings.browse"), cx, |_, _, cx| {
+                    let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: Some(t!("adp.parent_path").into_owned().into()),
+                    });
+                    cx.spawn(async move |panel, cx| {
+                        let choice = paths.await;
+                        let _ = panel.update(cx, |panel, cx| match choice {
+                            Ok(Ok(Some(paths))) => {
+                                if let Some(path) = paths.first() {
+                                    put(&panel.drive.path, path.to_string_lossy().into_owned(), cx);
+                                }
+                            }
+                            Ok(Ok(None)) => {}
+                            Ok(Err(e)) => panel.fail_drive(e, cx),
+                            Err(e) => panel.fail_drive(e, cx),
+                        });
+                    })
+                    .detach();
+                }),
+            ),
         ),
         sub_row(
             t!("adp.parent_path"),

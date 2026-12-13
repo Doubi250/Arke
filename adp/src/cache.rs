@@ -144,14 +144,15 @@ impl Engine {
             .execute(params![n.id, n.version, part as i64, count as i64, now()])?;
         Ok(())
     }
-    /// Only consecutive reads crossing the 75% boundary enqueue the next block.
+    /// A confirmed sequential stream can use three of the four media permits.
+    /// Share the same block locks as foreground reads and cap queued work.
     /// No thumbnails, searches or directory listings enqueue original file data.
     pub fn prefetch_next(&self, id: &str, part: u64) {
         if !self.online() {
             return;
         }
         let mut queue = self.prefetch.lock();
-        if queue.len() < 8 {
+        if queue.len() < 12 && !queue.iter().any(|(n, p)| n == id && *p == part) {
             queue.push_back((id.to_string(), part));
             self.readers.notify_one();
         }
@@ -172,7 +173,9 @@ impl Engine {
                 && let Ok(n) = self.get(&id)
                 && !n.deleted
                 && n.state == "clean"
+                && !n.virtual_doc()
                 && part * BLOCK < n.size
+                && !self.cache_file(&n, part).is_file()
                 && let Err(e) = self.block(&n, part, 0, &mut [])
             {
                 self.events.publish(

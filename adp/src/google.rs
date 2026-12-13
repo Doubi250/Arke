@@ -84,6 +84,13 @@ fn rows(v: &mut Value, field: &str) -> Result<Vec<Remote>> {
             .unwrap_or_else(|| json!([])),
     )?)
 }
+/// Aim for several seconds per request. Drive accepts a partial prefix and
+/// reports the next byte in its Range header. Keep the server's offset.
+fn next_chunk(bytes: u64, elapsed: Duration) -> u64 {
+    const UNIT: u64 = 256 * 1024;
+    let per_window = bytes.saturating_mul(4000) / (elapsed.as_millis() as u64).max(1);
+    per_window.clamp(2 * MIB, 64 * MIB) / UNIT * UNIT
+}
 fn received(r: &Response) -> Result<u64> {
     match r.headers().get(header::RANGE) {
         Some(h) => Ok(h
@@ -201,10 +208,11 @@ impl Google {
                 _ => return Ok(checked(res)?.json().map_err(reqwest::Error::without_url)?),
             }
         }
+        let mut chunk = BLOCK;
         loop {
             ensure!(sent <= size, "invalid upload resume offset");
             f.seek(SeekFrom::Start(sent))?;
-            let count = (size - sent).min(BLOCK);
+            let count = (size - sent).min(chunk);
             let mut data = vec![0; count as usize];
             f.read_exact(&mut data)?;
             let mut req = self
@@ -217,11 +225,14 @@ impl Google {
                     format!("bytes {sent}-{}/{size}", sent + count - 1),
                 );
             }
+            let start = std::time::Instant::now();
             let res = self.send(a, req.header(header::CONTENT_LENGTH, count).body(data))?;
             match res.status().as_u16() {
                 308 => {
                     let next = received(&res)?;
                     ensure!(next > sent && next <= size, "retry: no upload progress");
+                    ensure!(next <= sent + count, "invalid upload receipt");
+                    chunk = next_chunk(next - sent, start.elapsed());
                     sent = next;
                     progress(session, sent)?;
                 }
@@ -390,7 +401,7 @@ impl Drive for Google {
                 "range not aligned"
             );
         }
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(size as usize + 1);
         res.take(size + 1).read_to_end(&mut out)?;
         ensure!(out.len() as u64 == size, "invalid download size");
         Ok(out)

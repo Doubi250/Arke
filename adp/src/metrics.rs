@@ -50,6 +50,11 @@ series!(
     node,
     download,
     upload,
+    snapshot_copy,
+    upload_digest,
+    remote_upload,
+    cache_write,
+    placement,
     listing,
     aligned
 );

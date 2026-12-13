@@ -13,6 +13,51 @@ use std::sync::{
     atomic::{AtomicBool, AtomicI64, Ordering},
 };
 
+struct Stage {
+    file: File,
+    direct: std::sync::OnceLock<Option<File>>,
+}
+impl Stage {
+    fn write_at(
+        &self,
+        offset: u64,
+        buf: &[u8],
+        path: impl FnOnce() -> PathBuf,
+    ) -> std::io::Result<usize> {
+        use std::os::windows::fs::{FileExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
+        if buf.len() >= 128 * 1024 && (offset | buf.len() as u64) & 4095 == 0 {
+            // Only the writer for this node's bucket can initialise the handle.
+            if self.direct.get().is_none() {
+                let direct = match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(FILE_FLAG_NO_BUFFERING)
+                    .open(path())
+                {
+                    Ok(f) => Some(f),
+                    Err(e) if matches!(e.raw_os_error(), Some(50 | 87)) => None,
+                    Err(e) => return Err(e),
+                };
+                let _ = self.direct.set(direct);
+            }
+            if let Some(Some(f)) = self.direct.get() {
+                match f.seek_write(buf, offset) {
+                    Err(e) if matches!(e.raw_os_error(), Some(50 | 87)) => {}
+                    result => return result,
+                }
+            }
+        }
+        self.file.seek_write(buf, offset)
+    }
+    fn sync_data(&self) -> std::io::Result<()> {
+        if let Some(Some(f)) = self.direct.get() {
+            f.sync_data()?;
+        }
+        self.file.sync_data()
+    }
+}
+
 pub struct Engine {
     pub(crate) cfg: parking_lot::RwLock<Arc<Config>>,
     pub mount: crate::settings::Mount,
@@ -32,7 +77,7 @@ pub struct Engine {
     pub last_view: AtomicI64,
     pub(crate) handles: Mutex<HashMap<String, u32>>,
     space_budget: Mutex<Option<(std::time::Instant, PathBuf, u64, u64)>>,
-    staged: Mutex<HashMap<String, (Arc<File>, u64)>>,
+    staged: Mutex<HashMap<String, (Arc<Stage>, u64)>>,
     pub(crate) active: Mutex<HashSet<String>>,
     pub(crate) synchronizing: Mutex<HashSet<String>>,
     pub(crate) dirs: Mutex<()>,
@@ -467,11 +512,14 @@ impl Engine {
     /// Windows issues many small paging writes for one application save. The
     /// first dirty generation is committed before any bytes change. The actual
     /// length remains recoverable from the staging file even before Flush.
-    fn stage_open(&self, n: &Node, truncate: bool) -> Result<Arc<File>> {
+    fn stage_open(&self, n: &Node, truncate: bool) -> Result<Arc<Stage>> {
         if let Some((file, _)) = self.staged.lock().get(&n.id) {
             return Ok(file.clone());
         }
-        let f = Arc::new(self.stage(n, truncate)?);
+        let f = Arc::new(Stage {
+            file: self.stage(n, truncate)?,
+            direct: Default::default(),
+        });
         if n.state == "dirty" {
             // Invalidate any resumable upload for the previous generation.
             self.finish_write(&n.id, n.size)?;
@@ -486,7 +534,6 @@ impl Engine {
         append: bool,
         constrained: bool,
     ) -> Result<(usize, Node)> {
-        use std::os::windows::fs::FileExt;
         let _stat = self.metrics.write(bytes.len() as u64);
         let _guard = self.writes[bucket(id)].lock();
         let mut n = self.get(id)?;
@@ -508,10 +555,10 @@ impl Engine {
         self.space(end.saturating_sub(n.size))?;
         let f = self.stage_open(&n, false)?;
         let _timer = self.metrics.stage_write(count as u64);
-        if (bytes.as_ptr() as usize | count | offset as usize) & 4095 == 0 {
+        if (count | offset as usize) & 4095 == 0 {
             let _span = self.metrics.aligned(count as u64);
         }
-        let wrote = f.seek_write(&bytes[..count], offset)?;
+        let wrote = f.write_at(offset, &bytes[..count], || self.dirty(id))?;
         ensure!(wrote != 0, io(ErrorKind::WriteZero));
         n.size = n.size.max(offset + wrote as u64);
         self.staged.lock().insert(id.to_owned(), (f, n.size));
@@ -524,7 +571,7 @@ impl Engine {
         let mut n = self.get(id)?;
         self.space(size.saturating_sub(n.size))?;
         let f = self.stage_open(&n, size == 0)?;
-        f.set_len(size)?;
+        f.file.set_len(size)?;
         self.staged.lock().insert(id.to_owned(), (f, size));
         n.size = size;
         n.modified = now();

@@ -61,9 +61,14 @@ fn account_rows(d: &State) -> Vec<AnyElement> {
             t!("adp.old_scope")
         };
         let state = adp::panel::state_name(value(a, "status"));
+        let email = value(a, "email");
+        let prefix = if email.is_empty() {
+            String::new()
+        } else {
+            format!("{email}  ·  ")
+        };
         let info = format!(
-            "{}  ·  {state}  ·  {auth}\n{} / {}  ·  {} {}  ·  {} {}",
-            value(a, "email"),
+            "{prefix}{state}  ·  {auth}\n{} / {}  ·  {} {}  ·  {} {}",
             size(a, "used"),
             size(a, "capacity"),
             t!("adp.available"),

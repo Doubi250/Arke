@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BenchMode {
     Startup,
+    Relist,
     Scroll,
     /// Scroll the large-icon grid while thumbnails load in the background.
     ScrollGrid,
@@ -42,12 +43,15 @@ pub(crate) struct Bench {
     loading_frames: Vec<f64>,
     scroll_frames: Vec<f64>,
     rows_time: Vec<f64>,
+    refresh_started: Option<Instant>,
+    refresh_times: Vec<f64>,
     pub(crate) scroll_ix: usize,
 }
 
 pub(crate) enum BenchStep {
     Continue,
     ScrollTo(usize),
+    Relist,
     Finish,
 }
 
@@ -61,6 +65,8 @@ impl Bench {
             loading_frames: Vec::new(),
             scroll_frames: Vec::new(),
             rows_time: Vec::new(),
+            refresh_started: None,
+            refresh_times: Vec::new(),
             scroll_ix: 0,
         }
     }
@@ -75,6 +81,10 @@ impl Bench {
         }
     }
 
+    pub(crate) fn start_relist(&mut self) {
+        self.refresh_started = Some(Instant::now());
+    }
+
     /// Called once per frame.
     pub(crate) fn on_frame(&mut self, listing_ready: bool, entry_count: usize) -> BenchStep {
         let now = Instant::now();
@@ -87,6 +97,18 @@ impl Bench {
             }
         }
         match self.phase {
+            Phase::WaitingListing if listing_ready && self.mode == BenchMode::Relist => {
+                if let Some(start) = self.refresh_started.take() {
+                    self.refresh_times
+                        .push(now.duration_since(start).as_secs_f64() * 1000.);
+                }
+                if self.refresh_times.len() == 30 {
+                    self.phase = Phase::Done;
+                    BenchStep::Finish
+                } else {
+                    BenchStep::Relist
+                }
+            }
             Phase::WaitingListing if listing_ready => {
                 if self.mode == BenchMode::Startup || entry_count == 0 {
                     self.phase = Phase::Done;
@@ -119,7 +141,10 @@ impl Bench {
         let _ = writeln!(s, "{header}");
         let _ = writeln!(s, "mode: {:?}", self.mode);
         let _ = writeln!(s, "loading_frames: {}", stats(&self.loading_frames));
-        if self.mode != BenchMode::Startup {
+        if self.mode == BenchMode::Relist {
+            let _ = writeln!(s, "refresh_ms: {}", stats(&self.refresh_times));
+            let _ = writeln!(s, "refresh_samples: {:?}", self.refresh_times);
+        } else if self.mode != BenchMode::Startup {
             let _ = writeln!(s, "scroll_frames: {}", stats(&self.scroll_frames));
             let over = self.scroll_frames.iter().filter(|&&f| f > 33.4).count();
             let _ = writeln!(s, "scroll_frames_over_33ms: {over}");

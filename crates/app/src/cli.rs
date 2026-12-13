@@ -83,6 +83,7 @@ fn parse_args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Args {
                 args.bench = Some(match it.next().as_ref().and_then(|s| s.to_str()) {
                     Some("index") => BenchArg::Index,
                     Some("list") => BenchArg::List,
+                    Some("relist") => BenchArg::Window(BenchMode::Relist),
                     Some("scroll") => BenchArg::Window(BenchMode::Scroll),
                     Some("scroll-grid") => BenchArg::Window(BenchMode::ScrollGrid),
                     _ => BenchArg::Window(BenchMode::Startup),

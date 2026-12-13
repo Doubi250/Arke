@@ -410,6 +410,17 @@ impl super::sidebar::Sidebar {
 }
 
 impl Workspace {
+    #[cfg(all(windows, feature = "drive-preview"))]
+    pub(crate) fn scroll_cloud_preview(&self, fraction: f32, cx: &mut App) {
+        if let Some(page) = &self.pages.settings {
+            page.panel.update(cx, |panel, cx| {
+                let y = panel.scroll.max_offset().y;
+                panel.scroll.set_offset(point(px(0.), -y * fraction));
+                cx.notify();
+            });
+        }
+    }
+
     pub(super) fn open_cloud_settings(
         &mut self,
         _: &OpenCloudSettings,

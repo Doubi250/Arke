@@ -237,6 +237,8 @@ impl Engine {
     fn sync_inner(&self, alias: &str, full: bool) -> Result<()> {
         let mut a = db::account(&self.db.lock(), alias)?;
         ensure!(a.active(), "account is paused");
+        let full =
+            full || a.personal_root.is_empty() || a.full_scope != self.drive.full_scope(alias);
         if full || a.checked < now() - 900_000 || matches!(a.status.as_str(), "offline" | "limited")
         {
             self.quota(alias)?;
@@ -270,7 +272,7 @@ impl Engine {
                     let c = self.db.lock();
                     let tx = c.unchecked_transaction()?;
                     for f in batch.rows {
-                        db::put_object(&tx, alias, &f, &epoch)?;
+                        db::observe(&tx, alias, &f, &epoch)?;
                     }
                     tx.commit()?;
                 }
@@ -319,14 +321,16 @@ impl Engine {
             let tx = c.unchecked_transaction()?;
             let mut modified = vec![];
             for change in batch.rows {
-                if let Some(f) = change.file
-                    && !f.trashed
-                {
-                    db::put_object(&tx, alias, &f, "delta")?;
-                    modified.push(f.id);
-                } else {
-                    self.removed(&tx, &a, &change.id)?;
+                if let Some(f) = change.file {
+                    if !db::observe(&tx, alias, &f, "delta")? {
+                        continue;
+                    }
+                    if !f.trashed {
+                        modified.push(f.id);
+                        continue;
+                    }
                 }
+                self.removed(&tx, &a, &change.id)?;
             }
             self.project_delta(&tx, &a, modified)?;
             let mut current = db::account(&tx, alias)?;

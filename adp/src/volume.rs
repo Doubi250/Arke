@@ -17,6 +17,8 @@ pub struct Handle {
     cleaned: std::sync::atomic::AtomicBool,
     dirs: DirBuffer,
     last_read: std::sync::atomic::AtomicU64,
+    prefetched: std::sync::atomic::AtomicU64,
+    parts: u64,
     reads: crate::cache::OpenReads,
 }
 fn status(e: anyhow::Error) -> FspError {
@@ -61,7 +63,17 @@ fn name(p: &U16CStr) -> Result<String> {
     p.to_string().map_err(|_| FspError::WIN32(123))
 }
 impl Volume {
-    fn handle(&self, n: &Node, out: &mut OpenFileInfo) -> Handle {
+    fn handle(&self, n: &Node, access: u32, out: &mut OpenFileInfo) -> Handle {
+        // Writer handles already have a durable, file-backed staging area.
+        // Avoid the kernel's second dirty copy and its paging/EOF callbacks.
+        // Read-only opens still benefit from the Windows Cache Manager.
+        if !n.dir && access & (2 | 4) != 0 {
+            // SAFETY: only called from successful synchronous Open/Create
+            // callbacks. The dispatcher owns this thread's Create.Opened union.
+            unsafe {
+                self.with_operation_response(|r| r.Rsp.Create.Opened.set_DisableCache(1));
+            }
+        }
         *out.as_mut() = info(n);
         let s: Vec<_> = n.path.replace('/', "\\").encode_utf16().collect();
         if s.len() * 2 <= out.normalized_name_size() as usize {
@@ -72,6 +84,12 @@ impl Volume {
             id: n.id.clone(),
             cleaned: false.into(),
             last_read: std::sync::atomic::AtomicU64::new(0),
+            prefetched: std::sync::atomic::AtomicU64::new(0),
+            parts: if n.state == "clean" && !n.pinned {
+                n.size.div_ceil(BLOCK)
+            } else {
+                0
+            },
             dirs: DirBuffer::new(),
             reads: Default::default(),
         }
@@ -142,13 +160,13 @@ impl FileSystemContext for Volume {
         if n.readonly && !n.dir && access & (2 | 4 | 0x10000) != 0 {
             return Err(FspError::WIN32(5));
         }
-        Ok(self.handle(&n, out))
+        Ok(self.handle(&n, access, out))
     }
     fn create(
         &self,
         p: &U16CStr,
         opt: u32,
-        _access: u32,
+        access: u32,
         attr: u32,
         _sd: Option<&[c_void]>,
         _alloc: u64,
@@ -170,7 +188,7 @@ impl FileSystemContext for Volume {
             .create(&name(p)?, opt & 1 != 0)
             .map_err(status)?;
         let n = self.engine.basic(&n.id, attr, 0, 0).map_err(status)?;
-        Ok(self.handle(&n, out))
+        Ok(self.handle(&n, access, out))
     }
     fn close(&self, h: Handle) {
         if !h.cleaned.load(std::sync::atomic::Ordering::Acquire) {
@@ -246,13 +264,15 @@ impl FileSystemContext for Volume {
         }
         let end = offset + count as u64;
         let last = h.last_read.swap(end, std::sync::atomic::Ordering::Relaxed);
-        if count > 0
-            && offset > 0
-            && offset == last
-            && offset / BLOCK != (end + BLOCK / 4) / BLOCK
-            && offset % BLOCK < 3 * BLOCK / 4
-        {
-            self.engine.prefetch_next(&h.id, offset / BLOCK + 1);
+        if offset == last && offset > 0 && end >= 256 * 1024 && h.parts > 1 {
+            let first = offset / BLOCK + 1;
+            let tail = (first + 3).min(h.parts);
+            let prev = h
+                .prefetched
+                .fetch_max(tail, std::sync::atomic::Ordering::Relaxed);
+            for part in first.max(prev)..tail {
+                self.engine.prefetch_next(&h.id, part);
+            }
         }
         Ok(count as u32)
     }
@@ -391,7 +411,7 @@ pub fn mount(engine: Arc<Engine>) -> anyhow::Result<FileSystemHost<Volume>> {
         .unicode_on_disk(true)
         .case_preserved_names(true)
         .case_sensitive_search(false)
-        .flush_and_purge_on_cleanup(!config.demo || std::env::var_os("ADP_LAB_STANDBY").is_none())
+        .flush_and_purge_on_cleanup(true)
         .post_cleanup_when_modified_only(false)
         .persistent_acls(true)
         .pass_query_directory_pattern(false);

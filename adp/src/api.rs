@@ -561,6 +561,25 @@ impl Engine {
                 )?;
                 self.list_values(&list)
             }
+            // Deterministic metadata only, for the desktop benchmark. A lab
+            // has a separate database and never uses Google credentials.
+            "lab.fixture" if self.config().demo && !self.service => {
+                let c = self.db.lock();
+                let tx = c.unchecked_transaction()?;
+                for count in [100, 10_000] {
+                    let path = format!("/bench-{count}");
+                    ensure!(db::lookup(&tx, &path)?.is_none(), "fixture already exists");
+                    db::save(&tx, &Node::new(&path, true))?;
+                    for i in 0..count {
+                        let mut n = Node::new(&format!("{path}/file-{i:05}.txt"), false);
+                        n.account = if i % 2 == 0 { "A" } else { "B" }.into();
+                        n.remote = format!("bench-{count}-{i}");
+                        db::save(&tx, &n)?;
+                    }
+                }
+                tx.commit()?;
+                Ok(json!({"entries":10100}))
+            }
             "lab.fault" if self.config().demo => {
                 crate::provider::Lab::new(&self.home)?
                     .fault(alias()?, args["message"].as_str().unwrap_or(""))?;

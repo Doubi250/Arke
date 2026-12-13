@@ -68,6 +68,59 @@ fn original_number_survives_rename_restart_and_content_replace() -> Result<()> {
     Ok(())
 }
 #[test]
+fn change_replay_keeps_trash_until_real_restore() -> Result<()> {
+    let (tmp, d, p) = members(2)?;
+    let n = put(&p, "/traced.bin", b"receipt")?;
+    p.delete(&n.id)?;
+    p.process(&n.id)?;
+    assert!(d.stat(&n.account, &n.remote)?.unwrap().trashed);
+    let cfg = (*p.config()).clone();
+    drop(p);
+    let p = Engine::open(tmp.path(), cfg, d.clone())?;
+    // The first changes page contains both the create and later trash reply.
+    p.sync_account(&n.account, false)?;
+    assert_eq!(p.get(&n.id)?.state, "trashed");
+    assert!(p.stat("/traced.bin").is_err());
+    assert!(
+        db::object(&p.db.lock(), &n.account, &n.remote)?
+            .unwrap()
+            .trashed
+    );
+    p.sync_account(&n.account, true)?;
+    assert!(p.stat("/traced.bin").is_err());
+    p.restore(&n.id)?;
+    p.process(&n.id)?;
+    p.sync_account(&n.account, false)?;
+    assert_eq!(p.stat("/traced.bin")?.remote, n.remote);
+    assert!(!d.stat(&n.account, &n.remote)?.unwrap().trashed);
+    Ok(())
+}
+
+#[test]
+fn read_ahead_handle_never_aliases_different_content() -> Result<()> {
+    let (_tmp, _d, p) = members(2)?;
+    let n = put(&p, "/revision", b"old!")?;
+    let reads = crate::cache::OpenReads::default();
+    let mut buf = [0; 4];
+    for _ in 0..3 {
+        p.read_open(&n.id, 0, &mut buf, &reads)?;
+        assert_eq!(&buf, b"old!");
+    }
+    p.write_open(&n.id, 0, b"new!", false, false)?;
+    p.read_open(&n.id, 0, &mut buf, &reads)?;
+    assert_eq!(&buf, b"new!");
+    p.close_write(&n.id)?;
+    p.process(&n.id)?;
+    p.read_open(&n.id, 0, &mut buf, &reads)?;
+    assert_eq!(&buf, b"new!");
+    p.write_open(&n.id, 0, b"more", false, false)?;
+    p.read_open(&n.id, 0, &mut buf, &reads)?;
+    assert_eq!(&buf, b"more");
+    p.close_write(&n.id)?;
+    Ok(())
+}
+
+#[test]
 fn overwrite_returns_truncated_eof_before_paging_write() -> Result<()> {
     let (_tmp, _d, p) = members(2)?;
     let f = put(&p, "/overwrite", b"long previous file")?;

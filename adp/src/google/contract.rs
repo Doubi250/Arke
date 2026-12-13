@@ -225,6 +225,15 @@ fn desktop_pkce_state_grants_dpapi_and_refresh_identity() -> Result<()> {
     assert_eq!(calls[3].headers["authorization"], "Bearer unit-A");
     Ok(())
 }
+#[test]
+fn chunk_budget_tracks_a_slow_link_without_breaking_drive_granularity() {
+    assert_eq!(next_chunk(BLOCK, Duration::from_secs(40)), 2 * MIB);
+    assert_eq!(next_chunk(BLOCK, Duration::from_millis(400)), 64 * MIB);
+    assert_eq!(
+        next_chunk(BLOCK, Duration::from_millis(3001)) % (256 * 1024),
+        0
+    );
+}
 
 #[test]
 fn drive_counter_only_change_allows_an_immediate_cold_read() -> Result<()> {

@@ -289,6 +289,21 @@ pub fn put_object(c: &Connection, alias: &str, o: &Remote, epoch: &str) -> Resul
         .execute(params![alias,o.id,o.parent(),serde_json::to_string(o)?,epoch])?;
     Ok(())
 }
+/// Drive lists and change pages may predate a successful local write. Compare
+/// raw monotonic Drive version counters, not the content-based cache keys.
+/// Keep the snapshot epoch even on a stale observation so a full scan does
+/// not evict a newer object already committed while that scan was in flight.
+pub fn observe(c: &Connection, alias: &str, o: &Remote, epoch: &str) -> Result<bool> {
+    let changed = c.prepare_cached("INSERT INTO objects VALUES(?,?,?,?,?)
+        ON CONFLICT(account,remote) DO UPDATE SET parent=excluded.parent,data=excluded.data,epoch=excluded.epoch
+        WHERE coalesce(CAST(json_extract(objects.data,'$.version') AS INTEGER),0) <= ?")?
+        .execute(params![alias,o.id,o.parent(),serde_json::to_string(o)?,epoch,o.version.parse::<i64>().unwrap_or(0)])?;
+    if changed == 0 && epoch != "delta" {
+        c.prepare_cached("UPDATE objects SET epoch=? WHERE account=? AND remote=?")?
+            .execute(params![epoch, alias, o.id])?;
+    }
+    Ok(changed != 0)
+}
 pub fn available_name(c: &Connection, dir: &str, name: &str, id: &str) -> Result<String> {
     let base = display(name, id);
     let mut path = child(dir, &base);

@@ -313,8 +313,8 @@ fn million_names() -> Result<()> {
     assert_eq!(query("99-9999-archive")?.len(), 1);
     eprintln!("Cold name index and query {:?}", started.elapsed());
     let mut timings = vec![];
-    for i in 0..25 {
-        let word = format!("{:02}-{:04}-archive", i * 3, i * 384);
+    for i in 0..31 {
+        let word = format!("{:02}-{:04}-archive", i * 3, i * 320);
         let start = Instant::now();
         let hits = query(&word)?;
         timings.push(start.elapsed());
@@ -336,7 +336,7 @@ fn million_names() -> Result<()> {
     let mut list_time = vec![];
     let mut first_time = vec![];
     let mut status_time = vec![];
-    for num in 0..25 {
+    for num in 0..31 {
         let path = format!("group-{num:02}");
         let start = Instant::now();
         assert_eq!(p.list(&format!("/{path}"))?.len(), 10000);
@@ -354,8 +354,8 @@ fn million_names() -> Result<()> {
     first_time.sort_unstable();
     status_time.sort_unstable();
     eprintln!(
-        "25 distinct 10k directories P95: SQLite {:?}, WinFsp first {:?}, pool summary {:?}",
-        list_time[23], first_time[23], status_time[23]
+        "31 distinct 10k directories P95: SQLite {:?}, WinFsp first {:?}, pool summary {:?}",
+        list_time[29], first_time[29], status_time[29]
     );
     let mut memory = PROCESS_MEMORY_COUNTERS::default();
     // SAFETY: the pseudo-handle refers to this test process and the counter buffer is writable.
@@ -368,10 +368,10 @@ fn million_names() -> Result<()> {
     };
     ensure!(ok != 0, "could not measure process");
     eprintln!(
-        "Warm 25 samples p50 {:?}, p95 {:?}, max {:?}. 10k SQLite {:?}, WinFsp first {:?}, all {:?}. Working set {} MiB, peak {} MiB",
-        timings[12],
-        timings[23],
-        timings[24],
+        "Warm 31 samples p50 {:?}, p95 {:?}, max {:?}. 10k SQLite {:?}, WinFsp first {:?}, all {:?}. Working set {} MiB, peak {} MiB",
+        timings[15],
+        timings[29],
+        timings[30],
         listing,
         first,
         all,

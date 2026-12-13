@@ -157,8 +157,10 @@ fn run(home: std::path::PathBuf, headless: bool, service: bool) -> Result<()> {
         let p = pool.clone();
         jobs.push(thread::spawn(move || uploader(p)));
     }
-    let p = pool.clone();
-    jobs.push(thread::spawn(move || p.prefetch_worker()));
+    for _ in 0..3 {
+        let p = pool.clone();
+        jobs.push(thread::spawn(move || p.prefetch_worker()));
+    }
     let p = pool.clone();
     jobs.push(thread::spawn(move || maintenance(p)));
     let runtime = tokio::runtime::Builder::new_multi_thread()

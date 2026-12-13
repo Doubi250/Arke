@@ -21,6 +21,8 @@ struct Upload {
     id: String,
     session: String,
     generation: u64,
+    // True only for a new ID returned to this call by generateIds.
+    fresh: bool,
 }
 fn upload(c: &rusqlite::Connection, node: &str) -> Result<Option<Upload>> {
     let row = c
@@ -50,6 +52,7 @@ fn upload(c: &rusqlite::Connection, node: &str) -> Result<Option<Upload>> {
         id,
         session,
         generation: generation as u64,
+        fresh: false,
     }))
 }
 pub fn hex(data: &[u8]) -> String {
@@ -100,13 +103,22 @@ impl Engine {
         let items: Vec<Node> = db::many(
             &self.db.lock(),
             "SELECT data FROM nodes n
-             WHERE state IN ('dirty','delete','rename','mkdir','restore','migrate','import') AND updated<=?
+             WHERE state IN ('dirty','delete','rename','mkdir','restore','migrate','import')
+             AND (updated<=?1 OR (state='dirty' AND size>=8388608 AND updated<=?2))
              AND NOT (n.state='delete' AND n.dir=1 AND EXISTS (
                SELECT 1 FROM nodes child WHERE child.parent=n.key AND child.deleted=1
                AND child.state IN ('delete','retry')
              ))
              ORDER BY updated,length(key) LIMIT 256",
-            [now() - if self.config().write_mode=="cloud" {0}else{self.config().settle_ms}],
+            {
+                let ms = if self.config().write_mode == "cloud" {
+                    0
+                } else {
+                    self.config().settle_ms
+                };
+                let time = now();
+                [time - ms, time - ms.min(250)]
+            },
         )?;
         for n in items {
             if self.handles.lock().contains_key(&n.id) || self.active.lock().contains(&n.id) {
@@ -478,6 +490,7 @@ impl Engine {
             id: remote,
             session: String::new(),
             generation: n.generation,
+            fresh: !existing,
         })
     }
     fn push(&self, n: &Node) -> Result<()> {
@@ -518,6 +531,7 @@ impl Engine {
                 "conflict: local content length changed"
             );
             self.space(n.size)?;
+            let _stat = self.metrics.snapshot_copy(n.size);
             fs::copy(dirty, &snapshot)?;
             Some(snapshot.clone())
         };
@@ -534,9 +548,41 @@ impl Engine {
         body: Option<&Path>,
         forced: Option<&str>,
     ) -> Result<()> {
-        let u = self.reserve(n, n.size, forced)?;
+        let digest = || -> Result<String> {
+            let _timer = self.metrics.upload_digest(n.size);
+            let Some(p) = body else {
+                return Ok(String::new());
+            };
+            ensure!(
+                p.metadata()?.len() == n.size,
+                "conflict: source size changed"
+            );
+            let digest = hash_file(p)?;
+            if let Some(saved) = detail["hash"].as_str() {
+                ensure!(digest == saved, "conflict: import source changed");
+            }
+            Ok(digest)
+        };
+        let reserve = || {
+            let _timer = self.metrics.placement(n.size);
+            self.reserve(n, n.size, forced)
+        };
+        let (u, digest) = if body.is_some() && n.state == "dirty" && n.size >= 64 * MIB {
+            // Overlap the mandatory live quota check with hashing the private,
+            // immutable snapshot. Neither worker holds the write or DB lock.
+            std::thread::scope(|scope| -> Result<_> {
+                let hash = scope.spawn(digest);
+                let allocation = reserve();
+                let sum = hash
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("checksum worker stopped"))??;
+                Ok((allocation?, sum))
+            })?
+        } else {
+            (reserve()?, digest()?)
+        };
         self.uploads.run(&u.account, || {
-            self.send_reserved(n, detail, body, forced, &u)
+            self.send_reserved(n, detail, body, forced, &u, digest)
         })
     }
     fn send_reserved(
@@ -546,6 +592,7 @@ impl Engine {
         body: Option<&Path>,
         forced: Option<&str>,
         u: &Upload,
+        digest: String,
     ) -> Result<()> {
         ensure!(
             self.online() && !self.stop.load(std::sync::atomic::Ordering::Relaxed),
@@ -570,19 +617,6 @@ impl Engine {
             version: n.version.clone(),
             directory: false,
         };
-        let digest = if let Some(p) = body {
-            ensure!(
-                p.metadata()?.len() == n.size,
-                "conflict: source size changed"
-            );
-            let digest = hash_file(p)?;
-            if let Some(saved) = detail["hash"].as_str() {
-                ensure!(digest == saved, "conflict: import source changed")
-            }
-            digest
-        } else {
-            String::new()
-        };
         let migration = if n.state == "migrate" {
             let old = self
                 .drive
@@ -597,7 +631,14 @@ impl Engine {
             None
         };
         let mut recovered = None;
-        if let Some(previous) = self.drive.stat(a, &u.id)? {
+        // A resumed transfer may have committed before the old connection
+        // failed. Only a newly generated, never attempted ID can skip the GET.
+        let previous = if u.fresh {
+            None
+        } else {
+            self.drive.stat(a, &u.id)?
+        };
+        if let Some(previous) = previous {
             if previous.property("node") == n.logical_id()
                 && previous.property("adp") == self.config().pool
                 && !previous.trashed
@@ -669,6 +710,7 @@ impl Engine {
                 obj
             }
         } else {
+            let _timer = self.metrics.remote_upload(n.size);
             self.drive.put(&t, body, &u.session, &progress)?
         };
         ensure!(
@@ -720,6 +762,7 @@ impl Engine {
             && let Some(p) = body.or_else(|| staged.as_ref().map(|f| f.path()))
             && (n.size <= self.config().cache_max || n.pinned)
         {
+            let _timer = self.metrics.cache_write(n.size);
             self.cache_upload(&updated, p)?;
         }
         {

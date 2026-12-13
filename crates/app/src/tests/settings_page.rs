@@ -296,6 +296,8 @@ fn cloud_is_native_even_unmounted_and_keeps_each_control(cx: &mut TestAppContext
         "placement",
         "write_mode",
         "pool-cache-clean",
+        "pool-browse",
+        "pool-move",
         "pool-cache-apply",
         "cleanup",
         "pool-grant",
