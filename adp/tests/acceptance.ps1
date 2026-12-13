@@ -46,11 +46,45 @@ function Complete-AcceptWrite([string]$Path) {
     return $n
 }
 function Get-AcceptHash([string]$Path) {(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash}
+function Wait-AcceptIndex([scriptblock]$Visible,[string]$Operation) {
+    # A successful direct API write may precede its entry in changes.list.
+    # Wait outside the measured transfers. Never repeat a rename or an upload.
+    $elapsed=[Diagnostics.Stopwatch]::StartNew()
+    $PSNativeCommandUseErrorActionPreference=$false
+    while (!(& $Visible)) {
+        Assert-Accept ($elapsed.Elapsed.TotalSeconds -lt 120) "Drive change not visible after $Operation"
+        Start-Sleep -Milliseconds 900
+        if (& $Visible) {break}
+        $poll=& $cli --json call pool.refresh '{}' 2>&1
+        if ($LASTEXITCODE) {
+            $reason=($poll -join [Environment]::NewLine).Trim()
+            if ($reason -cnotmatch '^Error: [A-Za-z0-9_-]+: sync already active(, [A-Za-z0-9_-]+: sync already active)*$') {throw $reason}
+        }
+    }
+    if ($elapsed.Elapsed.TotalSeconds -ge 0.9) {
+        Write-Host ("Observed {0} after {1:F1}s" -f $Operation,$elapsed.Elapsed.TotalSeconds)
+    }
+}
+function Initialize-AcceptSeed {
+    # The server checks its fused root after registering both sets. If the
+    # change feed has not caught up, recheck the existing ten receipts once.
+    $PSNativeCommandUseErrorActionPreference=$false
+    $result=& $cli --json call accept.seed '{}' 2>&1
+    if (!$LASTEXITCODE) {return ($result|ConvertFrom-Json)}
+    $reason=($result -join [Environment]::NewLine).Trim()
+    if ($reason -notin 'Error: entity not found','Error: wrong fused root') {throw $reason}
+    $journal=Join-Path $env:ADP_HOME (('validation-'+(Split-Path -Leaf $root).Substring(10))+'\receipts.json')
+    $registered=Get-Content -LiteralPath $journal -Raw|ConvertFrom-Json
+    if ($registered.Count -ne 10 -or ($registered|Where-Object {!$_.version})) {throw $reason}
+    Wait-AcceptIndex { [IO.File]::Exists("$root\Merged\同名 (2).txt") -and [IO.File]::Exists("$root\Web\member-$Member.txt") } 'seed'
+    Invoke-AcceptRpc accept.seed
+}
 function Test-AcceptFusion {
-    $seed=Invoke-AcceptRpc accept.seed
+    $seed=Initialize-AcceptSeed
     Assert-Accept ($seed.root -ceq $root -and $seed.members -eq 2 -and $seed.registered -eq 10) 'native My Drive fixtures'
     $first="$root\Merged\同名.txt"
     $second="$root\Merged\同名 (2).txt"
+    Wait-AcceptIndex { [IO.File]::Exists($first) -and [IO.File]::Exists($second) -and [IO.File]::Exists("$root\Web\member-$Member.txt") } 'both sources'
     $a=Read-AcceptInfo $first
     $b=Read-AcceptInfo $second
     Assert-Accept ($a.account -ne $b.account -and $a.remote -ne $b.remote -and !$a.readonly -and !$b.readonly) 'distinct writable accounts'
@@ -66,11 +100,13 @@ function Test-AcceptFusion {
     Write-Host 'PASS native Drive fusion and numbered original write-back'
     $members=(Read-AcceptOrigin "$root\Web").origins
     $null=Invoke-AcceptRpc accept.webRename @{alias=$Member}
+    Wait-AcceptIndex { [IO.File]::Exists("$root\Web-renamed\member-$Member.txt") } 'single-account rename'
     $split=(Read-AcceptOrigin "$root\Web-renamed").origins
     $stay=(Read-AcceptOrigin "$root\Web").origins
     Assert-Accept ($split.Count -eq 1 -and $split[0].alias -ceq $Member -and $stay.Count -eq 1 -and $stay[0].alias -cne $Member -and
         $stay[0].name -ceq 'Web' -and [IO.File]::Exists("$root\Web-renamed\member-$Member.txt") -and ![IO.File]::Exists("$root\Web\member-$Member.txt")) 'independent external rename'
     $null=Invoke-AcceptRpc accept.webRename @{alias=$Member;undo=$true}
+    Wait-AcceptIndex { [IO.File]::Exists("$root\Web\member-$Member.txt") -and ![IO.Directory]::Exists("$root\Web-renamed") } 'single-account restore'
     $back=(Read-AcceptOrigin "$root\Web").origins
     Assert-Accept ($back.Count -eq 2 -and !($members.id | Where-Object {$_ -cnotin $back.id}) -and ![IO.Directory]::Exists("$root\Web-renamed")) 'external refusion'
     Write-Host 'PASS single-account API rename, split and re-merge'
@@ -107,9 +143,12 @@ function Copy-AcceptBytes([string]$Source,[string]$Target) {
     $count=0L
     $epoch=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $watch=[Diagnostics.Stopwatch]::StartNew()
-    $inputFile=[IO.FileStream]::new($Source,'Open','Read','Read',1,'SequentialScan')
+    # Strings in the sixth position bind to the Boolean useAsync overload.
+    # Use the same sequential access hint as the desktop copy control.
+    $hint=[IO.FileOptions]::SequentialScan
+    $inputFile=[IO.FileStream]::new($Source,'Open','Read','Read',1,$hint)
     try {
-        $outputFile=[IO.FileStream]::new($Target,'CreateNew','Write','None',1,'SequentialScan')
+        $outputFile=[IO.FileStream]::new($Target,'CreateNew','Write','None',1,$hint)
         try {
             while (($n=$inputFile.Read($buf)) -gt 0) {
                 if (!$count) {$first=$watch.Elapsed.TotalMilliseconds}
@@ -149,8 +188,10 @@ function Measure-AcceptDownload([string]$Path) {
         $end=Invoke-AcceptRpc metrics.snapshot
         $bytes=$end.download.bytes-$start.download.bytes
         Assert-Accept ((Get-AcceptHash $scratchFile) -eq $payload.sha256 -and $bytes -ge $payload.bytes) 'mounted cold download hash and network bytes'
-        $requests=($end.sequence.calls-$start.sequence.calls)+($end.range_fetch.calls-$start.range_fetch.calls)
-        return @{seconds=$read.seconds;first_ms=$read.first_ms;download_bytes=$bytes;requests=$requests;blocks=$end.download.calls-$start.download.calls}
+        $streams=$end.sequence.calls-$start.sequence.calls
+        $ranges=$end.range_fetch.calls-$start.range_fetch.calls
+        return @{seconds=$read.seconds;first_ms=$read.first_ms;download_bytes=$bytes;requests=$streams+$ranges
+            streams=$streams;ranges=$ranges;blocks=$end.download.calls-$start.download.calls}
     } finally {
         if ([IO.File]::Exists($scratchFile)) {Remove-Item -LiteralPath $scratchFile}
     }
@@ -173,6 +214,7 @@ function Measure-AcceptTransfers {
         if ($i%2) {$upload=Measure-AcceptUpload $i}
         $direct=Invoke-AcceptRpc accept.upload $q
         Assert-Accept ($direct.sha256 -eq $payload.sha256 -and $direct.bytes -eq $payload.bytes) 'direct upload hash'
+        Wait-AcceptIndex { [IO.File]::Exists($direct.path) } 'direct sample'
         if (!($i%2)) {$upload=Measure-AcceptUpload $i}
         if (!($i%2)) {$download=Measure-AcceptDownload $direct.path}
         $straight=Invoke-AcceptRpc accept.download $q
