@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use crate::dirsize::Usage;
 use crate::fs::Fs;
-use crate::index::{BuildProgress, BuildRules, Index, Overlay, SKIPPED_CLUSTER};
+use crate::index::{BuildProgress, BuildRules, Index, Overlay, RootDrive, SKIPPED_CLUSTER};
 use crate::journal::{Cursor, Journal};
 use hot::HotFolders;
 pub use hot::RootStatus;
@@ -118,6 +118,10 @@ const REFRESH_CHECK: Duration = Duration::from_mins(10);
 const ROOT_RETRY: Duration = Duration::from_mins(10);
 #[cfg(test)]
 const ROOT_RETRY: Duration = Duration::from_millis(50);
+/// A build stopped at its memory budget (#1242) is tried again after this, with the current index
+/// serving meanwhile: memory may be freer then, and a build that keeps reaching it costs a few
+/// seconds an hour, not the system.
+const OVER_BUDGET_RETRY: Duration = Duration::from_hours(1);
 /// With [`IndexOptions::incremental`], a full walk at least this often: a refresh doesn't see
 /// files changed in place, or attribute changes, in folders it takes over.
 const FULL_WALK_EVERY: Duration = Duration::from_hours(24 * 7);
@@ -188,9 +192,13 @@ pub type ThreadInit = Arc<dyn Fn() + Send + Sync>;
 pub struct IndexOptions {
     /// Roots to index (e.g. `C:\`, `D:\`).
     pub roots: Vec<PathBuf>,
+    /// The drive each root is on (same order as `roots`; empty or shorter: the rest are
+    /// [`RootDrive::Parallel`]). A root walked on a hard disk gets one thread of its own instead
+    /// of `threads` (#1329).
+    pub drives: Vec<RootDrive>,
     /// Where to save the index; `None` to not save.
     pub cache: Option<PathBuf>,
-    /// Number of threads listing directories in parallel.
+    /// Number of threads listing directories in parallel (on drives without a seek penalty).
     pub threads: usize,
     /// Called at the start of every background thread (the app lowers I/O priority there).
     pub thread_init: ThreadInit,
@@ -239,6 +247,10 @@ pub struct IndexStatus {
     pub live: bool,
     /// A rebuild is due but deferred because resources are tight (queries use the previous index).
     pub waiting: bool,
+    /// Changes are seen as they happen in only part of the folders: the system's limit on
+    /// watched folders ran out (Linux without the background service). The rest catches up at
+    /// the next walk.
+    pub partial: bool,
 }
 
 /// Why a whole root is walked (or listed from the MFT) again; logged with every rebuild so a
@@ -314,8 +326,13 @@ struct Shared {
     deferred: AtomicBool,
     /// Saved file currently mapped (only the other one may be written).
     cache_file: Mutex<Option<PathBuf>>,
-    /// Journal position per root (after the last processed batch; same order as `opts.roots`).
+    /// Journal position per root (after the last batch received; same order as `opts.roots`).
+    /// Its changes may still be waiting to be stat'ed.
     latest: Mutex<Vec<Option<Cursor>>>,
+    /// Journal positions whose changes are all in the overlay (same order as `opts.roots`), and
+    /// the [`Shared::follow_all`] call they belong to (a count). What a checkpoint saves while
+    /// changes keep coming: on a busy system drive the queue is hardly ever empty (#1389).
+    applied: Mutex<(u64, Vec<Option<Cursor>>)>,
     /// Positions last written to the checkpoint (skip saving if unchanged).
     checkpointed: Mutex<Vec<Option<Cursor>>>,
     /// Positions read from the checkpoint at startup (newer than the ones saved at build time).
@@ -372,6 +389,11 @@ struct Shared {
     skipped: Mutex<SkippedChanges>,
     /// The folder watcher works: attached to every watched root, and no events lost since.
     watch_alive: AtomicBool,
+    /// The watcher covers only part of some root ([`WatchEvent::Partial`]): changes elsewhere wait
+    /// for a walk. The next walk tries to watch everything again.
+    ///
+    /// [`WatchEvent::Partial`]: crate::fs::WatchEvent::Partial
+    watch_partial: AtomicBool,
     /// Bumped each time the watcher is attached to every watched root.
     watch_epoch: std::sync::atomic::AtomicU64,
     /// `watch_epoch` when the current index's walk started with the watcher working (0: the
@@ -469,6 +491,7 @@ impl IndexService {
             deferred: AtomicBool::new(false),
             cache_file: Mutex::new(None),
             latest: Mutex::new(Vec::new()),
+            applied: Mutex::new((0, Vec::new())),
             checkpointed: Mutex::new(Vec::new()),
             resumed_from: Mutex::new(Vec::new()),
             last_checkpoint: Mutex::new(None),
@@ -498,6 +521,7 @@ impl IndexService {
             narrow: Mutex::new(Narrows::default()),
             skipped: Mutex::new(SkippedChanges::default()),
             watch_alive: AtomicBool::new(false),
+            watch_partial: AtomicBool::new(false),
             watch_epoch: std::sync::atomic::AtomicU64::new(0),
             fresh_epoch: std::sync::atomic::AtomicU64::new(0),
             last_full_walk: Mutex::new(None),
@@ -597,6 +621,7 @@ impl IndexService {
             scanning,
             live,
             waiting: self.shared.deferred.load(Ordering::Relaxed),
+            partial: self.shared.watch_partial.load(Ordering::Relaxed),
         }
     }
 
@@ -660,6 +685,12 @@ impl IndexService {
         let seq = shared.overlay.lock().seq();
         shared.last_checkpoint.lock().is_some_and(|(_, s)| s == seq)
             && *shared.checkpointed.lock() == *shared.latest.lock()
+    }
+
+    /// Journal position of root `i` in the last checkpoint written (or read at startup).
+    #[cfg(test)]
+    fn checkpointed(&self, i: usize) -> Option<Cursor> {
+        self.shared.checkpointed.lock().get(i).copied().flatten()
     }
 }
 

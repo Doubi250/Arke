@@ -116,6 +116,26 @@ fn next_request() -> u64 {
     NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The row that opens a folder in the system's file manager: File Explorer on Windows, the
+/// desktop's own on Linux. Its access key stays File Explorer's (`access.open_explorer`).
+pub(crate) fn open_in_file_manager_label() -> std::borrow::Cow<'static, str> {
+    if cfg!(target_os = "linux") {
+        t!("menu.open_in_file_manager")
+    } else {
+        t!("menu.open_in_explorer")
+    }
+}
+
+/// The row that shows an item in the system's file manager, as
+/// [`open_in_file_manager_label`].
+pub(crate) fn reveal_in_file_manager_label() -> std::borrow::Cow<'static, str> {
+    if cfg!(target_os = "linux") {
+        t!("menu.reveal_in_file_manager")
+    } else {
+        t!("menu.reveal_in_explorer")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MenuCommand {
     /// The drop menu (Alt, or a right drag): on a folder move, copy, create shortcut; on the
@@ -180,6 +200,8 @@ pub(crate) enum MenuCommand {
     ClearHistory,
     Refresh,
     ViewDetails,
+    /// The List view (#364).
+    ViewList,
     /// Icons view at the folder's icon size.
     ViewIcons,
     ViewColumns,
@@ -189,6 +211,18 @@ pub(crate) enum MenuCommand {
     SortBy(arke_core::SortColumn),
     /// Background menu "Sort by": ascending (`true`) or descending.
     SortDirection(bool),
+    /// "Sort by": where folders go in this folder (#309).
+    FolderOrder(crate::settings::FolderOrder),
+    /// "Group by": not grouped.
+    GroupOff,
+    /// "Group by": grouped by this column, or by the sort's (`None`, #402).
+    GroupBy(Option<arke_core::SortColumn>),
+    /// "Group by": folders as a group of their own, on or off (#995).
+    FoldersOwnGroup,
+    /// A group's header: collapse every group (#489).
+    CollapseAllGroups,
+    /// A group's header: expand every group (#489).
+    ExpandAllGroups,
     RevealInExplorer,
     MoreOptions,
     /// Pin or unpin (the current folder if nothing is selected). Goes to the tiles if one is free,
@@ -230,6 +264,10 @@ pub(crate) enum MenuCommand {
     GoToLinkTarget,
     /// Column header menu: show or hide a Details column.
     ToggleColumn(crate::prefs::Col),
+    /// Column header menu: size the column right-clicked to fit its content (#1398).
+    FitColumn(crate::prefs::Col),
+    /// Column header menu: size every column to fit its content.
+    FitColumns,
     /// Column header menu: put the columns back in their default order.
     ResetColumnOrder,
     /// Folder on the network: add to or remove from whole-PC search. Local folder: exclude or
@@ -298,6 +336,7 @@ const fn glyph_for(command: MenuCommand) -> Option<Icon> {
         C::Compress => Icon::Zip,
         C::Refresh => Icon::Refresh,
         C::ViewDetails => Icon::ViewList,
+        C::ViewList => Icon::ViewFlow,
         C::ViewIcons => Icon::ViewGrid,
         C::ViewColumns => Icon::ViewColumns,
         C::ViewPhotos => Icon::ViewPhotos,
@@ -795,6 +834,9 @@ pub(crate) struct Menus {
     /// The menu for a right press on an item, made on the press so the Windows menu is read
     /// while the button is still down; shown on release (#278).
     pub(crate) early: Option<EarlyMenu>,
+    /// While a drive's menu is being made from the sidebar or Home (#1056): the drive, as the menu's
+    /// target in place of the selection. Set and cleared within one call.
+    pub(crate) drive_menu: Option<Vec<(PathBuf, bool)>>,
     /// A dismissed context menu fading out (drawn inert, see `motion::Leaving`).
     pub(crate) closing: Option<crate::motion::Leaving<ContextMenu>>,
 }

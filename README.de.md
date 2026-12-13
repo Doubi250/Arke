@@ -197,7 +197,11 @@ können](docs/what-arke-wont-do.md) (auf Englisch).
 
 **Einstellungen › Info und Updates › Problem melden** füllt ein Issue mit Ihren Versionen, den
 wichtigsten Einstellungen und den letzten Protokollzeilen aus, wobei Ihr Konto sowie Computer-,
-Server- und Dateinamen entfernt werden. Wenn Arke nicht startet, liegt das Protokoll unter
+Server- und Dateinamen entfernt werden. Außerdem enthält es, wie Arke installiert ist (Ordnernamen
+verborgen), seinen Speicherverbrauch, die Virenschutzprodukte aus Windows-Sicherheit und ob sie
+aktiv sind, die Virenschutz-Dateisystemfilter sowie für jedes Laufwerk Typ, Dateisystem, Dev Drive,
+BitLocker-Sperre und freien Speicher (Bezeichnungen verborgen). Sie sehen den genauen Text, bevor
+etwas gesendet wird. Wenn Arke nicht startet, liegt das Protokoll unter
 `%LOCALAPPDATA%\Arke\arke.log`. Ideen und Korrekturen am Wortlaut sind ebenfalls als
 [Issues](https://github.com/Koimsurai/Arke/issues) willkommen.
 
