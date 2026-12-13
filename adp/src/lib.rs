@@ -15,6 +15,8 @@ pub mod ipc;
 #[cfg(test)]
 mod lab_tests;
 mod limits;
+mod metrics;
+pub mod migration;
 pub mod model;
 mod mutation;
 pub mod provider;

@@ -18,10 +18,20 @@ foreach ($path in $bin,$state) {
 }
 try {
     $env:ADP_HOME=$state
+    if (!$Lab -and (!$service -or $service.State -ne 'Running')) {throw 'Start the service to check recoverability before uninstall'}
     if ($service -and $service.State -eq 'Running' -and !$Lab) {
         $status=& "$bin\adp.exe" --json status | ConvertFrom-Json
         if ($status.pending -or $status.conflicts -or $status.pool -ne $record.pool) {throw 'Resolve pending files and conflicts before uninstalling.'}
-        & "$bin\adp.exe" unmount
+        $health=& "$bin\adp.exe" --json doctor | ConvertFrom-Json
+        if ($health.integrity -ne 'ok' -or $health.missing_writes.Count -or (Test-Path -LiteralPath "$state\handoff.pending")) {throw 'Check the index and local edits before uninstall'}
+        $null=& "$bin\adp.exe" unmount
+        $null=& "$bin\adp.exe" backup-index
+        $safe=Join-Path $env:LOCALAPPDATA 'ArkeDrivePool'
+        $null=New-Item -ItemType Directory -Force -Path $safe
+        $export=Join-Path $safe ('restore-'+[DateTime]::UtcNow.ToString('yyyyMMddHHmmssffff')+'.json')
+        $null=& "$bin\adp.exe" pool export --to $export
+        if (!(Test-Path -LiteralPath $export -PathType Leaf)) {throw 'Failed to export recovery map'}
+        Write-Host "Recovery map saved in $export"
     }
     if ($service) {
         Stop-Service -Name $name

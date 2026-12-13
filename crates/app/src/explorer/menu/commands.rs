@@ -162,7 +162,14 @@ impl Explorer {
                     .first()
                     .map(|(p, _)| p.clone())
                     .or_else(|| self.current_path().map(std::path::Path::to_path_buf));
-                crate::adp::panel::open(Arc::clone(&self.services.shell), path, cx);
+                if path
+                    .as_deref()
+                    .is_some_and(|p| crate::adp::contains(p) && p.parent().is_none())
+                {
+                    window.dispatch_action(Box::new(crate::workspace::OpenCloudSettings), cx);
+                } else {
+                    crate::adp::panel::open(path, cx);
+                }
             }
             C::KeepOnDevice | C::FreeUpSpace => {
                 let pin = match (command, self.cloud_state(&targets)) {

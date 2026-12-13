@@ -351,7 +351,7 @@ impl Auth {
         crate::vault::send(dest, serde_json::to_vec(&payload)?)
     }
     pub fn migrate(&self, source: &Path, dest: &Path) -> Result<()> {
-        let pool = crate::api::config(source)?.pool;
+        let pool = crate::migration::prior(source)?.pool;
         ensure!(
             pool == crate::api::config(dest)?.pool,
             "mismatched source pool"

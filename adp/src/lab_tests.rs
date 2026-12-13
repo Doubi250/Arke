@@ -527,6 +527,14 @@ fn scoped_queries_and_directory_badges_do_not_hydrate_content() -> Result<()> {
     p.create("/A/Pending.txt", false)?;
     let rows = p.dispatch("directory.states", &json!({"path":"/a"}), &a)?;
     assert_eq!(rows, json!([{"name":"Pending.txt","state":"dirty"}]));
+    let page = p.dispatch("directory.entries", &json!({"path":"/a"}), &a)?;
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page["items"][0]["remote"], false);
+    assert_eq!(page["items"][1]["name"], "Report.TXT");
+    assert_eq!(page["items"][1]["state"], "clean");
+    assert_eq!(page["items"][1]["remote"], true);
+    assert_eq!(page["items"][1]["account"], hits[0].account);
+    assert_eq!(p.cache_bytes(&n)?, 0);
     Ok(())
 }
 

@@ -240,6 +240,8 @@ fn copy_then_detach_rechecks_work_and_keeps_source_and_verified_target() -> Resu
     assert!(db::account(&p.db.lock(), "B")?.primary);
     assert!(db::account(&p.db.lock(), "A").is_err());
     assert!(p.check_member("A", "other-person").is_err());
+    assert_eq!(p.member_key("A")?, "A");
+    assert_eq!(p.member_key("other-person")?, "C");
     assert!(!d.stat("A", &f.remote)?.unwrap().trashed);
     p.release(&f.id)?;
     let mut bytes = [0; 4];

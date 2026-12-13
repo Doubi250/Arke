@@ -8,20 +8,98 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::params;
 use std::{fs, io::ErrorKind, path::PathBuf};
 
+/// A file context is bound to one node. Keep only its last two sources so that
+/// read-ahead can run past a block boundary without reopening the previous block.
+/// Never reuse a file after a local edit, a remote revision or a switch between
+/// staged content and clean blocks.
+#[derive(Default)]
+pub(crate) struct OpenReads(parking_lot::Mutex<std::collections::VecDeque<Source>>);
+struct Source {
+    generation: u64,
+    revision: String,
+    part: Option<u64>,
+    file: std::sync::Arc<fs::File>,
+}
+impl OpenReads {
+    fn lookup(&self, node: &Node, part: Option<u64>) -> Option<std::sync::Arc<fs::File>> {
+        self.0
+            .lock()
+            .iter()
+            .find(|source| {
+                source.generation == node.generation
+                    && source.revision == node.version
+                    && source.part == part
+            })
+            .map(|source| source.file.clone())
+    }
+    fn remember(&self, n: &Node, part: Option<u64>, file: fs::File) {
+        let mut recent = self.0.lock();
+        recent.push_front(Source {
+            generation: n.generation,
+            revision: n.version.clone(),
+            part,
+            file: std::sync::Arc::new(file),
+        });
+        recent.truncate(2);
+    }
+    pub(crate) fn staged(
+        &self,
+        n: &Node,
+        path: &std::path::Path,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<bool> {
+        if let Some(f) = self.lookup(n, None) {
+            read_at(&f, offset, out)?;
+            return Ok(true);
+        }
+        let f = match fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        read_at(&f, offset, out)?;
+        self.remember(n, None, f);
+        Ok(true)
+    }
+}
+fn read_at(file: &fs::File, mut offset: u64, mut out: &mut [u8]) -> Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !out.is_empty() {
+        let got = file.seek_read(out, offset)?;
+        ensure!(got != 0, std::io::Error::from(ErrorKind::UnexpectedEof));
+        out = &mut out[got..];
+        offset += got as u64;
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Resolve only the requested slice on a hit. Sequential Win32 reads often ask for
     /// 64 KiB at a time, so reading the entire 8 MiB block on every call is expensive.
     fn block(&self, n: &Node, part: u64, skip: u64, out: &mut [u8]) -> Result<()> {
-        use std::io::{Read, Seek, SeekFrom};
+        self.read_block(n, part, skip, out, &OpenReads::default())
+    }
+    fn read_block(
+        &self,
+        n: &Node,
+        part: u64,
+        skip: u64,
+        out: &mut [u8],
+        reads: &OpenReads,
+    ) -> Result<()> {
+        if let Some(f) = reads.lookup(n, Some(part)) {
+            return read_at(&f, skip, out);
+        }
         let _single = self.blocks[(bucket(&n.id) + part as usize) % 127].lock();
         let path = self.cache_file(n, part);
         let begin = part * BLOCK;
         let count = BLOCK.min(n.size.saturating_sub(begin));
         let hit = match fs::File::open(&path) {
-            Ok(mut f) if f.metadata()?.len() == count => {
+            Ok(f) if f.metadata()?.len() == count => {
                 if !out.is_empty() {
-                    f.seek(SeekFrom::Start(skip))?;
-                    f.read_exact(out)?;
+                    read_at(&f, skip, out)?;
+                    reads.remember(n, Some(part), f);
                 }
                 true
             }
@@ -34,6 +112,7 @@ impl Engine {
             let account = db::account(&self.db.lock(), &n.account)?;
             ensure!(account.active(), "account paused or needs sign-in");
             self.space(count)?;
+            let _stat = self.metrics.download(count);
             let data = self.drive.range(&n.account, &n.remote, begin, count)?;
             ensure!(data.len() as u64 == count, "short remote read");
             // A change feed can be several minutes behind an edit in the web client.
@@ -104,12 +183,21 @@ impl Engine {
         }
     }
     pub fn read_cached(&self, n: &Node, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.read_blocks(n, offset, out, &OpenReads::default())
+    }
+    pub(crate) fn read_blocks(
+        &self,
+        n: &Node,
+        offset: u64,
+        out: &mut [u8],
+        reads: &OpenReads,
+    ) -> Result<()> {
         let mut copied = 0;
         while copied < out.len() {
             let pos = offset + copied as u64;
             let skip = pos % BLOCK;
             let len = (out.len() - copied).min((BLOCK - skip) as usize);
-            self.block(n, pos / BLOCK, skip, &mut out[copied..copied + len])?;
+            self.read_block(n, pos / BLOCK, skip, &mut out[copied..copied + len], reads)?;
             copied += len;
         }
         Ok(())

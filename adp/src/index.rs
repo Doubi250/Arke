@@ -21,6 +21,29 @@ pub fn check_alias(s: &str) -> Result<()> {
     Ok(())
 }
 impl Engine {
+    /// Detached accounts keep their index identity for future reattachment.
+    pub fn member_key(&self, subject: &str) -> Result<String> {
+        let c = self.db.lock();
+        let mut taken = HashSet::new();
+        let mut statement =
+            c.prepare("SELECT alias,sub FROM accounts UNION ALL SELECT alias,sub FROM detached")?;
+        let mut keys = statement.query([])?;
+        while let Some(item) = keys.next()? {
+            let key = item.get::<_, String>(0)?;
+            if item.get::<_, String>(1)? == subject {
+                return Ok(key);
+            }
+            taken.insert(key.to_ascii_uppercase());
+        }
+        for account in db::accounts(&c)? {
+            taken.insert(account.label().to_ascii_uppercase());
+        }
+        ('A'..='Z')
+            .map(|c| c.to_string())
+            .chain((1..).map(|n| format!("Account{n}")))
+            .find(|key| !taken.contains(&key.to_ascii_uppercase()))
+            .ok_or_else(|| anyhow::anyhow!("no available key"))
+    }
     pub fn check_member(&self, alias: &str, sub: &str) -> Result<()> {
         check_alias(alias)?;
         let members = db::accounts(&self.db.lock())?;

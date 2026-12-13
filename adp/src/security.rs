@@ -66,10 +66,14 @@ pub fn sid() -> Result<String> {
     ensure!(ok != 0, err);
     // SAFETY: GetTokenInformation initialized the TOKEN_USER in buf.
     let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    // SAFETY: TOKEN_USER points into the live token buffer.
+    unsafe { sid_text(user.User.Sid) }
+}
+unsafe fn sid_text(sid: *mut std::ffi::c_void) -> Result<String> {
     let mut text = null_mut();
-    // SAFETY: the SID is valid while buf is live, Windows allocates a UTF-16 string.
+    // SAFETY: the caller keeps the SID alive, Windows allocates a UTF-16 string.
     ensure!(
-        unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } != 0,
+        unsafe { ConvertSidToStringSidW(sid, &mut text) } != 0,
         std::io::Error::last_os_error()
     );
     // SAFETY: ConvertSidToStringSidW returned a terminated wide string.
@@ -91,6 +95,62 @@ pub fn user_sid(sid: &str) -> Result<()> {
     );
     Ok(())
 }
+/// Persist individual users and per-service identities, never arbitrary SDDL.
+pub fn grant_sid(value: &str) -> Result<()> {
+    if let Some(parts) = value.strip_prefix("S-1-5-80-") {
+        ensure!(
+            parts.split('-').count() == 5
+                && parts
+                    .split('-')
+                    .all(|n| n.parse::<u32>().is_ok_and(|v| v.to_string() == n)),
+            "expected a service SID"
+        );
+        Ok(())
+    } else {
+        user_sid(value)
+    }
+}
+
+pub fn resolve_account(value: &str) -> Result<String> {
+    use windows_sys::Win32::Security::{LookupAccountNameW, SidTypeUser};
+    let value = value.trim();
+    if value.starts_with("S-") {
+        grant_sid(value)?;
+        return Ok(value.into());
+    }
+    ensure!(
+        !value.is_empty() && !value.contains('\0'),
+        "select a Windows user"
+    );
+    let name: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
+    let mut buf = [0usize; 16];
+    let mut domain = [0u16; 256];
+    let mut bytes = size_of_val(&buf) as u32;
+    let mut units = domain.len() as u32;
+    let mut kind = 0;
+    // SAFETY: name is terminated, the SID and domain buffers are sized in bytes and UTF-16 units respectively.
+    let ok = unsafe {
+        LookupAccountNameW(
+            null(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+            domain.as_mut_ptr(),
+            &mut units,
+            &mut kind,
+        )
+    };
+    ensure!(ok != 0, std::io::Error::last_os_error());
+    // SAFETY: LookupAccountNameW initialized this aligned SID.
+    let result = unsafe { sid_text(buf.as_mut_ptr().cast()) }?;
+    ensure!(
+        kind == SidTypeUser || result.starts_with("S-1-5-80-"),
+        "select an individual Windows user or service"
+    );
+    grant_sid(&result)?;
+    Ok(result)
+}
+
 pub fn owner(home: &std::path::Path) -> Result<String> {
     let path = home.join("service.json");
     if !path.is_file() {
@@ -113,7 +173,7 @@ pub fn descriptor(owner: &str, grants: &[crate::model::Access]) -> Result<Vec<u8
         acl.push_str(&format!("(A;OICI;FA;;;{sid})"));
     }
     for grant in grants {
-        user_sid(&grant.sid)?;
+        grant_sid(&grant.sid)?;
         ensure!(grant.sid != owner, "owner already has full access");
         let rights = if grant.write { "0x1301bf" } else { "FRFX" };
         acl.push_str(&format!("(A;OICI;{rights};;;{})", grant.sid));
@@ -181,6 +241,10 @@ mod tests {
     #[test]
     fn user_only() -> Result<()> {
         assert!(sid()?.starts_with("S-1-"));
+        let name = std::env::var("USERNAME")?;
+        assert_eq!(resolve_account(&name)?, sid()?);
+        assert!(resolve_account("S-1-5-32-544").is_err());
+        assert!(resolve_account("S-1-5-80-0").is_err());
         assert!(!descriptor(&sid()?, &[])?.is_empty());
         let v = crypt(b"refresh", true)?;
         assert_ne!(v, b"refresh");

@@ -95,6 +95,9 @@ impl Engine {
                 }
                 let mut next: Config = serde_json::from_value(value)?;
                 next.letter = next.letter.to_ascii_uppercase();
+                for grant in &mut next.access {
+                    grant.sid = security::resolve_account(&grant.sid)?;
+                }
                 next.revision += 1;
                 next.validate()?;
                 security::descriptor(&self.owner, &next.access)?;

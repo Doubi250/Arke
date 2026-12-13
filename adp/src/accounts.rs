@@ -220,15 +220,21 @@ impl Engine {
                 );
                 self.physical_parent(&dir.path, &dir_target)?;
             }
+            let tx = self.db.lock();
+            let progress = tx.unchecked_transaction()?;
+            for (n, target) in &jobs {
+                progress.execute(
+                    "INSERT OR REPLACE INTO evacuate VALUES(?,?,?,0)",
+                    params![alias, n.id, target],
+                )?;
+            }
+            progress.commit()?;
+            drop(tx);
             for (n, target) in jobs {
                 ensure!(
                     !cancel.load(Ordering::Relaxed),
                     "stopped; originals retained"
                 );
-                self.db.lock().execute(
-                    "INSERT OR REPLACE INTO evacuate VALUES(?,?,?,0)",
-                    params![alias, n.id, target],
-                )?;
                 self.migrate(&n.id, &target, false)?;
                 self.process(&n.id)?;
                 let result = self.get(&n.id)?;

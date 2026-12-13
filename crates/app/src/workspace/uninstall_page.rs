@@ -160,7 +160,8 @@ impl SettingsPanel {
                     )
             })
             .collect::<Vec<_>>();
-        let has_service = steps.contains(&Step::RemoveService);
+        let drive_pool = steps.contains(&Step::DrivePool);
+        let has_service = steps.contains(&Step::RemoveService) || drive_pool;
         let keep = ask.keep_settings;
         let dialog = Dialog::new(
             "uninstall-dialog",
@@ -177,7 +178,7 @@ impl SettingsPanel {
             this.cancel_uninstall(&CancelUninstall, window, cx);
         }))
         .child(div().flex().flex_col().gap(theme::s_6()).children(items))
-        .child(
+        .when(!drive_pool,|dialog|dialog.child(
             div()
                 .pt(theme::s_4())
                 .flex()
@@ -198,7 +199,7 @@ impl SettingsPanel {
                     theme::type_caption(div().pl(theme::icon() + theme::s_8()))
                         .child(t!("uninstall.keep_desc").into_owned()),
                 ),
-        )
+        ))
         .child(
             theme::type_detail(div())
                 .when(has_service, |d| {

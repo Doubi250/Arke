@@ -140,7 +140,7 @@ impl Config {
             "unknown cleanup policy"
         );
         for (i, grant) in self.access.iter().enumerate() {
-            crate::security::user_sid(&grant.sid)?;
+            crate::security::grant_sid(&grant.sid)?;
             ensure!(
                 !self.access[..i].iter().any(|g| g.sid == grant.sid),
                 "duplicate Windows account"

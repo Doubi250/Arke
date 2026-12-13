@@ -1,6 +1,6 @@
 //! Arke Drive Pool user CLI.
 use adp::{api, engine::Engine, google::Google, ipc::call, model::*, provider::Lab, security};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::{
@@ -28,6 +28,22 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Cmd {
+    /// Start the installed package's uninstaller and release the executable.
+    Uninstall {
+        #[arg(long)]
+        wait_pid: u32,
+    },
+    /// Clone and verify a stopped desktop profile, then park its old config.
+    PrepareService {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        drive: Option<char>,
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        #[arg(long)]
+        lab: bool,
+    },
     /// Create the local profile. No Google data is accessed.
     Init {
         #[arg(long, default_value = "G")]
@@ -175,7 +191,7 @@ enum Client {
 enum AccountCommand {
     Add {
         #[arg(long)]
-        alias: String,
+        alias: Option<String>,
         #[arg(long)]
         primary: bool,
         #[arg(long)]
@@ -409,6 +425,25 @@ fn run(cmd: Cmd) -> Result<Value> {
     let file = |method: &str, path: String| rpc(method, json!({"path":path}));
     let named = |method: &str, alias: String| rpc(method, json!({"alias":alias}));
     match cmd {
+        Cmd::Uninstall { wait_pid } => {
+            let script = std::env::current_exe()?.with_file_name("Uninstall.ps1");
+            ensure!(script.is_file(), "Missing package uninstaller");
+            Command::new("pwsh.exe")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-File"])
+                .arg(script)
+                .arg("-WaitPid")
+                .arg(wait_pid.to_string())
+                .current_dir(std::env::temp_dir())
+                .creation_flags(0x0800_0000)
+                .spawn()?;
+            Ok(json!({"started":true}))
+        }
+        Cmd::PrepareService {
+            from,
+            drive,
+            cache,
+            lab,
+        } => adp::migration::prepare(&home, &from, drive, cache, lab),
         Cmd::Init {
             drive,
             cache,
@@ -488,7 +523,9 @@ fn run(cmd: Cmd) -> Result<Value> {
                 primary,
                 no_browser,
             } => {
-                adp::index::check_alias(&alias)?;
+                if let Some(key) = &alias {
+                    adp::index::check_alias(key)?;
+                }
                 ensure!(!api::config(&home)?.demo, "lab credentials are simulated");
                 let service = home.join("service.json").exists();
                 let from = if service {
@@ -510,6 +547,14 @@ fn run(cmd: Cmd) -> Result<Value> {
                     }
                     Ok(())
                 })?;
+                let alias = if let Some(key) = alias {
+                    key
+                } else {
+                    rpc("account.key", json!({"sub":sub}))?["alias"]
+                        .as_str()
+                        .context("missing account key")?
+                        .to_owned()
+                };
                 let args = json!({"alias":alias,"primary":primary,"sub":sub});
                 rpc("account.check", args.clone())?;
                 if service {

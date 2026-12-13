@@ -17,6 +17,7 @@ pub struct Handle {
     cleaned: std::sync::atomic::AtomicBool,
     dirs: DirBuffer,
     last_read: std::sync::atomic::AtomicU64,
+    reads: crate::cache::OpenReads,
 }
 fn status(e: anyhow::Error) -> FspError {
     if let Ok(io) = e.downcast::<std::io::Error>() {
@@ -72,6 +73,7 @@ impl Volume {
             cleaned: false.into(),
             last_read: std::sync::atomic::AtomicU64::new(0),
             dirs: DirBuffer::new(),
+            reads: Default::default(),
         }
     }
     fn sd(&self, out: Option<&mut [c_void]>) -> Result<u64> {
@@ -235,7 +237,10 @@ impl FileSystemContext for Volume {
         Ok(h.dirs.read(marker, buf))
     }
     fn read(&self, h: &Handle, buf: &mut [u8], offset: u64) -> Result<u32> {
-        let count = self.engine.read(&h.id, offset, buf).map_err(status)?;
+        let count = self
+            .engine
+            .read_open(&h.id, offset, buf, &h.reads)
+            .map_err(status)?;
         if count == 0 && !buf.is_empty() {
             return Err(FspError::NTSTATUS(0xc0000011u32 as i32));
         }
@@ -301,13 +306,15 @@ impl FileSystemContext for Volume {
         allocation: bool,
         out: &mut FileInfo,
     ) -> Result<()> {
-        let n = self.stat(h)?;
-        if !allocation || value < n.size {
-            *out = info(&self.engine.resize_open(&h.id, value).map_err(status)?);
-        } else {
-            *out = info(&n);
-            out.allocation_size = value.next_multiple_of(4096);
+        if allocation {
+            let n = self.stat(h)?;
+            if value >= n.size {
+                *out = info(&n);
+                out.allocation_size = value.next_multiple_of(4096);
+                return Ok(());
+            }
         }
+        *out = info(&self.engine.resize_open(&h.id, value).map_err(status)?);
         Ok(())
     }
     fn set_basic_info(
@@ -384,7 +391,7 @@ pub fn mount(engine: Arc<Engine>) -> anyhow::Result<FileSystemHost<Volume>> {
         .unicode_on_disk(true)
         .case_preserved_names(true)
         .case_sensitive_search(false)
-        .flush_and_purge_on_cleanup(true)
+        .flush_and_purge_on_cleanup(!config.demo || std::env::var_os("ADP_LAB_STANDBY").is_none())
         .post_cleanup_when_modified_only(false)
         .persistent_acls(true)
         .pass_query_directory_pattern(false);

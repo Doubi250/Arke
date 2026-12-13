@@ -341,8 +341,22 @@ impl Sidebar {
         let children = self.tree.children(path).cloned();
         // No chevron when the node was listed with no children, or a background check found no subfolders,
         // so users do not expand a folder only to find it empty.
-        let leaf =
-            matches!(&children, Some(Some(list)) if list.is_empty()) || self.tree.is_leaf(path);
+        let pool = !favorite
+            && depth == 0
+            && path.parent().is_none()
+            && crate::adp::contains(path)
+            && [
+                "show_starred",
+                "show_recent",
+                "show_offline",
+                "show_transfers",
+                "show_trash",
+            ]
+            .iter()
+            .any(|key| crate::adp::shortcut(key));
+        let leaf = !pool
+            && (matches!(&children, Some(Some(list)) if list.is_empty())
+                || self.tree.is_leaf(path));
         // An expanded folder can draw hundreds of rows on every frame: the row's handlers share
         // one copy of its path, and copy it again only when they fire.
         let shared: Rc<Path> = Rc::from(path);
@@ -523,6 +537,9 @@ impl Sidebar {
             return;
         }
         let start = out.len();
+        if pool {
+            Self::pool_shortcuts(out, cx);
+        }
         match children {
             Some(Some(list)) => {
                 for child in list.iter() {
@@ -624,12 +641,6 @@ impl Sidebar {
         self.here_row.set(None);
         for place in places.iter().filter(|p| in_this_pc(p.kind, mapped)) {
             self.render_device(place, current, items, cx);
-            if matches!(place.kind, PlaceKind::Cloud)
-                && place.path.parent().is_none()
-                && crate::adp::contains(&place.path)
-            {
-                Self::pool_shortcuts(items, cx);
-            }
         }
         // The tree just opened to the current folder: scroll its row into view if needed.
         if self.reveal.replace(false)
@@ -744,52 +755,49 @@ impl Sidebar {
     fn pool_shortcuts(items: &mut Vec<AnyElement>, cx: &Context<Self>) {
         use crate::adp::panel::View;
         use crate::components::{Button, ButtonVariant};
-        for (id, label, icon, action) in [
+        for (key, label, icon, action) in [
             (
-                "pool-manage",
-                t!("adp.manage"),
-                Icon::Settings,
-                SidebarEvent::Pool(View::Accounts),
-            ),
-            (
-                "pool-starred",
+                "show_starred",
                 t!("adp.starred"),
-                Icon::Cloud,
+                Icon::Pin,
                 SidebarEvent::PoolSearch("starred:"),
             ),
             (
-                "pool-recent",
+                "show_recent",
                 t!("adp.recent"),
                 Icon::History,
                 SidebarEvent::PoolSearch("recent:"),
             ),
             (
-                "pool-offline",
+                "show_offline",
                 t!("adp.pinned"),
                 Icon::CloudPinned,
                 SidebarEvent::PoolSearch("offline:"),
             ),
             (
-                "pool-work",
+                "show_transfers",
                 t!("adp.transfers"),
                 Icon::CloudSyncing,
                 SidebarEvent::Pool(View::Transfers),
             ),
             (
-                "pool-errors",
-                t!("adp.conflicts"),
-                Icon::CloudError,
-                SidebarEvent::PoolSearch("conflict:"),
-            ),
-            (
-                "pool-trash",
+                "show_trash",
                 t!("adp.trash"),
                 Icon::Trash,
                 SidebarEvent::Pool(View::Trash),
             ),
         ] {
-            let button = Button::new(id, label.into_owned())
-                .selector(id)
+            if !crate::adp::shortcut(key) {
+                continue;
+            }
+            let conflicts = crate::adp::conflicts();
+            let label = if key == "show_transfers" && conflicts != 0 {
+                format!("{label}  ({conflicts})")
+            } else {
+                label.into_owned()
+            };
+            let button = Button::new(key, label)
+                .selector(key)
                 .variant(ButtonVariant::Subtle)
                 .icon(icon)
                 .key_stop()
@@ -797,15 +805,16 @@ impl Sidebar {
                     SidebarEvent::Pool(v) => cx.emit(SidebarEvent::Pool(*v)),
                     SidebarEvent::PoolSearch(q) => cx.emit(SidebarEvent::PoolSearch(q)),
                     _ => unreachable!("pool shortcut dispatch"),
-                }));
-            items.push(
-                div()
-                    .flex_none()
-                    .pl(theme::s_20())
-                    .overflow_hidden()
-                    .child(button)
-                    .into_any_element(),
-            );
+                }))
+                .into_div()
+                .w_full()
+                .h(theme::h_row_side())
+                .pl(tree_indent() + theme::s_20() + theme::s_8())
+                .gap(theme::s_8())
+                .justify_start()
+                .rounded(theme::r_8())
+                .overflow_hidden();
+            items.push(button.into_any_element());
         }
     }
     fn render_device(
@@ -822,7 +831,10 @@ impl Sidebar {
             PlaceKind::Folder(kf) => (known_icon(kf), None),
             PlaceKind::Wsl => (Icon::Terminal, None),
             PlaceKind::Phone => (Icon::Phone, None),
-            PlaceKind::Cloud => (Icon::Cloud, crate::adp::free_space(&place.path)),
+            PlaceKind::Cloud => (
+                crate::adp::icon(&place.path),
+                crate::adp::free_space(&place.path),
+            ),
         };
         // Drives get free space on the right and a thin usage bar under the label.
         let space = space.filter(|&(_, total)| total > 0).map(|(free, total)| {

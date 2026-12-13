@@ -147,6 +147,7 @@ impl Engine {
         result
     }
     pub fn flush_windows(&self, id: &str) -> Result<()> {
+        let _stat = self.metrics.flush(0);
         self.flush(id)?;
         if self.config().write_mode == "local" {
             return Ok(());
@@ -480,6 +481,7 @@ impl Engine {
         })
     }
     fn push(&self, n: &Node) -> Result<()> {
+        let _stat = self.metrics.upload(n.size);
         let ticket: Option<String> = self
             .db
             .lock()

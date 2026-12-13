@@ -165,7 +165,12 @@ try {
     $arke = Join-Path (Split-Path $adp) 'arke.exe'
     if (Test-Path -LiteralPath $arke) {
         $report = & $arke --drive-pool 'account:B ext:bin' | ConvertFrom-Json
-        Assert-Pool ($LASTEXITCODE -eq 0 -and $report.drive -eq $Drive -and $report.places.Count -eq 3) 'Arke did not discover the volume and accounts'
+        Assert-Pool ($LASTEXITCODE -eq 0 -and $report.drive -eq $Drive -and $report.places.Count -eq 1 -and $report.labels[0] -eq "Google Drive (${Drive}:)") 'Expected a single Google Drive by default'
+        Assert-Pool ($report.hits[0].account -eq 'B') 'Missing search account label'
+        $null=Invoke-Pool call settings.apply '{"patch":{"show_accounts":true}}'
+        $separate = & $arke --drive-pool | ConvertFrom-Json
+        Assert-Pool ($separate.places.Count -eq 3) 'Arke did not expose the account views on request'
+        $null=Invoke-Pool call settings.apply '{"patch":{"show_accounts":false}}'
         Assert-Pool ($report.hits.Count -eq 1 -and $report.hits[0].path -eq $big -and $report.hits[0].attributes -ne 0) 'Arke lost the provider hit or recalled its data'
         Write-Host 'PASS Arke provider discovery, sidebar places and online-only search'
     }

@@ -314,7 +314,7 @@ fn matches(rows: &[Row], query: &str, english: &dyn Fn(&str) -> Vec<String>) -> 
         for word in row.keywords {
             all.push('\n');
             // A locale key: its words in the UI language, and in English (#1118).
-            if word.starts_with("settings.") {
+            if word.starts_with("settings.") || word.starts_with("adp.") {
                 all.push_str(&rust_i18n::t!(*word).to_lowercase());
                 all.push('\n');
                 all.push_str(&rust_i18n::t!(*word, locale = "en").to_lowercase());
@@ -651,6 +651,7 @@ impl SettingsPanel {
             return;
         };
         self.category = hit.page;
+        self.watch_index(cx);
         self.dropdown = None;
         crate::components::Switch::settle();
         self.scroll.set_offset(point(px(0.), px(0.)));

@@ -253,6 +253,63 @@ fn the_wheel_over_dimmed_settings_scrolls_the_page(cx: &mut TestAppContext) {
         page(cx)
     );
 }
+#[gpui::test]
+fn cloud_is_native_even_unmounted_and_keeps_each_control(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![]);
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::new(FakeShell::default()), r"C:\o");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\o"));
+    cx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(840.)));
+    cx.dispatch_action(crate::workspace::OpenCloudSettings);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pool-mount").is_some());
+    let panel = ws.update(cx, |ws, _| ws.settings_panel_for_test().unwrap());
+    let data = serde_json::json!({
+        "pool":"aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb","service":true,"mounted":false,"pending":0,"conflicts":0,
+        "accounts":[{"alias":"A","display_alias":"Photos","primary":true,"capacity":4096,"used":100,"status":"ready","full_scope":true},
+                    {"alias":"B","display_alias":"Docs","status":"readonly","full_scope":false}],
+        "settings":{"revision":1,"letter":"G","volume_name":"Google Drive","mount_type":"disk","auto_mount":true,
+            "show_accounts":false,"write_mode":"local","placement":"primary","cleanup":"lru","access":[]}
+    });
+    panel.update(cx, |p, cx| p.apply_drive_snapshot(data, cx));
+    cx.run_until_parked();
+    for key in [
+        "pool-mount",
+        "pool-name-apply",
+        "pool-letter",
+        "mount_type",
+        "icon",
+        "auto_mount",
+        "show_accounts",
+        "show_starred",
+        "show_recent",
+        "show_offline",
+        "show_transfers",
+        "show_trash",
+        "pool-active",
+        "pool-policy",
+        "pool-alias",
+        "pool-unit",
+        "pool-auth",
+        "pool-remove",
+        "placement",
+        "write_mode",
+        "pool-cache-clean",
+        "pool-cache-apply",
+        "cleanup",
+        "pool-grant",
+    ] {
+        assert!(cx.debug_bounds(key).is_some(), "missing native row {key}");
+    }
+    assert!(cx.debug_bounds("settings-reset-page").is_none());
+    settings_category(cx, &t!("settings.page_general"));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pool-open").is_none());
+    settings_category(cx, &t!("adp.page"));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pool-mount").is_some());
+}
 
 /// Settings › Search: a service installed by another version of Arke offers Update next to
 /// Remove, and says why; an up-to-date one shows only Remove.

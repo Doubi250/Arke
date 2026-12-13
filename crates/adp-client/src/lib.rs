@@ -145,7 +145,7 @@ pub fn call(
         if unsafe {
             windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId(
                 file.as_raw_handle(),
-                &mut pid,
+                &raw mut pid,
             )
         } == 0
             || u64::from(pid) != expected

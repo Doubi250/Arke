@@ -54,6 +54,15 @@ impl Engine {
         let c = self.db.lock();
         let accounts = db::accounts(&c)?;
         let rows: Vec<Value> = accounts.iter().map(identity).collect();
+        let mut evacuation = json!({});
+        let mut progress = c.prepare_cached(
+            "SELECT account, sum(completed), count(*) FROM evacuate GROUP BY account",
+        )?;
+        let mut tasks = progress.query([])?;
+        while let Some(row) = tasks.next()? {
+            evacuation[row.get::<_, String>(0)?] =
+                json!({"done":row.get::<_,i64>(1)?,"total":row.get::<_,i64>(2)?});
+        }
         let pending:i64=c.query_row("SELECT count(*) FROM nodes INDEXED BY outstanding WHERE state NOT IN ('clean','trashed','removed','replaced')",[],|r|r.get(0))?;
         let conflicts: i64 = c.query_row(
             "SELECT count(*) FROM nodes WHERE state='conflict'",
@@ -64,7 +73,7 @@ impl Engine {
         Ok(
             json!({"volume":format!("{}:\\",self.config().letter),"pool":self.config().pool,"demo":self.config().demo,"online":self.online(),
             "mounted":self.mounted(),"mount_error":self.mount_error(),"service":self.service,"settings": &*self.config(),
-            "accounts":rows,"files":count,"pending":pending,"conflicts":conflicts,
+            "owner":self.owner,"evacuate":evacuation,"accounts":rows,"files":count,"pending":pending,"conflicts":conflicts,
             "capacity":accounts.iter().map(|a|a.capacity).sum::<u64>(),
             "available":accounts.iter().filter(|a|a.eligible()).map(Account::available).sum::<u64>(),
             "largest":accounts.iter().filter(|a|a.eligible()).map(Account::available).max().unwrap_or(0)}),
@@ -259,6 +268,7 @@ impl Engine {
             "mount.start" | "mount.stop" | "mount.remount" | "settings.preview"
             | "settings.apply" => self.mount_control(method, args),
             "doctor" => self.doctor(),
+            "metrics.snapshot" => Ok(self.metrics.snapshot()),
             "cache.stats" => self.cache_stats(),
             "cache.clean" => self.clean_cache(),
             "cache.relocate" => {
@@ -297,6 +307,7 @@ impl Engine {
             }
             "account.removePlan" => self.remove_plan(alias()?),
             "account.remove" => self.remove_member(alias()?, args, cancel),
+            "account.key" => Ok(json!({"alias":self.member_key(string(args,"sub")?)?})),
             "account.check" => {
                 self.check_member(alias()?, string(args, "sub")?)?;
                 Ok(ok)
@@ -340,6 +351,33 @@ impl Engine {
             "directory.bind" => {
                 self.bind_folder(string(args, "path")?, alias()?)?;
                 Ok(ok)
+            }
+            "directory.entries" => {
+                let path = self.config().path(string(args, "path")?)?;
+                let c = self.db.lock();
+                let mut query = c.prepare_cached(
+                    "SELECT name,json_extract(data,'$.path'),account,state,dir,remote!=''
+                     FROM nodes WHERE parent=? AND deleted=0 AND name>? AND (dir=0 OR state!='clean')
+                     ORDER BY name LIMIT 4096",
+                )?;
+                let mut rows = query.query([
+                    lower(&path),
+                    args["after"].as_str().unwrap_or("").to_owned(),
+                ])?;
+                let mut entries = Vec::new();
+                let mut last = String::new();
+                while let Some(row) = rows.next()? {
+                    last = row.get(0)?;
+                    let key: String = row.get(1)?;
+                    entries.push(json!({
+                        "name":key.rsplit('/').next(),
+                        "account":row.get::<_,String>(2)?,
+                        "state":row.get::<_,String>(3)?,
+                        "directory":row.get::<_,bool>(4)?,
+                        "remote":row.get::<_,bool>(5)?
+                    }));
+                }
+                Ok(json!({"next":(entries.len()==4096).then_some(last),"items":entries}))
             }
             "directory.states" => {
                 let path = self.config().path(string(args, "path")?)?;

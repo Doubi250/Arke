@@ -44,6 +44,7 @@ mod about;
 mod appearance;
 mod arrangement;
 mod backup;
+mod cloud;
 mod context_menu;
 mod exclude_box;
 mod files;
@@ -77,6 +78,7 @@ actions!(
     workspace,
     [
         OpenSettings,
+        OpenCloudSettings,
         CloseSettings,
         DropdownUp,
         DropdownDown,
@@ -171,6 +173,7 @@ pub(crate) struct SettingsPanel {
     fonts: Rc<Vec<SharedString>>,
     /// Selected category index.
     category: usize,
+    drive: cloud::State,
     /// Redraws the Search page now and then while it is open, so the index status follows the
     /// index (`search_page::index_status`). Dropped when another category is shown.
     index_watch: Option<gpui::Task<()>>,
@@ -407,6 +410,20 @@ impl super::sidebar::Sidebar {
 }
 
 impl Workspace {
+    pub(super) fn open_cloud_settings(
+        &mut self,
+        _: &OpenCloudSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings(&OpenSettings, window, cx);
+        if let Some(page) = &self.pages.settings {
+            page.panel.update(cx, |panel, cx| {
+                panel.show_category(registry::PageId::Cloud.ix(), cx);
+            });
+        }
+    }
+
     pub(super) fn open_settings(
         &mut self,
         _: &OpenSettings,
@@ -764,6 +781,7 @@ impl SettingsPanel {
             image_input,
             fonts: Rc::default(),
             category: 0,
+            drive: cloud::State::new(cx),
             index_watch: None,
             hot_shown: RefCell::default(),
             exclude_box: exclude_box::ExcludeBox::new(window, cx),
@@ -973,6 +991,7 @@ impl SettingsPanel {
     /// [`search_page::INDEX_STATUS_REFRESH`]: the busiest folders change without the index
     /// announcing it. Nothing runs on any other page, and the task ends with the panel.
     fn watch_index(&mut self, cx: &mut Context<Self>) {
+        self.watch_cloud(cx);
         let on_search = PAGES[self.category.min(PAGES.len() - 1)].id == registry::PageId::Search;
         if !on_search {
             self.index_watch = None;

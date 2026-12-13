@@ -14,8 +14,8 @@ use rust_i18n::t;
 
 use super::rows::{group_with, needs};
 use super::{
-    Page, SettingsPanel, about, appearance, arrangement, context_menu, files, general, reset,
-    search, search_page, shortcuts, sorting, startup, tabs_sidebar,
+    Page, SettingsPanel, about, appearance, arrangement, cloud, context_menu, files, general,
+    reset, search, search_page, shortcuts, sorting, startup, tabs_sidebar,
 };
 use crate::assets::Icon;
 use crate::settings::Settings;
@@ -37,6 +37,7 @@ pub(super) enum PageId {
     ContextMenu,
     Shortcuts,
     Integration,
+    Cloud,
     About,
 }
 
@@ -56,7 +57,7 @@ pub(super) struct PageDef {
 
 /// The categories, in the order the list shows them; a line goes before the last one, which is
 /// about Arke rather than a setting.
-pub(super) const PAGES: [PageDef; 11] = [
+pub(super) const PAGES: [PageDef; 12] = [
     PageDef {
         id: PageId::General,
         title: "settings.page_general",
@@ -108,6 +109,11 @@ pub(super) const PAGES: [PageDef; 11] = [
         icon: Icon::WindowStart,
     },
     PageDef {
+        id: PageId::Cloud,
+        title: "adp.page",
+        icon: Icon::Cloud,
+    },
+    PageDef {
         id: PageId::About,
         title: "settings.about",
         icon: Icon::Info,
@@ -142,6 +148,12 @@ pub(super) enum GroupId {
     IntegrationNote,
     WindowsShell,
     Programs,
+    CloudOverview,
+    CloudNavigation,
+    CloudAccounts,
+    CloudPlacement,
+    CloudStorage,
+    CloudAccess,
     AboutHead,
     AboutRows,
     AboutAdvanced,
@@ -313,6 +325,12 @@ pub(super) static GROUPS: &[GroupDef] = &[
         PageId::Integration,
         Some("settings.group_programs"),
     ),
+    GroupDef::boxed(G::CloudOverview, P::Cloud, Some("adp.overview")),
+    GroupDef::boxed(G::CloudNavigation, P::Cloud, Some("adp.navigation")),
+    GroupDef::boxed(G::CloudAccounts, P::Cloud, Some("adp.accounts")),
+    GroupDef::boxed(G::CloudPlacement, P::Cloud, Some("adp.sync_group")),
+    GroupDef::boxed(G::CloudStorage, P::Cloud, Some("adp.storage")),
+    GroupDef::boxed(G::CloudAccess, P::Cloud, Some("adp.access")),
     GroupDef::bare(GroupId::AboutHead, PageId::About),
     GroupDef::boxed(GroupId::AboutRows, PageId::About, None),
     GroupDef::boxed(
@@ -508,15 +526,6 @@ pub(super) static ROWS: &[Row] = &[
         &general::language_options(),
         &s.language
     ))),
-    Row::new(
-        (P::General, G::GeneralTop, 20),
-        "drive-pool",
-        "adp.manage",
-        general::drive_pool,
-    )
-    .windows()
-    .when(|_| crate::adp::mounted())
-    .words(&["Google Drive", "Arke Drive Pool"]),
     Row::new(
         (P::General, G::Startup, 10),
         "autostart",
@@ -1233,6 +1242,213 @@ pub(super) static ROWS: &[Row] = &[
         files::external_copy,
     )
     .holds(plain!(external_copy, |s| command_words(&s.external_copy))),
+    // Service settings have their own revision. Arke's global reset must leave accounts and files alone.
+    Row::new(
+        (P::Cloud, G::CloudOverview, 10),
+        "cloud-status",
+        "adp.status",
+        cloud::status,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudOverview, 20),
+        "cloud-volume-name",
+        "adp.volume_name",
+        cloud::volume_name,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudOverview, 30),
+        "cloud-letter",
+        "adp.letter",
+        cloud::letter,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudOverview, 40),
+        "cloud-mount-type",
+        "adp.mount_type",
+        cloud::mount_type,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudOverview, 50),
+        "cloud-icon",
+        "adp.icon",
+        cloud::icon,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudOverview, 60),
+        "cloud-auto-mount",
+        "adp.auto_mount",
+        cloud::auto_mount,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudNavigation, 10),
+        "cloud-show-accounts",
+        "adp.show_accounts",
+        cloud::show_accounts,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudNavigation, 20),
+        "cloud-starred",
+        "adp.starred",
+        cloud::starred,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudNavigation, 30),
+        "cloud-recent",
+        "adp.recent",
+        cloud::recent,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudNavigation, 40),
+        "cloud-pinned",
+        "adp.pinned",
+        cloud::pinned,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudNavigation, 50),
+        "cloud-transfers",
+        "adp.transfers",
+        cloud::transfers,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudNavigation, 60),
+        "cloud-trash",
+        "adp.trash",
+        cloud::trash,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudAccounts, 10),
+        "cloud-members",
+        "adp.members",
+        cloud::members,
+    )
+    .windows()
+    .words(&[
+        "google drive",
+        "adp.page",
+        "adp.accounts",
+        "adp.reauth",
+        "oauth",
+    ]),
+    Row::new(
+        (P::Cloud, G::CloudAccounts, 20),
+        "cloud-add",
+        "adp.add",
+        cloud::add,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudAccounts, 30),
+        "cloud-alias",
+        "adp.alias",
+        cloud::alias,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudAccounts, 40),
+        "cloud-reserve",
+        "adp.reserve",
+        cloud::reserve,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudAccounts, 50),
+        "cloud-remove",
+        "adp.remove",
+        cloud::remove,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudPlacement, 10),
+        "cloud-placement",
+        "adp.placement",
+        cloud::placement,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudPlacement, 20),
+        "cloud-write-mode",
+        "adp.write_mode",
+        cloud::write_mode,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudStorage, 10),
+        "cloud-usage",
+        "adp.usage",
+        cloud::usage,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudStorage, 20),
+        "cloud-cache-path",
+        "adp.cache_path",
+        cloud::cache_path,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudStorage, 30),
+        "cloud-cache-limit",
+        "adp.cache_limit",
+        cloud::cache_limit,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudStorage, 40),
+        "cloud-cleanup",
+        "adp.cleanup",
+        cloud::cleanup,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudAccess, 10),
+        "cloud-grants",
+        "adp.grants",
+        cloud::grants,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudAccess, 20),
+        "cloud-grant",
+        "adp.grant",
+        cloud::grant,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
     // About and updates.
     Row::new(
         (P::About, G::AboutHead, 10),

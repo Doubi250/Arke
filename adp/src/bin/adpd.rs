@@ -52,7 +52,7 @@ fn maintenance(pool: Arc<Engine>) {
             last.clear();
         }
         tick = t;
-        if t > sweep {
+        if t > sweep && pool.config().cleanup != "manual" {
             if let Err(e) = pool.evict(0).and_then(|_| pool.trim_thumbnails()) {
                 eprintln!("cache: {e:#}")
             }

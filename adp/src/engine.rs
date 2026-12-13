@@ -21,6 +21,7 @@ pub struct Engine {
     pub service: bool,
     pub storage: parking_lot::RwLock<()>,
     pub home: PathBuf,
+    pub(crate) metrics: crate::metrics::Metrics,
     pub db: Mutex<Connection>,
     pub(crate) names: Mutex<crate::search::Names>,
     pub drive: Arc<dyn Drive>,
@@ -30,6 +31,7 @@ pub struct Engine {
     pub stop: AtomicBool,
     pub last_view: AtomicI64,
     pub(crate) handles: Mutex<HashMap<String, u32>>,
+    space_budget: Mutex<Option<(std::time::Instant, PathBuf, u64, u64)>>,
     staged: Mutex<HashMap<String, (Arc<File>, u64)>>,
     pub(crate) active: Mutex<HashSet<String>>,
     pub(crate) synchronizing: Mutex<HashSet<String>>,
@@ -73,6 +75,7 @@ impl Engine {
             channel: Default::default(),
             cfg: parking_lot::RwLock::new(Arc::new(cfg)),
             home: home.to_owned(),
+            metrics: Default::default(),
             db: Mutex::new(c),
             names: Mutex::default(),
             drive,
@@ -82,6 +85,7 @@ impl Engine {
             stop: AtomicBool::new(false),
             last_view: AtomicI64::new(0),
             handles: Mutex::default(),
+            space_budget: Mutex::default(),
             staged: Mutex::default(),
             active: Mutex::default(),
             synchronizing: Mutex::default(),
@@ -152,14 +156,39 @@ impl Engine {
         if additional == 0 {
             return Ok(());
         }
-        let required = self.config().min_free.saturating_add(additional);
-        let free = fs2::available_space(&self.config().cache)?;
+        let _stat = self.metrics.space(additional);
+        // NTFS free-space queries can serialize behind paging I/O. Spend a small
+        // budget across writers, invalidated on volume or reserve changes. Close
+        // to the safety limit every extension still checks the live volume.
+        const WINDOW: u64 = 64 * 1024 * 1024;
+        let cfg = self.config();
+        let mut budget = self.space_budget.lock();
+        if let Some((time, path, reserve, bytes)) = budget.as_mut()
+            && time.elapsed() < std::time::Duration::from_millis(150)
+            && *path == cfg.cache
+            && *reserve == cfg.min_free
+            && *bytes >= additional
+        {
+            *bytes -= additional;
+            return Ok(());
+        }
+        *budget = None;
+        let required = cfg.min_free.saturating_add(additional);
+        let free = fs2::available_space(&cfg.cache)?;
         if free < required {
+            drop(budget);
             self.evict(required - free)?;
             ensure!(
-                fs2::available_space(&self.config().cache)? >= required,
+                fs2::available_space(&cfg.cache)? >= required,
                 std::io::Error::from_raw_os_error(112)
             );
+        } else if free - required >= 2 * WINDOW {
+            *budget = Some((
+                std::time::Instant::now(),
+                cfg.cache.clone(),
+                cfg.min_free,
+                WINDOW,
+            ));
         }
         Ok(())
     }
@@ -183,6 +212,7 @@ impl Engine {
         Ok(n)
     }
     pub fn get(&self, id: &str) -> Result<Node> {
+        let _stat = self.metrics.node(0);
         let mut n = db::node(&self.db.lock(), id)?;
         if let Some((_, size)) = self.staged.lock().get(id) {
             n.size = *size
@@ -190,6 +220,7 @@ impl Engine {
         Ok(n)
     }
     pub fn list(&self, path: &str) -> Result<Vec<Node>> {
+        let _stat = self.metrics.listing(0);
         self.last_view.store(now(), Ordering::Relaxed);
         let c = self.db.lock();
         let n = db::resolve(&c, &self.config().path(path)?)?;
@@ -456,6 +487,7 @@ impl Engine {
         constrained: bool,
     ) -> Result<(usize, Node)> {
         use std::os::windows::fs::FileExt;
+        let _stat = self.metrics.write(bytes.len() as u64);
         let _guard = self.writes[bucket(id)].lock();
         let mut n = self.get(id)?;
         if append {
@@ -475,6 +507,10 @@ impl Engine {
             .context("write beyond volume limit")?;
         self.space(end.saturating_sub(n.size))?;
         let f = self.stage_open(&n, false)?;
+        let _timer = self.metrics.stage_write(count as u64);
+        if (bytes.as_ptr() as usize | count | offset as usize) & 4095 == 0 {
+            let _span = self.metrics.aligned(count as u64);
+        }
         let wrote = f.seek_write(&bytes[..count], offset)?;
         ensure!(wrote != 0, io(ErrorKind::WriteZero));
         n.size = n.size.max(offset + wrote as u64);
@@ -483,6 +519,7 @@ impl Engine {
         Ok((wrote, n))
     }
     pub fn resize_open(&self, id: &str, size: u64) -> Result<Node> {
+        let _stat = self.metrics.resize(0);
         let _guard = self.writes[bucket(id)].lock();
         let mut n = self.get(id)?;
         self.space(size.saturating_sub(n.size))?;
@@ -496,7 +533,9 @@ impl Engine {
     fn commit_staged(&self, id: &str) -> Result<()> {
         let staged = self.staged.lock().get(id).cloned();
         if let Some((f, size)) = staged {
+            let timer = self.metrics.stage_flush(size);
             f.sync_data()?;
+            drop(timer);
             self.finish_write(id, size)?;
         }
         self.staged.lock().remove(id);
@@ -586,13 +625,32 @@ impl Engine {
         Ok(())
     }
     pub fn read(&self, id: &str, offset: u64, out: &mut [u8]) -> Result<usize> {
-        let count = self.read_content(id, offset, out)?;
+        self.read_open(id, offset, out, &crate::cache::OpenReads::default())
+    }
+    pub(crate) fn read_open(
+        &self,
+        id: &str,
+        offset: u64,
+        out: &mut [u8],
+        reads: &crate::cache::OpenReads,
+    ) -> Result<usize> {
+        let _stat = self.metrics.read(out.len() as u64);
+        let count = self.read_from(id, offset, out, reads)?;
         if offset == 0 && count != 0 {
             self.note_read(id)?;
         }
         Ok(count)
     }
     pub(crate) fn read_content(&self, id: &str, offset: u64, out: &mut [u8]) -> Result<usize> {
+        self.read_from(id, offset, out, &crate::cache::OpenReads::default())
+    }
+    fn read_from(
+        &self,
+        id: &str,
+        offset: u64,
+        out: &mut [u8],
+        reads: &crate::cache::OpenReads,
+    ) -> Result<usize> {
         let n = self.get(id)?;
         ensure!(n.state != "removed", io(ErrorKind::NotFound));
         ensure!(!n.dir, io(ErrorKind::IsADirectory));
@@ -611,11 +669,8 @@ impl Engine {
         if matches!(
             n.state.as_str(),
             "dirty" | "uploading" | "conflict" | "retry" | "blocked" | "replaced"
-        ) && self.dirty(id).is_file()
+        ) && reads.staged(&n, &self.dirty(id), offset, &mut out[..size])?
         {
-            let mut f = File::open(self.dirty(id))?;
-            f.seek(SeekFrom::Start(offset))?;
-            f.read_exact(&mut out[..size])?;
             return Ok(size);
         }
         if n.remote.is_empty()
@@ -630,7 +685,7 @@ impl Engine {
             file.read_exact(&mut out[..size])?;
             return Ok(size);
         }
-        self.read_cached(&n, offset, &mut out[..size])?;
+        self.read_blocks(&n, offset, &mut out[..size], reads)?;
         Ok(size)
     }
     pub fn copy_content(&self, n: &Node, out: &mut File) -> Result<()> {

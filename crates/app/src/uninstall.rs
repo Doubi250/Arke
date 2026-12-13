@@ -256,6 +256,7 @@ pub(crate) enum Shortcut {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     QuitArke,
+    DrivePool,
     RemoveService,
     /// Hand folders back to File Explorer; with kept settings, also turn the setting off in this
     /// file.
@@ -283,6 +284,12 @@ pub(crate) enum Step {
 
 /// The steps for this PC, in order.
 pub(crate) fn plan(m: &Machine, keep_settings: bool) -> Vec<Step> {
+    if m.exe.with_file_name("adp.exe").is_file()
+        && m.exe.with_file_name("Uninstall.ps1").is_file()
+        && m.exe.with_file_name("portable").is_file()
+    {
+        return vec![Step::QuitArke, Step::DrivePool];
+    }
     if let Some(other) = m.others.first() {
         return plan_with_other_copy(m, other);
     }
@@ -515,6 +522,7 @@ pub(crate) fn label(step: &Step) -> String {
     let path = |p: &Path| p.display().to_string();
     match step {
         Step::QuitArke => t!("uninstall.step_quit"),
+        Step::DrivePool => t!("adp.uninstall"),
         Step::RemoveService => t!("uninstall.step_service"),
         Step::RestoreFolderHandler { .. } => t!("uninstall.step_takeover"),
         Step::DeleteShortcut(Shortcut::StartMenu, _) => t!("uninstall.step_start_menu"),
@@ -554,6 +562,20 @@ fn io_error(err: &std::io::Error) -> Outcome {
 /// Runs one step. Blocking.
 fn run_step(step: &Step, exe: &Path) -> Outcome {
     match step {
+        Step::DrivePool => {
+            use std::os::windows::process::CommandExt as _;
+            match std::process::Command::new(exe.with_file_name("adp.exe"))
+                .arg("uninstall")
+                .arg("--wait-pid")
+                .arg(std::process::id().to_string())
+                .current_dir(std::env::temp_dir())
+                .creation_flags(0x0800_0000)
+                .spawn()
+            {
+                Ok(_) => Outcome::Done(Some(t!("adp.working").into_owned())),
+                Err(e) => io_error(&e),
+            }
+        }
         Step::QuitArke => {
             use crate::instance::Quit;
             let quit = crate::instance::quit_resident_of(exe, Duration::from_secs(15));
@@ -762,7 +784,12 @@ pub(crate) fn run_cli(args: &[String]) -> std::process::ExitCode {
         })
         .collect();
     let (text, ok) = summary(&results);
-    if !options.quiet {
+    if !options.quiet
+        && (!ok
+            || !results
+                .iter()
+                .any(|(step, _)| matches!(step, Step::DrivePool)))
+    {
         message_box(&text, false, !ok);
     }
     if ok {

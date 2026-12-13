@@ -416,6 +416,31 @@ impl Explorer {
             )
     }
 
+    fn account_tag(label: String) -> Div {
+        div()
+            .debug_selector(|| "cloud-account".to_owned())
+            .flex_none()
+            .max_w(theme::scaled_px(128.))
+            .truncate()
+            .rounded(theme::r_4())
+            .px(theme::s_4())
+            .text_size(theme::fs_12())
+            .bg(theme::wash_strong())
+            .text_color(theme::text_muted())
+            .child(label)
+    }
+
+    pub(super) fn tile_caption(&self, entry: &Entry) -> SharedString {
+        let name = self.shown_name_of(entry);
+        match self
+            .current_path()
+            .and_then(|dir| crate::adp::badge(dir, &entry.name))
+        {
+            Some(label) => format!("{name}  [{label}]").into(),
+            None => name,
+        }
+    }
+
     /// The name and badges in a Details row's Name column. The compare badge and the cloud glyph
     /// (OneDrive online-only, syncing) are part of this column so they don't push the later
     /// columns out of line. `cloud`: whether the folder is in a sync root, and the item's state.
@@ -445,6 +470,11 @@ impl Explorer {
                 Some(press),
                 rename_box_h(self.row_height()),
             ))
+            .children(
+                self.current_path()
+                    .and_then(|dir| crate::adp::badge(dir, &entry.name))
+                    .map(Self::account_tag),
+            )
             .children(super::super::compare::compare_badge(
                 self.compare_mark(&entry.name),
             ))
@@ -720,7 +750,7 @@ impl Explorer {
                 // rather than clipping the sides.
                 .text_ellipsis()
                 .text_size(theme::fs_12())
-                .child(self.shown_name_of(entry))
+                .child(self.tile_caption(entry))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &gpui::MouseDownEvent, _, _| {
@@ -1299,6 +1329,7 @@ impl Explorer {
                                     .truncate()
                                     .child(SharedString::from(Arc::clone(&entry.name))),
                             )
+                            .children(crate::adp::mounted().then(|| self.path_at(ix)).flatten().and_then(|(path,_)| crate::adp::search_badge(&path)).map(Self::account_tag))
                             .children(hit.snippet.clone().map(|line| {
                                 div()
                                     .flex_1()
