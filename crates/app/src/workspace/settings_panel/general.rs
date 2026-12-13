@@ -46,21 +46,6 @@ pub(super) fn language(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyEleme
     )
 }
 
-pub(super) fn drive_pool(_: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
-    card(
-        Icon::Cloud,
-        t!("adp.manage"),
-        Some(t!("adp.setup")),
-        super::rows::text_button(
-            "pool-open",
-            t!("adp.accounts"),
-            cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                crate::adp::panel::open(std::sync::Arc::clone(&this.shell), None, cx);
-            }),
-        ),
-    )
-}
-
 /// A portable copy writes nothing outside its folder: this says why what would is off (#345).
 /// Only drawn in a portable copy (`registry.rs`).
 pub(super) fn portable_note(_: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {

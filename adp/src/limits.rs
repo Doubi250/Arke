@@ -16,7 +16,23 @@ impl<const N: usize> Default for Gate<N> {
     }
 }
 pub struct Permit<'a, const N: usize>(&'a Gate<N>);
+pub struct StreamSlot<const N: usize>(std::sync::Arc<Gate<N>>);
+impl<const N: usize> Drop for StreamSlot<N> {
+    fn drop(&mut self) {
+        *self.0.used.lock() -= 1;
+        self.0.ready.notify_one();
+    }
+}
 impl<const N: usize> Gate<N> {
+    // Leave one permit for foreground ranges even if readers pause.
+    pub fn stream(self: &std::sync::Arc<Self>) -> Option<StreamSlot<N>> {
+        let mut used = self.used.lock();
+        if *used + 1 >= N {
+            return None;
+        }
+        *used += 1;
+        Some(StreamSlot(self.clone()))
+    }
     pub fn enter(&self) -> Permit<'_, N> {
         let mut used = self.used.lock();
         self.ready.wait_while(&mut used, |count| *count >= N);

@@ -18,6 +18,10 @@ doctest = false
 name = "arke"
 path = "src/main.rs"
 
+[features]
+# Local visual regression runs only. The regular binary includes no capture support.
+drive-preview = ["gpui/test-support", "gpui_windows/test-support"]
+
 [dependencies]
 arke-adp-client.workspace = true
 arke-core.workspace = true

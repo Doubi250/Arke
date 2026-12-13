@@ -80,7 +80,7 @@ impl Engine {
             a.checked = 0;
         }
         let members = Members {
-            pool: self.cfg.pool.clone(),
+            pool: self.config().pool.clone(),
             accounts,
             retained: c
                 .prepare("SELECT account,remote FROM retained")?
@@ -102,11 +102,13 @@ impl Engine {
             .context("no saved membership, sign in to the original accounts first")?;
         let members: Members = serde_json::from_slice(&crypt(&data, false)?)?;
         ensure!(
-            members.pool == self.cfg.pool,
+            members.pool == self.config().pool,
             "account map belongs to a different pool"
         );
         ensure!(
-            fs::read_dir(self.cfg.cache.join("dirty"))?.next().is_none(),
+            fs::read_dir(self.config().cache.join("dirty"))?
+                .next()
+                .is_none(),
             "pending local data found without its log. Preserve this profile and recover its SQLite backup first"
         );
         let c = self.db.lock();
@@ -183,12 +185,12 @@ impl Engine {
              .collect::<rusqlite::Result<_>>()?;
         let m = Topology {
             format: 1,
-            pool: self.cfg.pool.clone(),
+            pool: self.config().pool.clone(),
             created: now(),
-            drive: self.cfg.letter,
-            cache_max: self.cfg.cache_max,
-            thumbnails_max: self.cfg.thumbnails_max,
-            min_free: self.cfg.min_free,
+            drive: self.config().letter,
+            cache_max: self.config().cache_max,
+            thumbnails_max: self.config().thumbnails_max,
+            min_free: self.config().min_free,
             members,
             directories,
             snapshots,
@@ -208,7 +210,7 @@ impl Engine {
         let map: Topology =
             serde_json::from_reader(std::io::BufReader::new(fs::File::open(from)?))?;
         ensure!(
-            map.format == 1 && map.pool == self.cfg.pool,
+            map.format == 1 && map.pool == self.config().pool,
             "mismatched recovery manifest"
         );
         let c = self.db.lock();

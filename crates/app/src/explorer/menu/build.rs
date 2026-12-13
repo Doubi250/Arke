@@ -271,7 +271,11 @@ impl Explorer {
                 && (dir || crate::adp::contains(path) || path.is_absolute())
             {
                 let label = if crate::adp::contains(path) {
-                    "Arke Drive Pool…".to_owned()
+                    if path.parent().is_none() {
+                        t!("adp.manage").into_owned()
+                    } else {
+                        t!("adp.file_actions").into_owned()
+                    }
                 } else if !dir {
                     t!("adp.import_copy").into_owned()
                 } else {

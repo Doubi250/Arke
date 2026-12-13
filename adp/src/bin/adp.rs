@@ -1,6 +1,6 @@
 //! Arke Drive Pool user CLI.
 use adp::{api, engine::Engine, google::Google, ipc::call, model::*, provider::Lab, security};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::{
@@ -28,6 +28,22 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Cmd {
+    /// Start the installed package's uninstaller and release the executable.
+    Uninstall {
+        #[arg(long)]
+        wait_pid: u32,
+    },
+    /// Clone and verify a stopped desktop profile, then park its old config.
+    PrepareService {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        drive: Option<char>,
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        #[arg(long)]
+        lab: bool,
+    },
     /// Create the local profile. No Google data is accessed.
     Init {
         #[arg(long, default_value = "G")]
@@ -39,6 +55,10 @@ enum Cmd {
         /// Local test accounts (requires ADP_HOME).
         #[arg(long,value_parser=clap::value_parser!(u8).range(2..=4))]
         lab: Option<u8>,
+    },
+    Cache {
+        #[command(subcommand)]
+        action: Cache,
     },
     Client {
         #[command(subcommand)]
@@ -56,6 +76,13 @@ enum Cmd {
         letter: Option<String>,
         #[arg(long)]
         headless: bool,
+    },
+    /// Watch the service volume and apply this user's Explorer label and icon.
+    Shell {
+        #[arg(long)]
+        once: bool,
+        #[arg(long)]
+        restore: bool,
     },
     Unmount,
     Status,
@@ -135,7 +162,7 @@ enum Cmd {
         #[command(subcommand)]
         action: Snapshot,
     },
-    /// Call any public ADP v1 method with JSON parameters.
+    /// Call any public ADP v2 method with JSON parameters.
     Call {
         method: String,
         #[arg(default_value = "{}")]
@@ -143,14 +170,47 @@ enum Cmd {
     },
 }
 #[derive(Subcommand)]
+enum Cache {
+    Stats,
+    Clean,
+    Move { directory: PathBuf },
+}
+#[derive(Subcommand)]
 enum Client {
-    Import { file: PathBuf },
+    Import {
+        file: PathBuf,
+    },
+    /// Prepare full consent for a desktop account before stopping the old disk.
+    Prepare {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        alias: String,
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Verify staged credentials for every member or discard only the staged copies.
+    CheckPrepared {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        discard: bool,
+    },
+    /// One-time protected transfer from a stopped v1 desktop profile to its service copy.
+    Transfer {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        prepared: bool,
+    },
+    /// Isolated Windows service credential lifecycle self-test.
+    LabCheck,
 }
 #[derive(Subcommand)]
 enum AccountCommand {
     Add {
         #[arg(long)]
-        alias: String,
+        alias: Option<String>,
         #[arg(long)]
         primary: bool,
         #[arg(long)]
@@ -250,7 +310,17 @@ fn start(home: &Path, letter: Option<String>, headless: bool) -> Result<Value> {
         );
     }
     if let Ok(s) = call(home, "pool.status", &Value::Null) {
+        if !headless && s["mounted"] == false {
+            return call(home, "mount.start", &json!({}));
+        }
         return Ok(s);
+    }
+    ensure!(
+        !home.join("service.json").exists(),
+        "Windows service unreachable. Start ArkeDrivePool in Services."
+    );
+    if home.join("runtime.json").exists() && arke_adp_client::runtime(home).is_err() {
+        bail!("different daemon version: close the previous version first")
     }
     let out = OpenOptions::new()
         .create(true)
@@ -302,22 +372,7 @@ fn start(home: &Path, letter: Option<String>, headless: bool) -> Result<Value> {
 }
 fn restrict(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
-    let sid = security::sid()?;
-    let acl = Command::new("icacls.exe")
-        .arg(path)
-        .args([
-            "/inheritance:r",
-            "/grant:r",
-            &format!("*{sid}:(OI)(CI)F"),
-            "*S-1-5-18:(OI)(CI)F",
-        ])
-        .output()?;
-    ensure!(
-        acl.status.success(),
-        "could not make storage private: {}",
-        path.display()
-    );
-    Ok(())
+    security::restrict(path, None)
 }
 fn init(
     home: &Path,
@@ -378,7 +433,19 @@ fn init(
             pool.sync_account(&alias, true)?;
         }
     }
-    Ok(json!({"profile":home,"volume":cfg.letter,"pool":cfg.pool,"demo":cfg.demo}))
+    Ok(
+        json!({"profile":home,"cache":cfg.cache,"volume":cfg.letter,"pool":cfg.pool,"demo":cfg.demo}),
+    )
+}
+fn show_login(url: &str, no_browser: bool) -> Result<()> {
+    if no_browser {
+        writeln!(io::stderr(), "{url}")?;
+    } else {
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()?;
+    }
+    Ok(())
 }
 fn run(cmd: Cmd) -> Result<Value> {
     let home = data_home();
@@ -387,6 +454,25 @@ fn run(cmd: Cmd) -> Result<Value> {
     let file = |method: &str, path: String| rpc(method, json!({"path":path}));
     let named = |method: &str, alias: String| rpc(method, json!({"alias":alias}));
     match cmd {
+        Cmd::Uninstall { wait_pid } => {
+            let script = std::env::current_exe()?.with_file_name("Uninstall.ps1");
+            ensure!(script.is_file(), "Missing package uninstaller");
+            Command::new("pwsh.exe")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-File"])
+                .arg(script)
+                .arg("-WaitPid")
+                .arg(wait_pid.to_string())
+                .current_dir(std::env::temp_dir())
+                .creation_flags(0x0800_0000)
+                .spawn()?;
+            Ok(json!({"started":true}))
+        }
+        Cmd::PrepareService {
+            from,
+            drive,
+            cache,
+            lab,
+        } => adp::migration::prepare(&home, &from, drive, cache, lab),
         Cmd::Init {
             drive,
             cache,
@@ -394,17 +480,90 @@ fn run(cmd: Cmd) -> Result<Value> {
             lab,
         } => init(&home, drive, cache, pool, lab),
         Cmd::Mount { letter, headless } => start(&home, letter, headless),
-        Cmd::Unmount => simple("pool.stop"),
+        Cmd::Shell { once, restore } => {
+            adp::shell::watch(&home, once, restore)?;
+            Ok(json!({"ok":true}))
+        }
+        Cmd::Unmount => simple("mount.stop"),
         Cmd::Status => simple("pool.status"),
         Cmd::Doctor => simple("doctor"),
+        Cmd::Cache { action } => match action {
+            Cache::Stats => simple("cache.stats"),
+            Cache::Clean => simple("cache.clean"),
+            Cache::Move { directory } => {
+                let cfg = api::config(&home)?;
+                let base = std::path::absolute(directory)?;
+                let dest = base.join(&cfg.pool);
+                adp::cache_move::validate_destination(&dest, &cfg)?;
+                if home.join("service.json").exists() {
+                    let record: Value =
+                        serde_json::from_slice(&fs::read(home.join("service.json"))?)?;
+                    ensure!(
+                        record["owner"] == security::sid()?,
+                        "requires the pool owner"
+                    );
+                    if !dest.exists() {
+                        fs::create_dir_all(&base)?;
+                        fs::create_dir(&dest)?;
+                        security::restrict(&dest, record["service_sid"].as_str())?;
+                        fs::write(dest.join(".adp-ready"), &cfg.pool)?;
+                    }
+                }
+                rpc(
+                    "cache.relocate",
+                    json!({"path":base,"revision":cfg.revision}),
+                )
+            }
+        },
         Cmd::RebuildIndex => simple("pool.rebuild"),
         Cmd::BackupIndex => simple("index.backup"),
         Cmd::Client {
             action: Client::Import { file },
         } => {
             ensure!(!api::config(&home)?.demo, "lab credentials are simulated");
-            Google::new(&home)?.auth.import(&file)?;
+            if home.join("service.json").exists() {
+                let g = Google::new(&adp::auth::desktop_home()?)?;
+                g.auth.import(&file)?;
+                g.auth.provision(&home, None)?;
+            } else {
+                Google::new(&home)?.auth.import(&file)?;
+            }
             Ok(json!({"imported":true}))
+        }
+        Cmd::Client {
+            action:
+                Client::Prepare {
+                    from,
+                    alias,
+                    no_browser,
+                },
+        } => {
+            Google::new(&from)?
+                .auth
+                .prepare_grant(&from, &alias, |url| show_login(url, no_browser))?;
+            Ok(json!({"prepared":true,"alias":alias}))
+        }
+        Cmd::Client {
+            action: Client::CheckPrepared { from, discard },
+        } => {
+            let count = Google::new(&from)?.auth.check_prepared(&from, discard)?;
+            Ok(json!({"accounts":count,"discarded":discard,"ready":!discard}))
+        }
+        Cmd::Client {
+            action: Client::Transfer { from, prepared },
+        } => {
+            Google::new(&from)?.auth.migrate(&from, &home, prepared)?;
+            Ok(json!({"transferred":true}))
+        }
+        Cmd::Client {
+            action: Client::LabCheck,
+        } => {
+            ensure!(
+                api::config(&home)?.demo,
+                "test is only available in lab mode"
+            );
+            adp::vault::send(&home, b"ADP lab roundtrip".to_vec())?;
+            Ok(json!({"transferred":true}))
         }
         Cmd::Account { action } => match action {
             AccountCommand::Add {
@@ -412,23 +571,36 @@ fn run(cmd: Cmd) -> Result<Value> {
                 primary,
                 no_browser,
             } => {
-                adp::index::check_alias(&alias)?;
+                if let Some(key) = &alias {
+                    adp::index::check_alias(key)?;
+                }
                 ensure!(!api::config(&home)?.demo, "lab credentials are simulated");
-                let g = Google::new(&home)?;
-                start(&home, None, false)?;
-                let (sub, token) = g.auth.login(|url| {
-                    if no_browser {
-                        writeln!(io::stderr(), "{url}")?;
-                    } else {
-                        Command::new("rundll32.exe")
-                            .args(["url.dll,FileProtocolHandler", url])
-                            .spawn()?;
-                    }
-                    Ok(())
-                })?;
+                let service = home.join("service.json").exists();
+                let from = if service {
+                    adp::auth::desktop_home()?
+                } else {
+                    home.clone()
+                };
+                let g = Google::new(&from)?;
+                if call(&home, "pool.status", &Value::Null).is_err() {
+                    start(&home, None, false)?;
+                }
+                let (sub, token) = g.auth.login(|url| show_login(url, no_browser))?;
+                let alias = if let Some(key) = alias {
+                    key
+                } else {
+                    rpc("account.key", json!({"sub":sub}))?["alias"]
+                        .as_str()
+                        .context("missing account key")?
+                        .to_owned()
+                };
                 let args = json!({"alias":alias,"primary":primary,"sub":sub});
                 rpc("account.check", args.clone())?;
-                g.auth.store(&alias, sub, token)?;
+                if service {
+                    g.auth.provision(&home, Some((&alias, sub, token)))?;
+                } else {
+                    g.auth.store(&alias, sub, token)?;
+                }
                 rpc("account.add", args)
             }
             AccountCommand::List => simple("account.list"),
@@ -522,6 +694,48 @@ fn run(cmd: Cmd) -> Result<Value> {
         Cmd::Call { method, params } => rpc(&method, serde_json::from_str(&params)?),
     }
 }
+#[test]
+fn service_installer_commands_parse() {
+    for prepared in [false, true] {
+        let mut args = vec![
+            "adp.exe",
+            "--json",
+            "client",
+            "transfer",
+            "--from",
+            r"C:\Previous profile",
+        ];
+        if prepared {
+            args.push("--prepared");
+        }
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(
+            matches!(cli.cmd,Cmd::Client{action:Client::Transfer{from,prepared:flag}} if from==Path::new(r"C:\Previous profile") && flag==prepared)
+        );
+    }
+    Cli::try_parse_from([
+        "adp.exe",
+        "--json",
+        "client",
+        "prepare",
+        "--from",
+        "old",
+        "--alias",
+        "A",
+        "--no-browser",
+    ])
+    .unwrap();
+    Cli::try_parse_from([
+        "adp.exe",
+        "--json",
+        "client",
+        "check-prepared",
+        "--from",
+        "old",
+    ])
+    .unwrap();
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let value = run(cli.cmd)?;

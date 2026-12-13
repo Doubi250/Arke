@@ -21,6 +21,8 @@ struct Upload {
     id: String,
     session: String,
     generation: u64,
+    // True only for a new ID returned to this call by generateIds.
+    fresh: bool,
 }
 fn upload(c: &rusqlite::Connection, node: &str) -> Result<Option<Upload>> {
     let row = c
@@ -50,6 +52,7 @@ fn upload(c: &rusqlite::Connection, node: &str) -> Result<Option<Upload>> {
         id,
         session,
         generation: generation as u64,
+        fresh: false,
     }))
 }
 pub fn hex(data: &[u8]) -> String {
@@ -100,13 +103,22 @@ impl Engine {
         let items: Vec<Node> = db::many(
             &self.db.lock(),
             "SELECT data FROM nodes n
-             WHERE state IN ('dirty','delete','rename','mkdir','restore','migrate','import') AND updated<=?
+             WHERE state IN ('dirty','delete','rename','mkdir','restore','migrate','import')
+             AND (updated<=?1 OR (state='dirty' AND size>=8388608 AND updated<=?2))
              AND NOT (n.state='delete' AND n.dir=1 AND EXISTS (
                SELECT 1 FROM nodes child WHERE child.parent=n.key AND child.deleted=1
                AND child.state IN ('delete','retry')
              ))
              ORDER BY updated,length(key) LIMIT 256",
-            [now() - self.cfg.settle_ms],
+            {
+                let ms = if self.config().write_mode == "cloud" {
+                    0
+                } else {
+                    self.config().settle_ms
+                };
+                let time = now();
+                [time - ms, time - ms.min(250)]
+            },
         )?;
         for n in items {
             if self.handles.lock().contains_key(&n.id) || self.active.lock().contains(&n.id) {
@@ -119,6 +131,9 @@ impl Engine {
         Ok(false)
     }
     pub fn process(&self, id: &str) -> Result<bool> {
+        self.process_mode(id, false)
+    }
+    fn process_mode(&self, id: &str, explicit: bool) -> Result<bool> {
         ensure!(self.online(), "offline");
         let n = {
             let c = self.db.lock();
@@ -129,7 +144,10 @@ impl Engine {
             ) {
                 return Ok(false);
             }
-            if self.handles.lock().contains_key(id) || !self.active.lock().insert(id.to_string()) {
+            self.permit_write(&n.path)?;
+            if (!explicit && self.handles.lock().contains_key(id))
+                || !self.active.lock().insert(id.to_string())
+            {
                 return Ok(false);
             }
             n
@@ -140,6 +158,42 @@ impl Engine {
         self.active.lock().remove(id);
         self.notify(&n.path);
         result
+    }
+    pub fn flush_windows(&self, id: &str) -> Result<()> {
+        let _stat = self.metrics.flush(0);
+        self.flush(id)?;
+        if self.config().write_mode == "local" {
+            return Ok(());
+        }
+        let n = self.get(id)?;
+        if n.dir || n.state == "clean" || n.deleted || n.readonly {
+            return Ok(());
+        }
+        ensure!(self.online(), std::io::Error::from_raw_os_error(1231));
+        let start = std::time::Instant::now();
+        while !self.process_mode(id, true)? {
+            let current = self.get(id)?;
+            if current.state == "clean" && current.generation >= n.generation {
+                return Ok(());
+            }
+            ensure!(
+                self.active.lock().contains(id),
+                "save not confirmed: {} {}",
+                current.state,
+                current.message
+            );
+            ensure!(
+                start.elapsed().as_secs() < 45,
+                std::io::Error::from_raw_os_error(1460)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let current = self.get(id)?;
+        ensure!(
+            current.synced > 0 && (current.generation > n.generation || current.state == "clean"),
+            "cloud did not confirm the flushed generation"
+        );
+        Ok(())
     }
     fn run_claimed(&self, n: &Node) -> Result<bool> {
         let id = n.id.as_str();
@@ -225,10 +279,14 @@ impl Engine {
         }
         Ok(())
     }
-    fn physical_parent(&self, path: &str, alias: &str) -> Result<String> {
+    pub(crate) fn physical_parent(&self, path: &str, alias: &str) -> Result<String> {
         let _guard = self.dirs.lock();
-        let mut parent =
-            db::binding(&self.db.lock(), ROOT, alias)?.context("managed root missing")?;
+        let member = db::account(&self.db.lock(), alias)?;
+        let mut parent = if member.personal_root.is_empty() || !member.full_scope {
+            member.root.clone()
+        } else {
+            member.personal_root.clone()
+        };
         let mut current = "/".to_owned();
         for part in path.split('/').filter(|s| !s.is_empty()) {
             current = child(&current, part);
@@ -262,7 +320,7 @@ impl Engine {
                 id: new_id.clone(),
                 name: n.name().into(),
                 parent: parent.clone(),
-                pool: self.cfg.pool.clone(),
+                pool: self.config().pool.clone(),
                 node: n.logical_id().into(),
                 directory: true,
                 ..Default::default()
@@ -280,6 +338,7 @@ impl Engine {
             let tx = c.unchecked_transaction()?;
             db::bind(&tx, &n.id, alias, &o.id)?;
             db::put_object(&tx, alias, &o, "local")?;
+            crate::fusion::remember(&tx, alias, &o, &n.path)?;
             tx.execute("DELETE FROM tickets WHERE node=?", [&key])?;
             let mut current_node = db::node(&tx, &n.id)?;
             if current_node.account == alias {
@@ -298,38 +357,15 @@ impl Engine {
     fn folder_change(&self, n: &Node) -> Result<()> {
         if n.state == "mkdir" {
             let all = db::accounts(&self.db.lock())?;
-            let alias = choose(&all, &n.account, 0)?.alias.clone();
+            let alias = choose_by(&all, &n.account, 0, &self.config().placement)?
+                .alias
+                .clone();
             if alias != n.account {
                 self.bind_folder(&n.path, &alias)?;
             }
             self.physical_parent(&n.path, &alias)?;
         } else {
-            let bindings = db::bindings(&self.db.lock(), &n.id)?;
-            for (a, id) in bindings {
-                let member = db::account(&self.db.lock(), &a)?;
-                ensure!(
-                    member.active() && member.changes_allowed(),
-                    "denied: account does not allow changes"
-                );
-                let par = self.physical_parent(parent(&n.path), &a)?;
-                let old = db::object(&self.db.lock(), &a, &id)?.context("folder binding lost")?;
-                if old.name == n.name() && old.parent() == par {
-                    continue;
-                }
-                let t = Target {
-                    alias: a.clone(),
-                    id,
-                    name: n.name().to_string(),
-                    parent: par,
-                    pool: self.cfg.pool.clone(),
-                    node: n.logical_id().into(),
-                    version: old.version,
-                    existing: true,
-                    directory: true,
-                };
-                let o = self.drive.put(&t, None, "", &|_, _| Ok(()))?;
-                db::put_object(&self.db.lock(), &a, &o, "local")?;
-            }
+            self.commit_origins(n, "rename")?;
         }
         let c = self.db.lock();
         let mut current = db::node(&c, &n.id)?;
@@ -371,6 +407,14 @@ impl Engine {
             }
         }
         let existing = !n.remote.is_empty() && forced.is_none();
+        let policy = &self.config().placement;
+        let mut preferred = {
+            let c = self.db.lock();
+            crate::accounts::preference(&c, &db::resolve(&c, parent(&n.path))?, policy)?
+        };
+        if preferred.is_empty() && policy == "primary" {
+            preferred = n.account.clone();
+        }
         let accounts = db::accounts(&self.db.lock())?;
         ensure!(
             !accounts
@@ -383,7 +427,9 @@ impl Engine {
         } else if let Some(a) = forced {
             a.into()
         } else {
-            choose(&accounts, &n.account, size)?.alias.clone()
+            choose_by(&accounts, &preferred, size, policy)?
+                .alias
+                .clone()
         };
         if size >= 64 * MIB {
             loop {
@@ -399,7 +445,9 @@ impl Engine {
                 if a.eligible() && a.available() >= size {
                     break;
                 }
-                alias = choose(&accounts, &n.account, size)?.alias.clone();
+                alias = choose_by(&accounts, &preferred, size, policy)?
+                    .alias
+                    .clone();
             }
         }
         let remote = if existing {
@@ -443,9 +491,11 @@ impl Engine {
             id: remote,
             session: String::new(),
             generation: n.generation,
+            fresh: !existing,
         })
     }
     fn push(&self, n: &Node) -> Result<()> {
+        let _stat = self.metrics.upload(n.size);
         let ticket: Option<String> = self
             .db
             .lock()
@@ -460,7 +510,7 @@ impl Engine {
         let forced = detail["target"].as_str();
         let import = detail["source"].as_str().map(Path::new);
         let snapshot = self
-            .cfg
+            .config()
             .cache
             .join("staging")
             .join(format!("{}-{}", n.id, n.generation));
@@ -482,6 +532,7 @@ impl Engine {
                 "conflict: local content length changed"
             );
             self.space(n.size)?;
+            let _stat = self.metrics.snapshot_copy(n.size);
             fs::copy(dirty, &snapshot)?;
             Some(snapshot.clone())
         };
@@ -498,9 +549,41 @@ impl Engine {
         body: Option<&Path>,
         forced: Option<&str>,
     ) -> Result<()> {
-        let u = self.reserve(n, n.size, forced)?;
+        let digest = || -> Result<String> {
+            let _timer = self.metrics.upload_digest(n.size);
+            let Some(p) = body else {
+                return Ok(String::new());
+            };
+            ensure!(
+                p.metadata()?.len() == n.size,
+                "conflict: source size changed"
+            );
+            let digest = hash_file(p)?;
+            if let Some(saved) = detail["hash"].as_str() {
+                ensure!(digest == saved, "conflict: import source changed");
+            }
+            Ok(digest)
+        };
+        let reserve = || {
+            let _timer = self.metrics.placement(n.size);
+            self.reserve(n, n.size, forced)
+        };
+        let (u, digest) = if body.is_some() && n.state == "dirty" && n.size >= 64 * MIB {
+            // Overlap the mandatory live quota check with hashing the private,
+            // immutable snapshot. Neither worker holds the write or DB lock.
+            std::thread::scope(|scope| -> Result<_> {
+                let hash = scope.spawn(digest);
+                let allocation = reserve();
+                let sum = hash
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("checksum worker stopped"))??;
+                Ok((allocation?, sum))
+            })?
+        } else {
+            (reserve()?, digest()?)
+        };
         self.uploads.run(&u.account, || {
-            self.send_reserved(n, detail, body, forced, &u)
+            self.send_reserved(n, detail, body, forced, &u, digest)
         })
     }
     fn send_reserved(
@@ -510,6 +593,7 @@ impl Engine {
         body: Option<&Path>,
         forced: Option<&str>,
         u: &Upload,
+        digest: String,
     ) -> Result<()> {
         ensure!(
             self.online() && !self.stop.load(std::sync::atomic::Ordering::Relaxed),
@@ -521,30 +605,18 @@ impl Engine {
             account.changes_allowed() && account.active(),
             "account unavailable"
         );
-        let par = self.physical_parent(parent(&n.path), a)?;
+        let (target_name, par) =
+            self.destination(n, a, !n.remote.is_empty() && forced.is_none())?;
         let t = Target {
             alias: a.clone(),
             id: u.id.clone(),
-            name: n.name().into(),
+            name: target_name,
             parent: par,
-            pool: self.cfg.pool.clone(),
+            pool: self.config().pool.clone(),
             node: n.logical_id().into(),
             existing: !n.remote.is_empty() && forced.is_none(),
             version: n.version.clone(),
             directory: false,
-        };
-        let digest = if let Some(p) = body {
-            ensure!(
-                p.metadata()?.len() == n.size,
-                "conflict: source size changed"
-            );
-            let digest = hash_file(p)?;
-            if let Some(saved) = detail["hash"].as_str() {
-                ensure!(digest == saved, "conflict: import source changed")
-            }
-            digest
-        } else {
-            String::new()
         };
         let migration = if n.state == "migrate" {
             let old = self
@@ -560,9 +632,16 @@ impl Engine {
             None
         };
         let mut recovered = None;
-        if let Some(previous) = self.drive.stat(a, &u.id)? {
+        // A resumed transfer may have committed before the old connection
+        // failed. Only a newly generated, never attempted ID can skip the GET.
+        let previous = if u.fresh {
+            None
+        } else {
+            self.drive.stat(a, &u.id)?
+        };
+        if let Some(previous) = previous {
             if previous.property("node") == n.logical_id()
-                && previous.property("adp") == self.cfg.pool
+                && previous.property("adp") == self.config().pool
                 && !previous.trashed
                 && previous.parent() == t.parent
                 && previous.name == t.name
@@ -621,7 +700,7 @@ impl Engine {
                     "denied: download unavailable"
                 );
                 self.space(n.size)?;
-                let mut f = tempfile::NamedTempFile::new_in(self.cfg.cache.join("staging"))?;
+                let mut f = tempfile::NamedTempFile::new_in(self.config().cache.join("staging"))?;
                 self.copy_content(n, f.as_file_mut())?;
                 ensure!(
                     hash_file(f.path())? == expected,
@@ -632,15 +711,16 @@ impl Engine {
                 obj
             }
         } else {
+            let _timer = self.metrics.remote_upload(n.size);
             self.drive.put(&t, body, &u.session, &progress)?
         };
         ensure!(
             obj.id == t.id
                 && obj.parent() == t.parent
                 && obj.property("node") == n.logical_id()
-                && obj.property("adp") == self.cfg.pool
+                && obj.property("adp") == self.config().pool
                 && obj.owned_by_me
-                && obj.is_app_authorized
+                && (account.full_scope || obj.is_app_authorized)
                 && !obj.trashed,
             "conflict: unexpected upload result"
         );
@@ -681,8 +761,9 @@ impl Engine {
         }
         if same
             && let Some(p) = body.or_else(|| staged.as_ref().map(|f| f.path()))
-            && (n.size <= self.cfg.cache_max || n.pinned)
+            && (n.size <= self.config().cache_max || n.pinned)
         {
+            let _timer = self.metrics.cache_write(n.size);
             self.cache_upload(&updated, p)?;
         }
         {
@@ -696,6 +777,7 @@ impl Engine {
                 tx.execute("DELETE FROM bindings WHERE node=?", [&n.id])?;
             }
             db::put_object(&tx, a, &obj, "local")?;
+            crate::fusion::remember(&tx, a, &obj, &updated.path)?;
             db::bind(&tx, &n.id, a, &obj.id)?;
             let reserved: i64 =
                 tx.query_row("SELECT bytes FROM uploads WHERE node=?", [&n.id], |r| {
@@ -708,10 +790,19 @@ impl Engine {
             tx.execute("DELETE FROM uploads WHERE node=?", [&n.id])?;
             tx.execute("DELETE FROM tickets WHERE node=?", [&n.id])?;
             db::record(&tx, &n.id, "committed", a)?;
-            if n.remote.is_empty() && a != &n.account && parent(&n.path) != "/" {
+            if n.remote.is_empty() && self.config().placement == "primary" && parent(&n.path) != "/"
+            {
                 let mut folder = db::resolve(&tx, parent(&n.path))?;
-                folder.account = a.clone();
-                db::save(&tx, &folder)?;
+                if folder.account != *a
+                    && !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM folder_preferences WHERE node=?)",
+                        [&folder.id],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                {
+                    folder.account = a.clone();
+                    db::save(&tx, &folder)?;
+                }
             }
             tx.commit()?;
             if n.state == "migrate" {
@@ -724,7 +815,7 @@ impl Engine {
         if same
             && n.state == "import"
             && let Some(path) = body
-            && path.parent() == Some(self.cfg.cache.join("staging").as_path())
+            && path.parent() == Some(self.config().cache.join("staging").as_path())
         {
             let snapshot_id: Option<String> = self
                 .db
@@ -764,7 +855,7 @@ impl Engine {
         let mut f = File::open(path)?;
         for part in 0..n.size.div_ceil(BLOCK) {
             let len = BLOCK.min(n.size - part * BLOCK);
-            if fs2::available_space(&self.cfg.cache)? < self.cfg.min_free + len {
+            if fs2::available_space(&self.config().cache)? < self.config().min_free + len {
                 ensure!(!n.pinned, "not enough space for pinned copy");
                 break;
             }
@@ -780,7 +871,7 @@ impl Engine {
     }
     // Drive trashes an entire folder subtree. The local enumeration can lag
     // behind a mobile upload, so require an empty remote listing on each member.
-    fn check_empty_folder(&self, alias: &str, id: &str) -> Result<()> {
+    pub(crate) fn check_empty_folder(&self, alias: &str, id: &str) -> Result<()> {
         let mut token = String::new();
         let query = format!("trashed=false and '{id}' in parents");
         loop {
@@ -799,49 +890,10 @@ impl Engine {
         }
     }
     fn recycle(&self, n: &Node, trash: bool) -> Result<()> {
-        let mut all = db::bindings(&self.db.lock(), &n.id)?;
-        if all.is_empty() && !n.remote.is_empty() {
-            all.push((n.account.clone(), n.remote.clone()));
-        }
-        let mut version = n.version.clone();
-        for (a, id) in all {
-            let member = db::account(&self.db.lock(), &a)?;
-            ensure!(
-                member.active() && member.changes_allowed(),
-                "denied: account does not allow trash changes"
-            );
-            let old = self
-                .drive
-                .stat(&a, &id)?
-                .context("conflict: object missing")?;
-            if old.trashed == trash {
-                version = old.version_key();
-                continue;
-            }
-            ensure!(
-                old.is_app_authorized && old.owned_by_me && (!trash || old.capabilities.can_trash),
-                "denied: item not trashable"
-            );
-            if n.dir && trash {
-                self.check_empty_folder(&a, &id)?;
-            }
-            if !n.dir {
-                ensure!(
-                    old.matches_version(&n.version),
-                    "conflict: source changed before trash operation"
-                );
-            }
-            let o = self.drive.trash(&a, &id, trash)?;
-            if n.account == a {
-                version = o.version_key();
-            }
-            db::put_object(&self.db.lock(), &a, &o, "local")?;
-            db::bind(&self.db.lock(), &n.id, &a, &id)?;
-        }
+        self.commit_origins(n, if trash { "delete" } else { "restore" })?;
         let c = self.db.lock();
         let tx = c.unchecked_transaction()?;
         let mut updated = db::node(&tx, &n.id)?;
-        updated.version = version;
         updated.state = if trash {
             "trashed"
         } else if self.dirty(&n.id).exists() {
@@ -870,10 +922,9 @@ impl Engine {
             matches!(n.state.as_str(), "trashed" | "delete"),
             "not in the pool trash"
         );
-        ensure!(
-            db::lookup(&c, &n.path)?.is_none(),
-            "destination already occupied"
-        );
+        self.permit_write(&n.path)?;
+        let dest = db::available_name(&c, parent(&n.path), n.name(), &n.id)?;
+        n.path = dest;
         ensure!(
             db::resolve(&c, parent(&n.path))?.dir,
             "restore parent directory first"
@@ -890,12 +941,19 @@ impl Engine {
         } else {
             "restore"
         });
-        db::save(&c, &n)
+        let tx = c.unchecked_transaction()?;
+        if n.state == "restore" {
+            crate::mutation::plan(&tx, &n, &n.path, "restore")?;
+        }
+        db::save(&tx, &n)?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn migrate(&self, id: &str, target: &str, trash_source: bool) -> Result<()> {
         let c = self.db.lock();
         let tx = c.unchecked_transaction()?;
         let mut n = db::node(&tx, id)?;
+        self.permit_write(&n.path)?;
         db::writable(&tx, &n)?;
         ensure!(
             !n.dir && n.state == "clean" && !n.remote.is_empty(),
@@ -923,7 +981,7 @@ impl Engine {
             source.is_absolute() && source.is_file(),
             "select an existing absolute source file"
         );
-        let cfg = &self.cfg;
+        let cfg = &self.config();
         ensure!(
             !source
                 .to_string_lossy()

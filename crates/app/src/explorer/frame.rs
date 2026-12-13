@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use gpui::{App, ScrollStrategy, Window};
+use gpui::{ScrollStrategy, Window};
 
 use super::{Explorer, StartClock};
 use crate::bench::BenchStep;
@@ -16,7 +16,7 @@ impl Explorer {
         }
     }
 
-    pub(super) fn on_frame(&mut self, window: &mut Window, cx: &App) {
+    pub(super) fn on_frame(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
         let since_start = self.started_at.elapsed();
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
         if self.metrics.first_frame.is_none() {
@@ -62,7 +62,23 @@ impl Explorer {
         let Some(bench) = self.bench.as_mut() else {
             return;
         };
+        let ready = ready
+            && (bench.mode() != crate::bench::BenchMode::Relist
+                || (self.pending.is_none()
+                    && self.model.as_ref().is_some_and(|m| m.complete)
+                    && !self.showing_cached));
         match bench.on_frame(ready, count) {
+            BenchStep::Relist => {
+                let view = cx.entity().downgrade();
+                window.on_next_frame(move |_, cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        if let Some(b) = view.bench.as_mut() {
+                            b.start_relist();
+                        }
+                        view.reload(cx);
+                    });
+                });
+            }
             BenchStep::Continue => {}
             BenchStep::ScrollTo(row) => self.scroll.scroll_to_item_strict(row, ScrollStrategy::Top),
             BenchStep::Finish => {
@@ -74,6 +90,11 @@ media_loaded: {}",
                 );
                 if let Some(bench) = &self.bench {
                     bench.write_report(&header);
+                }
+                #[cfg(all(windows, feature = "drive-preview"))]
+                if let Some(folder) = std::env::var_os("ARKE_DRIVE_PREVIEW") {
+                    capture_demo(window, cx, folder.into());
+                    return;
                 }
                 // Close only this window. In background mode the process stays; otherwise closing
                 // the last window exits.
@@ -112,4 +133,62 @@ media_loaded: {}",
             unix_ms(self.metrics.first_listing),
         )
     }
+}
+#[cfg(all(windows, feature = "drive-preview"))]
+fn capture_demo(window: &Window, cx: &gpui::App, folder: std::path::PathBuf) {
+    use crate::adp;
+    window
+        .spawn(cx, async move |cx| {
+            let result = async {
+                let status = cx
+                    .background_executor()
+                    .spawn(async {
+                        adp::manage("pool.status", &serde_json::Value::Null, adp::QUICK)
+                    })
+                    .await?;
+                if status["demo"] != true || status["mounted"] != true {
+                    return Err(std::io::Error::other("requires a mounted lab volume"));
+                }
+                for (file, section) in [
+                    ("browser.png", None),
+                    ("settings.png", Some(0.25)),
+                    ("navigation.png", Some(0.5)),
+                    ("accounts.png", Some(0.75)),
+                    ("policy.png", Some(1.0)),
+                    ("storage.png", None),
+                ] {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1800))
+                        .await;
+                    let frame = cx
+                        .update(|window, _| window.render_to_image())
+                        .map_err(std::io::Error::other)?
+                        .map_err(std::io::Error::other)?;
+                    frame
+                        .save(folder.join(file))
+                        .map_err(std::io::Error::other)?;
+                    if let Some(fraction) = section {
+                        cx.update(|window, cx| {
+                            if let Some(Some(root)) = window.root::<crate::workspace::Workspace>() {
+                                root.update(cx, |ws, cx| ws.scroll_cloud_preview(fraction, cx));
+                            }
+                        })
+                        .map_err(std::io::Error::other)?;
+                    } else if file == "browser.png" {
+                        cx.update(|window, cx| {
+                            window
+                                .dispatch_action(Box::new(crate::workspace::OpenCloudSettings), cx);
+                        })
+                        .map_err(std::io::Error::other)?;
+                    }
+                }
+                Ok::<(), std::io::Error>(())
+            }
+            .await;
+            if let Err(e) = result {
+                log::error!("drive-preview: {e}");
+            }
+            let _ = cx.update(|window, _| window.remove_window());
+        })
+        .detach();
 }

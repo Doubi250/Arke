@@ -15,7 +15,15 @@ static SERIAL: AtomicU64 = AtomicU64::new(1);
 /// The same profile is used by the console, the daemon and the portable GUI.
 pub fn home() -> Option<PathBuf> {
     std::env::var_os("ADP_HOME").map(PathBuf::from).or_else(|| {
-        std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("ArkeDrivePool"))
+        if let Some(path) =
+            std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("ArkeDrivePool"))
+            && path.join("service.json").is_file()
+        {
+            return Some(path);
+        }
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("ProgramData"))
+            .map(|p| PathBuf::from(p).join("ArkeDrivePool"))
     })
 }
 
@@ -36,10 +44,54 @@ fn endpoint(data: &Value) -> io::Result<&str> {
                 }
             })
     });
-    if data["v"] != 1 || !valid {
+    if data["v"] != 2 {
+        return Err(invalid(
+            "Different ADP version. Upgrade Arke and the daemon together.",
+        ));
+    }
+    if !valid {
         return Err(invalid("Invalid ADP endpoint"));
     }
     Ok(pipe)
+}
+
+/// A per-user DOS mapping can shadow the service's global letter. Check both
+/// the filesystem identity and the pool serial from the calling session.
+#[cfg(windows)]
+pub fn verify_volume(letter: char, pool: &str) -> io::Result<()> {
+    use std::ptr::null_mut;
+    let expected = pool
+        .get(..8)
+        .and_then(|s| u32::from_str_radix(s, 16).ok())
+        .ok_or_else(|| invalid("Invalid pool ID"))?;
+    if !letter.is_ascii_uppercase() {
+        return Err(invalid("Invalid ADP drive letter"));
+    }
+    let letter = [letter as u16, u16::from(b':'), u16::from(b'\\'), 0];
+    let mut serial = 0;
+    let mut kind = [0u16; 64];
+    // SAFETY: letter is terminated. Both outputs have their declared lengths.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW(
+            letter.as_ptr(),
+            null_mut(),
+            0,
+            &raw mut serial,
+            null_mut(),
+            null_mut(),
+            kind.as_mut_ptr(),
+            kind.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if serial != expected || !kind.starts_with(&[65, 68, 80, 0]) {
+        return Err(invalid(
+            "Drive letter points to a different volume in this session",
+        ));
+    }
+    Ok(())
 }
 
 /// Validated user-session discovery record. A stale record still needs a live handshake.
@@ -125,12 +177,27 @@ pub fn call(
             file => break file?,
         }
     };
+    #[cfg(windows)]
+    if let Some(expected) = session["pid"].as_u64() {
+        let mut pid = 0;
+        // SAFETY: the opened local pipe stays live throughout the query.
+        if unsafe {
+            windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId(
+                file.as_raw_handle(),
+                &raw mut pid,
+            )
+        } == 0
+            || u64::from(pid) != expected
+        {
+            return Err(invalid("ADP service changed. Reconnect to continue."));
+        }
+    }
     let id = format!(
         "{}-{}",
         std::process::id(),
         SERIAL.fetch_add(1, Ordering::Relaxed)
     );
-    let req = serde_json::to_vec(&json!({"v":1,"id":id,"method":method,"params":args}))?;
+    let req = serde_json::to_vec(&json!({"v":2,"id":id,"method":method,"params":args}))?;
     let size = u32::try_from(req.len())
         .ok()
         .filter(|s| *s <= LIMIT)
@@ -146,7 +213,7 @@ pub fn call(
     let mut data = vec![0; len as usize];
     receive(&mut file, &mut data, cancel, start, timeout)?;
     let mut reply: Value = serde_json::from_slice(&data)?;
-    if reply["v"] != 1 || reply["id"] != id {
+    if reply["v"] != 2 || reply["id"] != id {
         return Err(invalid("ADP reply mismatch"));
     }
     if let Some(msg) = reply["error"].as_str() {
@@ -161,14 +228,14 @@ mod tests {
     #[test]
     fn accepts_only_versioned_local_adp_pipe() {
         let pipe = r"\\.\pipe\arke-adp-c923bcf2-98ad-4fa9-a13b-baf6646080ba";
-        assert_eq!(endpoint(&json!({"pipe":pipe,"v":1})).ok(), Some(pipe));
-        assert!(endpoint(&json!({"pipe":pipe,"v":2})).is_err());
+        assert_eq!(endpoint(&json!({"pipe":pipe,"v":2})).ok(), Some(pipe));
+        assert!(endpoint(&json!({"pipe":pipe,"v":3})).is_err());
         for path in [
             r"\\server\pipe\other",
             r"\\.\pipe\arke-adp-..\pipe",
             r"\\.\pipe\other",
         ] {
-            assert!(endpoint(&json!({"pipe":path,"v":1})).is_err());
+            assert!(endpoint(&json!({"pipe":path,"v":2})).is_err());
         }
     }
 }

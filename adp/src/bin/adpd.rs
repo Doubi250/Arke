@@ -6,7 +6,6 @@ use adp::{
     ipc,
     model::*,
     provider::{Drive, Lab},
-    volume,
 };
 use anyhow::{Result, ensure};
 use clap::Parser;
@@ -24,16 +23,21 @@ struct Options {
     /// Expose only the local API (diagnostics and account setup).
     #[arg(long)]
     headless: bool,
+    /// Run under the Windows Service Control Manager, with an isolated machine profile.
+    #[arg(long,value_parser=["ArkeDrivePool","ArkeDrivePoolLab"])]
+    service: Option<String>,
 }
 
 fn uploader(pool: Arc<Engine>) {
     while !pool.stop.load(Ordering::Relaxed) {
+        let _storage = pool.storage.read();
         match pool.sync_next() {
             Ok(true) => continue,
             Ok(false) => {}
             Err(e) => eprintln!("transfer: {e:#}"),
         }
-        thread::sleep(Duration::from_millis(350));
+        drop(_storage);
+        thread::sleep(Duration::from_millis(180));
     }
 }
 fn maintenance(pool: Arc<Engine>) {
@@ -42,12 +46,13 @@ fn maintenance(pool: Arc<Engine>) {
     let mut sweep = 0;
     let mut workers = HashMap::<String, thread::JoinHandle<()>>::new();
     while !pool.stop.load(Ordering::Relaxed) {
+        let _storage = pool.storage.read();
         let t = now();
         if t - tick > 10000 || t < tick {
             last.clear();
         }
         tick = t;
-        if t > sweep {
+        if t > sweep && pool.config().cleanup != "manual" {
             if let Err(e) = pool.evict(0).and_then(|_| pool.trim_thumbnails()) {
                 eprintln!("cache: {e:#}")
             }
@@ -80,6 +85,7 @@ fn maintenance(pool: Arc<Engine>) {
                         workers.insert(
                             a.alias.clone(),
                             thread::spawn(move || {
+                                let _permit = p.storage.read();
                                 if let Err(e) = p.sync_account(&a.alias, false) {
                                     eprintln!("sync {}: {e:#}", a.alias);
                                 } else if let Err(e) = p.refresh_pins(&a.alias) {
@@ -95,6 +101,7 @@ fn maintenance(pool: Arc<Engine>) {
             last.clear();
         }
         workers.retain(|_, w| !w.is_finished());
+        drop(_storage);
         thread::sleep(Duration::from_millis(1000));
     }
     for worker in workers.into_values() {
@@ -103,8 +110,29 @@ fn maintenance(pool: Arc<Engine>) {
 }
 fn main() -> Result<()> {
     let opt = Options::parse();
+    if let Some(name) = opt.service {
+        return service::dispatch(&name);
+    }
     let home = data_home();
+    ensure!(
+        !home.join("service.json").exists(),
+        "managed profile; use Windows Services"
+    );
+    run(home, opt.headless, false)
+}
+#[path = "../service.rs"]
+mod service;
+fn run(home: std::path::PathBuf, headless: bool, service: bool) -> Result<()> {
+    let started = adp::model::now();
     let cfg = api::config(&home)?;
+    if service {
+        // Recreating a missing cache on another disk can hide unsent edits.
+        ensure!(
+            cfg.cache.is_dir(),
+            "service cache unavailable at {}",
+            cfg.cache.display()
+        );
+    }
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -118,32 +146,45 @@ fn main() -> Result<()> {
         Arc::new(Google::new(&home)?)
     };
     let pool = Arc::new(Engine::open(&home, cfg, provider)?);
-    let signal = pool.clone();
-    ctrlc::set_handler(move || signal.stop.store(true, Ordering::Relaxed))?;
-    let mut host = if opt.headless {
-        None
+    if service {
+        ensure!(pool.service, "missing service identity");
+        if pool.config().demo && pool.home.join("test.dpapi").is_file() {
+            let data = std::fs::read(pool.home.join("test.dpapi"))?;
+            ensure!(
+                adp::security::crypt(&data, false)? == b"ADP lab roundtrip",
+                "service vault failed restart"
+            );
+        }
+        service::attach(&pool);
     } else {
-        Some(volume::mount(pool.clone())?)
-    };
+        let signal = pool.clone();
+        ctrlc::set_handler(move || signal.stop.store(true, Ordering::Relaxed))?;
+    }
+    pool.attach(!headless && (!service || (pool.config().auto_mount && pool.online())))?;
     let mut jobs = vec![];
     for _ in 0..3 {
         let p = pool.clone();
         jobs.push(thread::spawn(move || uploader(p)));
     }
-    let p = pool.clone();
-    jobs.push(thread::spawn(move || p.prefetch_worker()));
+    for _ in 0..adp::cache::READ_AHEAD_WORKERS {
+        let p = pool.clone();
+        jobs.push(thread::spawn(move || p.prefetch_worker()));
+    }
     let p = pool.clone();
     jobs.push(thread::spawn(move || maintenance(p)));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let result = runtime.block_on(ipc::serve(pool.clone(), !opt.headless));
+    let result = runtime.block_on(ipc::serve(pool.clone(), || {
+        if service {
+            service::running(&pool, started)
+        } else {
+            Ok(())
+        }
+    }));
     pool.stop.store(true, Ordering::Relaxed);
-    if let Some(v) = host.as_mut() {
-        v.stop();
-        v.unmount();
-    }
+    pool.shutdown_volume();
     for job in jobs {
         ensure!(job.join().is_ok(), "background worker panicked");
     }

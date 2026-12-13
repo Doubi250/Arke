@@ -1,9 +1,6 @@
 //! A native window for pool health, placement, transfers, recovery and project snapshots.
 use std::io;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::components::{Button, Card};
@@ -16,7 +13,6 @@ use rust_i18n::t;
 use serde_json::{Value, json};
 
 use super::{QUICK, call, contains};
-use crate::shell::{PickRequest, Shell, WindowRef};
 use crate::theme::{self, UiFont as _};
 
 const ATTRIBUTION: &str = "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos";
@@ -25,7 +21,7 @@ const WINFSP: &str = "https://github.com/winfsp/winfsp";
 fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
-fn state_name(key: &str) -> String {
+pub(crate) fn state_name(key: &str) -> String {
     match key {
         "ready" => t!("adp.ready"),
         "limited" => t!("adp.limited"),
@@ -67,7 +63,7 @@ fn google_url(s: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum View {
     #[default]
-    Accounts,
+    Files,
     Transfers,
     Trash,
     Snapshots,
@@ -76,7 +72,7 @@ pub(crate) enum View {
 impl View {
     fn name(self) -> String {
         match self {
-            Self::Accounts => t!("adp.accounts").into_owned(),
+            Self::Files => t!("adp.file_actions").into_owned(),
             Self::Transfers => t!("adp.transfers").into_owned(),
             Self::Trash => t!("adp.trash").into_owned(),
             Self::Snapshots => t!("adp.snapshots").into_owned(),
@@ -85,7 +81,7 @@ impl View {
     }
     fn method(self) -> Option<&'static str> {
         match self {
-            Self::Accounts => None,
+            Self::Files => None,
             Self::Transfers => Some("transfer.list"),
             Self::Trash => Some("trash.list"),
             Self::Snapshots => Some("snapshot.list"),
@@ -99,9 +95,7 @@ enum Action {
     Load,
     Tab(View),
     Rpc(&'static str, Value),
-    Import,
     Save(&'static str, Value, String),
-    Login(String),
     Copy(String),
     Open(String),
 }
@@ -117,7 +111,7 @@ impl Data {
     fn read(path: Option<&Path>, view: View) -> io::Result<Self> {
         let usage = call("pool.status", &Value::Null, QUICK)?;
         let selected = path
-            .filter(|p| view == View::Accounts && contains(p) && p.parent().is_some())
+            .filter(|p| view == View::Files && contains(p) && p.parent().is_some())
             .map(|p| call("file.status", &json!({"path":p}), QUICK))
             .transpose()?;
         let items = if let Some(method) = view.method() {
@@ -138,37 +132,9 @@ impl Data {
     }
 }
 
-/// Only an explicit button press can launch Google's authorization in the system browser.
-/// OAuth parameters, client secrets and refresh tokens do not go through Arke.
-fn cli(args: &[&str]) -> io::Result<()> {
-    let exe = std::env::current_exe()?.with_file_name("adp.exe");
-    let output = Command::new(exe)
-        .args(args)
-        .creation_flags(0x0800_0000)
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
-    }
-    Ok(())
-}
-fn perform(action: Action, shell: &dyn Shell, owner: Option<WindowRef>) -> io::Result<String> {
+fn perform(action: Action) -> io::Result<String> {
     match action {
         Action::Load | Action::Tab(_) => return Ok(String::new()),
-        Action::Import => {
-            let request = PickRequest {
-                title: t!("adp.picker").into_owned(),
-                filter_name: "Google OAuth".into(),
-                patterns: "*.json".into(),
-                folder: None,
-            };
-            let Some(path) = shell.pick_file(&request, owner).map_err(io::Error::other)? else {
-                return Ok(String::new());
-            };
-            cli(&["client", "import", &path.to_string_lossy()])?;
-        }
-        Action::Login(alias) => cli(&["account", "add", "--alias", &alias])?,
         Action::Rpc(method, args) => {
             let reply = call(method, &args, Duration::from_hours(24))?;
             if method == "snapshot.diff" {
@@ -206,7 +172,6 @@ fn perform(action: Action, shell: &dyn Shell, owner: Option<WindowRef>) -> io::R
 }
 
 struct Panel {
-    shell: Arc<dyn Shell>,
     path: Option<PathBuf>,
     view: View,
     data: Data,
@@ -214,16 +179,16 @@ struct Panel {
     notice: String,
     failed: bool,
 }
-pub(crate) fn open(shell: Arc<dyn Shell>, path: Option<PathBuf>, cx: &mut App) {
-    open_view(shell, path, View::Accounts, cx);
+pub(crate) fn open(path: Option<PathBuf>, cx: &mut App) {
+    open_view(path, View::Files, cx);
 }
-pub(crate) fn open_view(shell: Arc<dyn Shell>, path: Option<PathBuf>, view: View, cx: &mut App) {
+pub(crate) fn open_view(path: Option<PathBuf>, view: View, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(830.), px(670.)), cx);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(640.), px(410.))),
         titlebar: Some(TitlebarOptions {
-            title: Some("Arke Drive Pool".into()),
+            title: Some(t!("adp.page").into_owned().into()),
             ..Default::default()
         }),
         ..Default::default()
@@ -231,7 +196,6 @@ pub(crate) fn open_view(shell: Arc<dyn Shell>, path: Option<PathBuf>, view: View
     let result = cx.open_window(opts, move |window, cx| {
         cx.new(|cx| {
             let mut panel = Panel {
-                shell,
                 path,
                 view,
                 data: Data::default(),
@@ -245,7 +209,7 @@ pub(crate) fn open_view(shell: Arc<dyn Shell>, path: Option<PathBuf>, view: View
                     cx.background_executor().timer(Duration::from_secs(4)).await;
                     if this
                         .update_in(cx, |this, window, cx| {
-                            if !this.busy && matches!(this.view, View::Accounts | View::Transfers) {
+                            if !this.busy && matches!(this.view, View::Files | View::Transfers) {
                                 this.act(Action::Load, window, cx);
                             }
                         })
@@ -337,18 +301,7 @@ impl Panel {
             self.save_to(method, args, &suggested, window, cx);
             return;
         }
-        let reload = matches!(
-            action,
-            Action::Login(_)
-                | Action::Rpc(
-                    "pool.refresh"
-                        | "account.pause"
-                        | "account.drain"
-                        | "account.resume"
-                        | "account.readonly",
-                    _
-                )
-        );
+        let reload = matches!(action, Action::Rpc("pool.refresh", _));
         if let Action::Tab(view) = &action {
             self.view = *view;
             self.data.items.clear();
@@ -361,11 +314,9 @@ impl Panel {
         self.busy = true;
         let path = self.path.clone();
         let view = self.view;
-        let shell = Arc::clone(&self.shell);
-        let owner = crate::shell::window_ref(window);
         let (tx, rx) = flume::bounded(1);
         crate::explorer::spawn_thread("pool-panel", move || {
-            let notice = perform(action, shell.as_ref(), owner);
+            let notice = perform(action);
             let _ = tx.send((notice, Data::read(path.as_deref(), view)));
         });
         cx.spawn(async move |this, cx| {
@@ -449,11 +400,9 @@ impl Panel {
         let max = t!("adp.largest").into_owned();
         let pending = usage["pending"].as_u64().unwrap_or(0);
         let conflicts = usage["conflicts"].as_u64().unwrap_or(0);
-        let heading = if usage["demo"] == true {
-            "Drive Pool · Lab"
-        } else {
-            "Arke Drive Pool"
-        };
+        let heading = usage["settings"]["volume_name"]
+            .as_str()
+            .unwrap_or("Google Drive");
         let title = div()
             .flex_1()
             .text_size(theme::fs_24())
@@ -716,39 +665,12 @@ impl Panel {
     fn account(&self, a: &Value, cx: &Context<Self>) -> gpui::Div {
         let name = text(a, "alias");
         let status = text(a, "status");
-        let primary = if a["primary"] == true {
-            t!("adp.primary").into_owned()
-        } else {
-            String::new()
-        };
         let mut buttons = row()
-            .child(heading(format!("Google Drive   {name}{primary}")))
+            .child(heading(
+                a["display_alias"].as_str().unwrap_or(name).to_owned(),
+            ))
             .child(hint(state_name(status)))
             .child(div().flex_1());
-        let rpc = |method, title| {
-            button(
-                format!("{method}-{name}"),
-                title,
-                Action::Rpc(method, json!({"alias":name})),
-                cx,
-            )
-        };
-        if matches!(status, "ready" | "low" | "full") {
-            buttons = buttons
-                .child(rpc("account.pause", t!("adp.pause").into_owned()))
-                .child(rpc("account.readonly", t!("adp.readonly").into_owned()))
-                .child(rpc("account.drain", t!("adp.drain").into_owned()));
-        } else {
-            buttons = buttons.child(rpc("account.resume", t!("adp.resume").into_owned()));
-        }
-        if self.data.usage["demo"] != true {
-            buttons = buttons.child(button(
-                format!("auth-{name}"),
-                t!("adp.reauth").into_owned(),
-                Action::Login(name.into()),
-                cx,
-            ));
-        }
         if let Some(v) = &self.data.selected
             && v["readonly"] == false
             && matches!(status, "ready" | "low")
@@ -822,32 +744,6 @@ impl Panel {
         }
         for a in rows {
             view = view.child(self.account(a, cx));
-        }
-        if self.data.usage["demo"] != true {
-            let mut tools = row().child(button(
-                "client".into(),
-                t!("adp.import").into_owned(),
-                Action::Import,
-                cx,
-            ));
-            if rows.len() < 4
-                && let Some(alias) = ["A", "B", "C", "D"].into_iter().find(|s| {
-                    !rows
-                        .iter()
-                        .any(|v| text(v, "alias").eq_ignore_ascii_case(s))
-                })
-            {
-                tools = tools.child(button(
-                    "new".into(),
-                    format!("{} {alias}", t!("adp.add").into_owned()),
-                    Action::Login(alias.into()),
-                    cx,
-                ));
-            }
-            if rows.is_empty() {
-                view = view.child(hint(t!("adp.setup").into_owned()));
-            }
-            view = view.child(tools);
         }
         view
     }
@@ -925,12 +821,7 @@ impl Panel {
 impl Render for Panel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut tabs = row();
-        for v in [
-            View::Accounts,
-            View::Transfers,
-            View::Trash,
-            View::Snapshots,
-        ] {
+        for v in [View::Files, View::Transfers, View::Trash, View::Snapshots] {
             tabs = if v == self.view {
                 tabs.child(heading(v.name()).px(theme::s_8()))
             } else {
@@ -951,7 +842,7 @@ impl Render for Panel {
             Action::Load,
             cx,
         ));
-        let body = if self.view == View::Accounts {
+        let body = if self.view == View::Files {
             self.accounts(cx)
         } else {
             self.records(cx)
@@ -1007,9 +898,8 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let (panel,cx)=cx.add_window_view(|_,_|Panel{
-            shell:Arc::new(crate::platform::SystemShell),
             path:Some(PathBuf::from(r"X:\notes.txt")),
-            view:View::Accounts,
+            view:View::Files,
             data:Data{
                 usage:json!({"volume":"X:\\","online":true,"accounts":[
                     {"alias":"A","status":"ready","primary":true,"capacity":2048,"used":20},
@@ -1021,18 +911,12 @@ mod tests {
         });
         cx.simulate_resize(size(px(830.), px(670.)));
         cx.run_until_parked();
-        for id in [
-            "sync",
-            "offline",
-            "versions",
-            "pin",
-            "free",
-            "account.pause-A",
-            "account.resume-B",
-        ] {
+        for id in ["sync", "offline", "versions", "pin", "free"] {
             assert!(cx.debug_bounds(id).is_some(), "missing control {id}");
         }
         assert!(cx.debug_bounds("place-B").is_none());
+        assert!(cx.debug_bounds("account.pause-A").is_none());
+        assert!(cx.debug_bounds("auth-A").is_none());
         panel.update(cx, |p, cx| {
             p.data.usage["accounts"][1]["status"] = json!("ready");
             cx.notify();

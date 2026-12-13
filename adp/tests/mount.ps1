@@ -29,6 +29,8 @@ function Assert-Pool([bool]$Value,[string]$Message) {
 }
 function Stop-PoolTest {
     $null = Invoke-Pool unmount
+    Assert-Pool (!(Invoke-Pool status).mounted) 'unmount stopped the daemon'
+    $null = Invoke-Pool call pool.stop
     Wait-PoolCondition { -not [IO.Directory]::Exists($volume) } 'unmount'
     Wait-PoolCondition {
         try {$s = [IO.File]::Open((Join-Path $env:ADP_HOME 'session.lock'),'Open','ReadWrite','None'); $s.Dispose(); $true}
@@ -163,7 +165,12 @@ try {
     $arke = Join-Path (Split-Path $adp) 'arke.exe'
     if (Test-Path -LiteralPath $arke) {
         $report = & $arke --drive-pool 'account:B ext:bin' | ConvertFrom-Json
-        Assert-Pool ($LASTEXITCODE -eq 0 -and $report.drive -eq $Drive -and $report.places.Count -eq 3) 'Arke did not discover the volume and accounts'
+        Assert-Pool ($LASTEXITCODE -eq 0 -and $report.drive -eq $Drive -and $report.places.Count -eq 1 -and $report.labels[0] -eq "Google Drive (${Drive}:)") 'Expected a single Google Drive by default'
+        Assert-Pool ($report.hits[0].account -eq 'B') 'Missing search account label'
+        $null=Invoke-Pool call settings.apply '{"patch":{"show_accounts":true}}'
+        $separate = & $arke --drive-pool | ConvertFrom-Json
+        Assert-Pool ($separate.places.Count -eq 3) 'Arke did not expose the account views on request'
+        $null=Invoke-Pool call settings.apply '{"patch":{"show_accounts":false}}'
         Assert-Pool ($report.hits.Count -eq 1 -and $report.hits[0].path -eq $big -and $report.hits[0].attributes -ne 0) 'Arke lost the provider hit or recalled its data'
         Write-Host 'PASS Arke provider discovery, sidebar places and online-only search'
     }
@@ -207,7 +214,10 @@ try {
     $empty=Invoke-Pool mount
     Assert-Pool (!$empty.demo -and !$empty.accounts.Count -and $empty.capacity -eq 0) 'unexpected new profile'
     $children = @([IO.Directory]::GetFileSystemEntries($volume))
-    Assert-Pool ($children.Count -eq 1 -and [IO.Path]::GetFileName($children[0]) -ceq '@Accounts') 'initial account view missing'
+    Assert-Pool ($children.Count -eq 0) 'initial account view should be hidden'
+    $null=Invoke-Pool call settings.apply '{"patch":{"show_accounts":true}}'
+    Wait-PoolCondition { [IO.Directory]::GetFileSystemEntries($volume).Count -eq 1 } 'explicit account view'
+    $null=Invoke-Pool call settings.apply '{"patch":{"show_accounts":false}}'
     if (Test-Path -LiteralPath $arke) {
         $firstRun = & $arke --drive-pool | ConvertFrom-Json
         Assert-Pool ($LASTEXITCODE -eq 0 -and $firstRun.drive -eq $Drive -and $firstRun.places.Count -eq 1) 'first-run provider not visible in Arke'
@@ -223,7 +233,7 @@ try {
     if (-not $success) {
         Write-Host "Test data at $root"
         if (Test-Path (Join-Path $root 'daemon.log')) {Get-Content (Join-Path $root 'daemon.log') -Tail 8}
-        if (Test-Path (Join-Path $env:ADP_HOME 'runtime.json')) {& $adp unmount}
+        if (Test-Path (Join-Path $env:ADP_HOME 'runtime.json')) {& $adp call pool.stop}
     }
     $env:ADP_HOME=$originalHome
     if ($success -and [IO.Path]::GetDirectoryName($root) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and [IO.Path]::GetFileName($root) -match '^adp-mount-[\da-f-]{36}$') {

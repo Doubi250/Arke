@@ -7,10 +7,8 @@ use std::path::Path;
 pub fn open(file: &Path) -> Result<Connection> {
     let c = Connection::open(file)?;
     c.busy_timeout(std::time::Duration::from_secs(8))?;
-    ensure!(
-        c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? <= 1,
-        "this database requires a newer ADP"
-    );
+    let previous = c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
+    ensure!(previous <= 2, "this database requires a newer ADP");
     c.execute_batch(r#"
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=FULL;
@@ -32,16 +30,6 @@ pub fn open(file: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS stats(id INTEGER PRIMARY KEY, files INTEGER NOT NULL);
         INSERT INTO stats SELECT 1,(SELECT count(*) FROM nodes WHERE deleted=0 AND dir=0)
             WHERE NOT EXISTS(SELECT 1 FROM stats WHERE id=1);
-        CREATE TRIGGER IF NOT EXISTS count_files AFTER INSERT ON nodes WHEN NEW.dir=0 AND NEW.deleted=0 BEGIN
-            UPDATE stats SET files=files+1 WHERE id=1;
-        END;
-        CREATE TRIGGER IF NOT EXISTS count_changes AFTER UPDATE OF deleted,dir ON nodes
-            WHEN NEW.dir!=OLD.dir OR NEW.deleted!=OLD.deleted BEGIN
-            UPDATE stats SET files=files+(NEW.dir=0 AND NEW.deleted=0)-(OLD.dir=0 AND OLD.deleted=0) WHERE id=1;
-        END;
-        CREATE TRIGGER IF NOT EXISTS count_removed AFTER DELETE ON nodes WHEN OLD.dir=0 AND OLD.deleted=0 BEGIN
-            UPDATE stats SET files=files-1 WHERE id=1;
-        END;
         CREATE INDEX IF NOT EXISTS cloud_states ON nodes(parent) WHERE deleted=0 AND state!='clean';
         CREATE INDEX IF NOT EXISTS by_shared_id ON nodes(remote,account) WHERE remote!='' AND deleted=0;
         CREATE TABLE IF NOT EXISTS revisions(id INTEGER PRIMARY KEY,val INTEGER);
@@ -75,7 +63,45 @@ pub fn open(file: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS recents(node TEXT PRIMARY KEY, touched INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS last_used ON recents(touched);
         CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY,node TEXT NOT NULL,created INTEGER,sha256 TEXT NOT NULL);
-        PRAGMA user_version=1;
+    "#)?;
+    if previous < 2 {
+        c.execute_batch(
+            r#"
+            ALTER TABLE bindings RENAME TO old_bindings;
+            CREATE TABLE bindings(node TEXT NOT NULL, account TEXT NOT NULL, remote TEXT NOT NULL,
+                PRIMARY KEY(node,account,remote), UNIQUE(account,remote));
+            INSERT INTO bindings SELECT * FROM old_bindings;
+            DROP TABLE old_bindings;
+            UPDATE accounts SET data=json_set(data,'$.cursor','');
+            DROP TRIGGER IF EXISTS count_files;
+            DROP TRIGGER IF EXISTS count_changes;
+            DROP TRIGGER IF EXISTS count_removed;
+            UPDATE stats SET files=(SELECT count(*) FROM nodes WHERE deleted=0 AND dir=0 AND key NOT GLOB '/@accounts/*') WHERE id=1;
+            PRAGMA user_version=2;
+        "#,
+        )?;
+    }
+    c.execute_batch(r#"
+        CREATE TRIGGER IF NOT EXISTS count_files AFTER INSERT ON nodes WHEN NEW.dir=0 AND NEW.deleted=0 AND NEW.key NOT GLOB '/@accounts/*' BEGIN
+            UPDATE stats SET files=files+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS count_changes AFTER UPDATE OF deleted,dir,key ON nodes
+            WHEN NEW.dir!=OLD.dir OR NEW.deleted!=OLD.deleted OR (NEW.key GLOB '/@accounts/*')!=(OLD.key GLOB '/@accounts/*') BEGIN
+            UPDATE stats SET files=files+(NEW.dir=0 AND NEW.deleted=0 AND NEW.key NOT GLOB '/@accounts/*')-(OLD.dir=0 AND OLD.deleted=0 AND OLD.key NOT GLOB '/@accounts/*') WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS count_removed AFTER DELETE ON nodes WHEN OLD.dir=0 AND OLD.deleted=0 AND OLD.key NOT GLOB '/@accounts/*' BEGIN
+            UPDATE stats SET files=files-1 WHERE id=1;
+        END;
+        CREATE TABLE IF NOT EXISTS names(account TEXT,remote TEXT,parent TEXT,raw TEXT,display TEXT,
+            PRIMARY KEY(account,remote));
+        CREATE TABLE IF NOT EXISTS folder_preferences(node TEXT PRIMARY KEY,account TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS mutations(node TEXT, generation INTEGER, account TEXT, remote TEXT, kind TEXT,
+            version TEXT, parent TEXT, name TEXT, done INTEGER NOT NULL DEFAULT 0, message TEXT DEFAULT '',
+            PRIMARY KEY(node,generation,account,remote));
+        CREATE TABLE IF NOT EXISTS detached(alias TEXT PRIMARY KEY COLLATE NOCASE, sub TEXT NOT NULL UNIQUE);
+        CREATE TABLE IF NOT EXISTS evacuate(account TEXT,source TEXT, target TEXT, completed INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(account,source));
+        CREATE INDEX IF NOT EXISTS by_mirror ON nodes(account,remote) WHERE deleted=0 AND key GLOB '/@accounts/*';
         COMMIT;
     "#)?;
     let tx = c.unchecked_transaction()?;
@@ -216,19 +242,20 @@ pub fn bound(c: &Connection, account: &str, remote: &str) -> Result<Option<Node>
        .query_row(params![account,remote],decode).optional()?)
 }
 pub fn binding(c: &Connection, id: &str, alias: &str) -> Result<Option<String>> {
-    Ok(
-        c.prepare_cached("SELECT remote FROM bindings WHERE node=? AND account=?")?
-            .query_row(params![id, alias], |r| r.get(0))
-            .optional()?,
-    )
+    Ok(c.prepare_cached(
+        "SELECT remote FROM bindings WHERE node=? AND account=? ORDER BY rowid LIMIT 1",
+    )?
+    .query_row(params![id, alias], |r| r.get(0))
+    .optional()?)
 }
 pub fn bindings(c: &Connection, id: &str) -> Result<Vec<(String, String)>> {
-    let mut s = c.prepare("SELECT account,remote FROM bindings WHERE node=? ORDER BY account")?;
+    let mut s =
+        c.prepare("SELECT account,remote FROM bindings WHERE node=? ORDER BY account,remote")?;
     Ok(s.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
 pub fn bind(c: &Connection, id: &str, alias: &str, remote: &str) -> Result<()> {
-    c.execute("INSERT INTO bindings VALUES(?,?,?) ON CONFLICT(node,account) DO UPDATE SET remote=excluded.remote",params![id,alias,remote])?;
+    c.execute("INSERT INTO bindings VALUES(?,?,?) ON CONFLICT(account,remote) DO UPDATE SET node=excluded.node",params![id,alias,remote])?;
     Ok(())
 }
 pub fn save(c: &Connection, n: &Node) -> Result<()> {
@@ -262,21 +289,31 @@ pub fn put_object(c: &Connection, alias: &str, o: &Remote, epoch: &str) -> Resul
         .execute(params![alias,o.id,o.parent(),serde_json::to_string(o)?,epoch])?;
     Ok(())
 }
+/// Drive lists and change pages may predate a successful local write. Compare
+/// raw monotonic Drive version counters, not the content-based cache keys.
+/// Keep the snapshot epoch even on a stale observation so a full scan does
+/// not evict a newer object already committed while that scan was in flight.
+pub fn observe(c: &Connection, alias: &str, o: &Remote, epoch: &str) -> Result<bool> {
+    let changed = c.prepare_cached("INSERT INTO objects VALUES(?,?,?,?,?)
+        ON CONFLICT(account,remote) DO UPDATE SET parent=excluded.parent,data=excluded.data,epoch=excluded.epoch
+        WHERE coalesce(CAST(json_extract(objects.data,'$.version') AS INTEGER),0) <= ?")?
+        .execute(params![alias,o.id,o.parent(),serde_json::to_string(o)?,epoch,o.version.parse::<i64>().unwrap_or(0)])?;
+    if changed == 0 && epoch != "delta" {
+        c.prepare_cached("UPDATE objects SET epoch=? WHERE account=? AND remote=?")?
+            .execute(params![epoch, alias, o.id])?;
+    }
+    Ok(changed != 0)
+}
 pub fn available_name(c: &Connection, dir: &str, name: &str, id: &str) -> Result<String> {
     let base = display(name, id);
     let mut path = child(dir, &base);
-    let mut k = 0;
+    let mut k = 1_usize;
     while let Some(found) = lookup(c, &path)? {
         if found.id == id {
             break;
         }
         k += 1;
-        let tag = if k == 1 {
-            id[..8].to_string()
-        } else {
-            format!("{}-{k}", &id[..8])
-        };
-        path = child(dir, &suffix(&base, &tag));
+        path = child(dir, &numbered(&base, k));
     }
     Ok(path)
 }

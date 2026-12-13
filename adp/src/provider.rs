@@ -53,7 +53,7 @@ pub struct Target {
 impl Target {
     pub fn check(&self, file: &Remote) -> Result<()> {
         ensure!(
-            file.id == self.id && !file.trashed && file.writable(),
+            file.id == self.id && !file.trashed && file.can_write(true),
             "permission denied on destination"
         );
         ensure!(
@@ -65,8 +65,17 @@ impl Target {
 }
 pub type Progress<'a> = dyn Fn(&str, u64) -> Result<()> + Send + Sync + 'a;
 pub trait Drive: Send + Sync {
+    fn auth(&self) -> Option<&crate::auth::Auth> {
+        None
+    }
+    fn full_scope(&self, _alias: &str) -> Result<bool> {
+        Ok(true)
+    }
     fn verify_member(&self, _alias: &str, _subject: &str) -> Result<String> {
         Ok(String::new())
+    }
+    fn personal_root(&self, _alias: &str) -> Result<String> {
+        Ok("root".into())
     }
     fn quota(&self, a: &str) -> Result<Quota>;
     fn generate(&self, a: &str) -> Result<String>;
@@ -75,6 +84,20 @@ pub trait Drive: Send + Sync {
     fn changes(&self, a: &str, cursor: &str) -> Result<Page<Change>>;
     fn stat(&self, a: &str, id: &str) -> Result<Option<Remote>>;
     fn range(&self, a: &str, id: &str, offset: u64, size: u64) -> Result<Vec<u8>>;
+    fn sequential(&self, _a: &str, _object: &Remote) -> Result<Option<crate::media::Media>> {
+        Ok(None)
+    }
+    fn download_full(&self, a: &str, object: &Remote, out: &mut File) -> Result<()> {
+        for offset in (0..object.size()).step_by(BLOCK as usize) {
+            out.write_all(&self.range(
+                a,
+                &object.id,
+                offset,
+                BLOCK.min(object.size() - offset),
+            )?)?;
+        }
+        Ok(())
+    }
     fn put(
         &self,
         t: &Target,
@@ -101,6 +124,9 @@ pub trait Drive: Send + Sync {
 }
 
 pub fn fields(t: &Target) -> std::collections::HashMap<String, String> {
+    if t.pool.is_empty() && t.node.is_empty() {
+        return Default::default();
+    }
     [
         ("adp", t.pool.clone()),
         ("node", t.node.clone()),

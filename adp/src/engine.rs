@@ -13,9 +13,61 @@ use std::sync::{
     atomic::{AtomicBool, AtomicI64, Ordering},
 };
 
+struct Stage {
+    file: File,
+    direct: std::sync::OnceLock<Option<File>>,
+}
+impl Stage {
+    fn write_at(
+        &self,
+        offset: u64,
+        buf: &[u8],
+        path: impl FnOnce() -> PathBuf,
+    ) -> std::io::Result<usize> {
+        use std::os::windows::fs::{FileExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
+        if buf.len() >= 128 * 1024 && (offset | buf.len() as u64) & 4095 == 0 {
+            // Only the writer for this node's bucket can initialise the handle.
+            if self.direct.get().is_none() {
+                let direct = match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(FILE_FLAG_NO_BUFFERING)
+                    .open(path())
+                {
+                    Ok(f) => Some(f),
+                    Err(e) if matches!(e.raw_os_error(), Some(50 | 87)) => None,
+                    Err(e) => return Err(e),
+                };
+                let _ = self.direct.set(direct);
+            }
+            if let Some(Some(f)) = self.direct.get() {
+                match f.seek_write(buf, offset) {
+                    Err(e) if matches!(e.raw_os_error(), Some(50 | 87)) => {}
+                    result => return result,
+                }
+            }
+        }
+        self.file.seek_write(buf, offset)
+    }
+    fn sync_data(&self) -> std::io::Result<()> {
+        if let Some(Some(f)) = self.direct.get() {
+            f.sync_data()?;
+        }
+        self.file.sync_data()
+    }
+}
+
 pub struct Engine {
-    pub cfg: Config,
+    pub(crate) cfg: parking_lot::RwLock<Arc<Config>>,
+    pub mount: crate::settings::Mount,
+    pub owner: String,
+    pub(crate) channel: crate::vault::Channel,
+    pub service: bool,
+    pub(crate) validation: Option<crate::validation::Trial>,
+    pub storage: parking_lot::RwLock<()>,
     pub home: PathBuf,
+    pub(crate) metrics: crate::metrics::Metrics,
     pub db: Mutex<Connection>,
     pub(crate) names: Mutex<crate::search::Names>,
     pub drive: Arc<dyn Drive>,
@@ -25,6 +77,8 @@ pub struct Engine {
     pub stop: AtomicBool,
     pub last_view: AtomicI64,
     pub(crate) handles: Mutex<HashMap<String, u32>>,
+    space_budget: Mutex<Option<(std::time::Instant, PathBuf, u64, u64)>>,
+    staged: Mutex<HashMap<String, (Arc<Stage>, u64)>>,
     pub(crate) active: Mutex<HashSet<String>>,
     pub(crate) synchronizing: Mutex<HashSet<String>>,
     pub(crate) dirs: Mutex<()>,
@@ -60,17 +114,26 @@ impl Engine {
         }
         let c = db::open(&home.join("metadata/pool.db"))?;
         let pool = Self {
-            cfg,
+            owner: crate::security::owner(home)?,
+            service: home.join("service.json").is_file(),
+            validation: crate::validation::Trial::load(home)?,
+            storage: Default::default(),
+            mount: Default::default(),
+            channel: Default::default(),
+            cfg: parking_lot::RwLock::new(Arc::new(cfg)),
             home: home.to_owned(),
+            metrics: Default::default(),
             db: Mutex::new(c),
             names: Mutex::default(),
             drive,
             events: Default::default(),
             uploads: Default::default(),
-            online: AtomicBool::new(true),
+            online: AtomicBool::new(!home.join("handoff.pending").exists()),
             stop: AtomicBool::new(false),
             last_view: AtomicI64::new(0),
             handles: Mutex::default(),
+            space_budget: Mutex::default(),
+            staged: Mutex::default(),
             active: Mutex::default(),
             synchronizing: Mutex::default(),
             dirs: Mutex::default(),
@@ -84,13 +147,16 @@ impl Engine {
         pool.recover()?;
         Ok(pool)
     }
+    pub fn config(&self) -> Arc<Config> {
+        self.cfg.read().clone()
+    }
     pub fn online(&self) -> bool {
         self.online.load(Ordering::Relaxed)
     }
     pub fn notify(&self, path: &str) {
         self.events.publish(
             "change",
-            serde_json::json!({"path":self.cfg.windows_path(path)}),
+            serde_json::json!({"path":self.config().windows_path(path)}),
         );
         let mut events = self.changes.lock();
         if events.len() < 4096 {
@@ -98,10 +164,10 @@ impl Engine {
         }
     }
     pub fn dirty(&self, id: &str) -> PathBuf {
-        self.cfg.cache.join("dirty").join(id)
+        self.config().cache.join("dirty").join(id)
     }
     pub fn cache_file(&self, n: &Node, part: u64) -> PathBuf {
-        self.cfg
+        self.config()
             .cache
             .join("clean")
             .join(format!("{}-{}-{part}", n.id, stable(&n.version)))
@@ -137,14 +203,39 @@ impl Engine {
         if additional == 0 {
             return Ok(());
         }
-        let required = self.cfg.min_free.saturating_add(additional);
-        let free = fs2::available_space(&self.cfg.cache)?;
+        let _stat = self.metrics.space(additional);
+        // NTFS free-space queries can serialize behind paging I/O. Spend a small
+        // budget across writers, invalidated on volume or reserve changes. Close
+        // to the safety limit every extension still checks the live volume.
+        const WINDOW: u64 = 64 * 1024 * 1024;
+        let cfg = self.config();
+        let mut budget = self.space_budget.lock();
+        if let Some((time, path, reserve, bytes)) = budget.as_mut()
+            && time.elapsed() < std::time::Duration::from_millis(150)
+            && *path == cfg.cache
+            && *reserve == cfg.min_free
+            && *bytes >= additional
+        {
+            *bytes -= additional;
+            return Ok(());
+        }
+        *budget = None;
+        let required = cfg.min_free.saturating_add(additional);
+        let free = fs2::available_space(&cfg.cache)?;
         if free < required {
+            drop(budget);
             self.evict(required - free)?;
             ensure!(
-                fs2::available_space(&self.cfg.cache)? >= required,
+                fs2::available_space(&cfg.cache)? >= required,
                 std::io::Error::from_raw_os_error(112)
             );
+        } else if free - required >= 2 * WINDOW {
+            *budget = Some((
+                std::time::Instant::now(),
+                cfg.cache.clone(),
+                cfg.min_free,
+                WINDOW,
+            ));
         }
         Ok(())
     }
@@ -157,21 +248,38 @@ impl Engine {
             *n -= 1;
             if *n == 0 {
                 h.remove(id);
+                if h.is_empty() {
+                    self.mount.drained.notify_all();
+                }
             }
         }
     }
     pub fn stat(&self, path: &str) -> Result<Node> {
-        db::resolve(&self.db.lock(), &self.cfg.path(path)?)
+        let mut n = db::resolve(&self.db.lock(), &self.config().path(path)?)?;
+        if let Some((_, size)) = self.staged.lock().get(&n.id) {
+            n.size = *size;
+        }
+        Ok(n)
     }
     pub fn get(&self, id: &str) -> Result<Node> {
-        db::node(&self.db.lock(), id)
+        let _stat = self.metrics.node(0);
+        let mut n = db::node(&self.db.lock(), id)?;
+        if let Some((_, size)) = self.staged.lock().get(id) {
+            n.size = *size
+        }
+        Ok(n)
     }
     pub fn list(&self, path: &str) -> Result<Vec<Node>> {
+        let _stat = self.metrics.listing(0);
         self.last_view.store(now(), Ordering::Relaxed);
         let c = self.db.lock();
-        let n = db::resolve(&c, &self.cfg.path(path)?)?;
+        let n = db::resolve(&c, &self.config().path(path)?)?;
         ensure!(n.dir, io(ErrorKind::NotADirectory));
-        db::list(&c, &n.path)
+        let mut list = db::list(&c, &n.path)?;
+        if n.id == ROOT && !self.config().show_accounts {
+            list.retain(|entry| entry.id != ACCOUNTS);
+        }
+        Ok(list)
     }
     pub fn create(&self, input: &str, dir: bool) -> Result<Node> {
         self.create_with(input, dir, None, None)
@@ -183,7 +291,8 @@ impl Engine {
         import: Option<(&Path, u64, &str)>,
         staged: Option<tempfile::NamedTempFile>,
     ) -> Result<Node> {
-        let path = self.cfg.path(input)?;
+        let path = self.config().path(input)?;
+        self.permit_write(&path)?;
         ensure!(
             !source(&path) && path != "/",
             io(ErrorKind::PermissionDenied)
@@ -198,12 +307,25 @@ impl Engine {
         ensure!(par.dir, io(ErrorKind::NotADirectory));
         ensure!(!par.readonly, io(ErrorKind::PermissionDenied));
         let mut n = Node::new(&child(&par.path, leaf(&path)), dir);
-        n.account = db::accounts(&tx)?
-            .into_iter()
-            .filter(|a| a.policy.is_empty())
-            .max_by_key(|a| (a.alias == par.account, a.primary, a.available()))
-            .context("add or enable a writable account before writing")?
-            .alias;
+        let accounts = db::accounts(&tx)?;
+        let policy = &self.config().placement;
+        let preferred = crate::accounts::preference(&tx, &par, policy)?;
+        let estimate = import.map_or(0, |(_, size, _)| size);
+        n.account = choose_by(&accounts, &preferred, estimate, policy)
+            .or_else(|e| {
+                // Offline staging is allowed while awaiting a fresh quota. Final
+                // placement is still re-evaluated inside reserve().
+                accounts
+                    .iter()
+                    .filter(|m| {
+                        m.policy.is_empty()
+                            && !matches!(m.status.as_str(), "auth" | "disabled" | "paused")
+                    })
+                    .max_by_key(|m| (m.alias == preferred, m.primary, m.available()))
+                    .ok_or(e)
+            })?
+            .alias
+            .clone();
         n.pinned = par.pinned;
         if let Some((source, size, digest)) = import {
             n.mark("import");
@@ -233,6 +355,7 @@ impl Engine {
     pub fn confirm_delete(&self, id: &str) -> Result<()> {
         let c = self.db.lock();
         let n = db::node(&c, id)?;
+        self.permit_write(&n.path)?;
         db::writable(&c, &n)?;
         ensure!(
             !n.dir || db::list(&c, &n.path)?.is_empty(),
@@ -246,6 +369,7 @@ impl Engine {
     }
     pub fn delete(&self, id: &str) -> Result<()> {
         let _guard = self.writes[bucket(id)].lock();
+        self.commit_staged(id)?;
         self.confirm_delete(id)?;
         let c = self.db.lock();
         let tx = c.unchecked_transaction()?;
@@ -260,6 +384,7 @@ impl Engine {
         );
         n.deleted = true;
         n.mark("delete");
+        crate::mutation::plan(&tx, &n, &n.path, "delete")?;
         db::save(&tx, &n)?;
         db::record(&tx, id, "delete", &n.path)?;
         tx.commit()?;
@@ -267,7 +392,10 @@ impl Engine {
         Ok(())
     }
     pub fn rename(&self, id: &str, input: &str, replace: bool) -> Result<Node> {
-        let path = self.cfg.path(input)?;
+        let _guard = self.writes[bucket(id)].lock();
+        self.commit_staged(id)?;
+        let path = self.config().path(input)?;
+        self.permit_write(&path)?;
         ensure!(
             !source(&path) && path != "/",
             io(ErrorKind::PermissionDenied)
@@ -275,6 +403,7 @@ impl Engine {
         let c = self.db.lock();
         let tx = c.unchecked_transaction()?;
         let mut n = db::node(&tx, id)?;
+        self.permit_write(&n.path)?;
         db::writable(&tx, &n)?;
         let par = db::resolve(&tx, parent(&path))?;
         ensure!(par.dir && !par.readonly, io(ErrorKind::PermissionDenied));
@@ -334,6 +463,9 @@ impl Engine {
         .to_string();
         n.mark(&state);
         db::relocate(&tx, &mut n, &dest)?;
+        if n.dir && n.state == "rename" {
+            crate::mutation::plan(&tx, &n, &old, "rename")?;
+        }
         db::record(&tx, id, "rename", &old)?;
         tx.commit()?;
         self.notify(&old);
@@ -343,7 +475,13 @@ impl Engine {
     pub fn basic(&self, id: &str, attributes: u32, creation: i64, modified: i64) -> Result<Node> {
         let c = self.db.lock();
         let mut n = db::node(&c, id)?;
+        self.permit_write(&n.path)?;
         db::writable(&c, &n)?;
+        // Overwrite truncates before applying attributes. WinFsp uses this
+        // returned EOF to decide whether the next cached write needs to extend.
+        if let Some((_, size)) = self.staged.lock().get(id) {
+            n.size = *size;
+        }
         if attributes != u32::MAX {
             n.attr = attributes & (1 | 2 | 4 | 32 | 256 | 8192);
         }
@@ -356,15 +494,66 @@ impl Engine {
         db::save(&c, &n)?;
         Ok(n)
     }
+    /// A first partial edit needs a recoverable full base. With no reusable
+    /// blocks, download straight into the unpublished working file. Never
+    /// publish a partial, stale or corrupt base as the user's dirty generation.
+    fn stage_base(&self, n: &Node, temp: &mut tempfile::NamedTempFile) -> Result<()> {
+        if n.state == "clean"
+            && !n.pinned
+            && n.size > BLOCK
+            && !n.remote.is_empty()
+            && self.online()
+            && self.cache_bytes(n)? == 0
+        {
+            let object = db::object(&self.db.lock(), &n.account, &n.remote)?;
+            if let Some(o) = object
+                && o.sha256_checksum.len() == 64
+            {
+                ensure!(
+                    o.id == n.remote
+                        && o.size() == n.size
+                        && !o.trashed
+                        && o.matches_version(&n.version),
+                    "file changed before staging"
+                );
+                ensure!(
+                    db::account(&self.db.lock(), &n.account)?.active(),
+                    "account paused or needs sign-in"
+                );
+                let _stat = self.metrics.download(n.size);
+                self.drive
+                    .download_full(&n.account, &o, temp.as_file_mut())?;
+                ensure!(
+                    temp.as_file().metadata()?.len() == n.size
+                        && crate::provider::hash_file(temp.path())?
+                            .eq_ignore_ascii_case(&o.sha256_checksum),
+                    "incomplete or corrupt base for partial write"
+                );
+                let after = self
+                    .drive
+                    .stat(&n.account, &n.remote)?
+                    .context("remote file no longer available")?;
+                ensure!(
+                    !after.trashed
+                        && after.matches_version(&n.version)
+                        && after.sha256_checksum == o.sha256_checksum,
+                    "file changed during staging"
+                );
+                return Ok(());
+            }
+        }
+        self.copy_content(n, temp.as_file_mut())
+    }
     fn stage(&self, n: &Node, truncate: bool) -> Result<File> {
         ensure!(!n.dir, io(ErrorKind::IsADirectory));
+        self.permit_write(&n.path)?;
         db::writable(&self.db.lock(), n)?;
         let path = self.dirty(&n.id);
         if !path.exists() || matches!(n.state.as_str(), "clean" | "rename") {
-            let mut temp = tempfile::NamedTempFile::new_in(self.cfg.cache.join("dirty"))?;
+            let mut temp = tempfile::NamedTempFile::new_in(self.config().cache.join("dirty"))?;
             if !truncate && n.size > 0 {
                 self.space(n.size)?;
-                self.copy_content(n, temp.as_file_mut())?;
+                self.stage_base(n, &mut temp)?;
             }
             temp.as_file().sync_all()?;
             let c = self.db.lock();
@@ -380,6 +569,89 @@ impl Engine {
             db::save(&c, &current)?;
         }
         Ok(OpenOptions::new().read(true).write(true).open(path)?)
+    }
+    /// Windows issues many small paging writes for one application save. The
+    /// first dirty generation is committed before any bytes change. The actual
+    /// length remains recoverable from the staging file even before Flush.
+    fn stage_open(&self, n: &Node, truncate: bool) -> Result<Arc<Stage>> {
+        if let Some((file, _)) = self.staged.lock().get(&n.id) {
+            return Ok(file.clone());
+        }
+        let f = Arc::new(Stage {
+            file: self.stage(n, truncate)?,
+            direct: Default::default(),
+        });
+        if n.state == "dirty" {
+            // Invalidate any resumable upload for the previous generation.
+            self.finish_write(&n.id, n.size)?;
+        }
+        Ok(f)
+    }
+    pub fn write_open(
+        &self,
+        id: &str,
+        mut offset: u64,
+        bytes: &[u8],
+        append: bool,
+        constrained: bool,
+    ) -> Result<(usize, Node)> {
+        let _stat = self.metrics.write(bytes.len() as u64);
+        let _guard = self.writes[bucket(id)].lock();
+        let mut n = self.get(id)?;
+        if append {
+            offset = n.size
+        }
+        let count = if constrained {
+            bytes.len().min(n.size.saturating_sub(offset) as usize)
+        } else {
+            bytes.len()
+        };
+        if count == 0 {
+            return Ok((0, n));
+        }
+        let end = offset
+            .checked_add(count as u64)
+            .filter(|&v| v <= i64::MAX as u64)
+            .context("write beyond volume limit")?;
+        self.space(end.saturating_sub(n.size))?;
+        let f = self.stage_open(&n, false)?;
+        let _timer = self.metrics.stage_write(count as u64);
+        if (count | offset as usize) & 4095 == 0 {
+            let _span = self.metrics.aligned(count as u64);
+        }
+        let wrote = f.write_at(offset, &bytes[..count], || self.dirty(id))?;
+        ensure!(wrote != 0, io(ErrorKind::WriteZero));
+        n.size = n.size.max(offset + wrote as u64);
+        self.staged.lock().insert(id.to_owned(), (f, n.size));
+        n.modified = now();
+        Ok((wrote, n))
+    }
+    pub fn resize_open(&self, id: &str, size: u64) -> Result<Node> {
+        let _stat = self.metrics.resize(0);
+        let _guard = self.writes[bucket(id)].lock();
+        let mut n = self.get(id)?;
+        self.space(size.saturating_sub(n.size))?;
+        let f = self.stage_open(&n, size == 0)?;
+        f.file.set_len(size)?;
+        self.staged.lock().insert(id.to_owned(), (f, size));
+        n.size = size;
+        n.modified = now();
+        Ok(n)
+    }
+    fn commit_staged(&self, id: &str) -> Result<()> {
+        let staged = self.staged.lock().get(id).cloned();
+        if let Some((f, size)) = staged {
+            let timer = self.metrics.stage_flush(size);
+            f.sync_data()?;
+            drop(timer);
+            self.finish_write(id, size)?;
+        }
+        self.staged.lock().remove(id);
+        Ok(())
+    }
+    pub fn close_write(&self, id: &str) -> Result<()> {
+        let _guard = self.writes[bucket(id)].lock();
+        self.commit_staged(id)
     }
     pub fn write(
         &self,
@@ -434,6 +706,9 @@ impl Engine {
     }
     pub fn flush(&self, id: &str) -> Result<()> {
         let _guard = self.writes[bucket(id)].lock();
+        if self.staged.lock().contains_key(id) {
+            return self.commit_staged(id);
+        }
         let p = self.dirty(id);
         if p.exists() {
             OpenOptions::new().write(true).open(p)?.sync_all()?;
@@ -441,7 +716,11 @@ impl Engine {
         Ok(())
     }
     pub fn flush_all(&self) -> Result<()> {
-        for f in fs::read_dir(self.cfg.cache.join("dirty"))? {
+        let ids: Vec<_> = self.staged.lock().keys().cloned().collect();
+        for id in ids {
+            self.close_write(&id)?;
+        }
+        for f in fs::read_dir(self.config().cache.join("dirty"))? {
             let path = f?.path();
             if path.is_file() {
                 OpenOptions::new().write(true).open(path)?.sync_all()?;
@@ -454,13 +733,32 @@ impl Engine {
         Ok(())
     }
     pub fn read(&self, id: &str, offset: u64, out: &mut [u8]) -> Result<usize> {
-        let count = self.read_content(id, offset, out)?;
+        self.read_open(id, offset, out, &crate::cache::OpenReads::default())
+    }
+    pub(crate) fn read_open(
+        &self,
+        id: &str,
+        offset: u64,
+        out: &mut [u8],
+        reads: &crate::cache::OpenReads,
+    ) -> Result<usize> {
+        let _stat = self.metrics.read(out.len() as u64);
+        let count = self.read_from(id, offset, out, reads)?;
         if offset == 0 && count != 0 {
             self.note_read(id)?;
         }
         Ok(count)
     }
     pub(crate) fn read_content(&self, id: &str, offset: u64, out: &mut [u8]) -> Result<usize> {
+        self.read_from(id, offset, out, &crate::cache::OpenReads::default())
+    }
+    fn read_from(
+        &self,
+        id: &str,
+        offset: u64,
+        out: &mut [u8],
+        reads: &crate::cache::OpenReads,
+    ) -> Result<usize> {
         let n = self.get(id)?;
         ensure!(n.state != "removed", io(ErrorKind::NotFound));
         ensure!(!n.dir, io(ErrorKind::IsADirectory));
@@ -479,11 +777,8 @@ impl Engine {
         if matches!(
             n.state.as_str(),
             "dirty" | "uploading" | "conflict" | "retry" | "blocked" | "replaced"
-        ) && self.dirty(id).is_file()
+        ) && reads.staged(&n, &self.dirty(id), offset, &mut out[..size])?
         {
-            let mut f = File::open(self.dirty(id))?;
-            f.seek(SeekFrom::Start(offset))?;
-            f.read_exact(&mut out[..size])?;
             return Ok(size);
         }
         if n.remote.is_empty()
@@ -498,7 +793,7 @@ impl Engine {
             file.read_exact(&mut out[..size])?;
             return Ok(size);
         }
-        self.read_cached(&n, offset, &mut out[..size])?;
+        self.read_blocks(&n, offset, &mut out[..size], reads)?;
         Ok(size)
     }
     pub fn copy_content(&self, n: &Node, out: &mut File) -> Result<()> {

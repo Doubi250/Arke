@@ -22,8 +22,7 @@ use std::{
 use url::Url;
 
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
-const READ: &str = "https://www.googleapis.com/auth/drive.readonly";
-const WRITE: &str = "https://www.googleapis.com/auth/drive.file";
+const DRIVE: &str = "https://www.googleapis.com/auth/drive";
 #[derive(Deserialize)]
 struct Desktop {
     installed: ClientInfo,
@@ -42,6 +41,8 @@ struct Grant {
 }
 #[derive(Serialize, Deserialize)]
 struct Stored {
+    #[serde(default)]
+    full: bool,
     sub: String,
     refresh_token: String,
 }
@@ -55,6 +56,7 @@ struct User {
 }
 #[derive(Default)]
 struct Bearer {
+    full: bool,
     email: String,
     token: String,
     until: i64,
@@ -97,6 +99,9 @@ impl Auth {
                 && !info.client_secret.is_empty(),
             "invalid desktop OAuth client"
         );
+        self.save_client(&info)
+    }
+    fn save_client(&self, info: &ClientInfo) -> Result<()> {
         fs::create_dir_all(&self.home)?;
         let dest = self.home.join("client.dpapi");
         if dest.exists() {
@@ -144,7 +149,7 @@ impl Auth {
             ("redirect_uri", &redirect),
             ("response_type", "code"),
             ("access_type", "offline"),
-            ("scope", &format!("openid email {READ} {WRITE}")),
+            ("scope", &format!("openid email {DRIVE}")),
             ("prompt", "select_account consent"),
             ("state", &state),
             ("code_challenge", &challenge),
@@ -203,8 +208,8 @@ impl Auth {
             .split_whitespace()
             .collect::<Vec<_>>();
         ensure!(
-            scopes.contains(&READ) && scopes.contains(&WRITE),
-            "both requested Drive permissions are required"
+            scopes.contains(&DRIVE),
+            "full Drive consent is required to edit existing files"
         );
         let sub = self.identify(&grant.access_token)?.sub;
         Ok((
@@ -233,11 +238,18 @@ impl Auth {
         Ok(user)
     }
     pub fn store(&self, alias: &str, sub: String, refresh_token: String) -> Result<()> {
+        self.save_user(
+            alias,
+            &Stored {
+                sub,
+                refresh_token,
+                full: true,
+            },
+        )
+    }
+    fn save_user(&self, alias: &str, user: &Stored) -> Result<()> {
         fs::create_dir_all(&self.home)?;
-        persist(
-            &self.path(alias),
-            &crypt(&serde_json::to_vec(&Stored { sub, refresh_token })?, true)?,
-        )?;
+        persist(&self.path(alias), &crypt(&serde_json::to_vec(user)?, true)?)?;
         self.tokens.lock().remove(alias);
         Ok(())
     }
@@ -276,12 +288,16 @@ impl Auth {
         if user.email_verified {
             token.email = user.email;
         }
+        token.full = grant.scope.as_deref().map_or(saved.full, |scope| {
+            scope.split_whitespace().any(|s| s == DRIVE)
+        });
         if let Some(rotated) = grant.refresh_token {
             persist(
                 &self.path(alias),
                 &crypt(
                     &serde_json::to_vec(&Stored {
                         sub: saved.sub,
+                        full: token.full,
                         refresh_token: rotated,
                     })?,
                     true,
@@ -291,5 +307,250 @@ impl Auth {
         token.until = now() + (grant.expires_in - 90) * 1000;
         token.token = grant.access_token;
         Ok(token.token.clone())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Provision {
+    pool: String,
+    client: ClientInfo,
+    users: Vec<(String, Stored)>,
+    sessions: Vec<(String, Vec<u8>)>,
+    migration: bool,
+}
+
+/// Only the desktop process opens user-selected credential files.
+pub fn desktop_home() -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("no desktop session")?)
+            .join("ArkeDrivePool"),
+    )
+}
+impl Auth {
+    pub fn provision(&self, dest: &Path, member: Option<(&str, String, String)>) -> Result<()> {
+        let users = member
+            .map(|(alias, sub, refresh_token)| {
+                (
+                    alias.to_owned(),
+                    Stored {
+                        sub,
+                        refresh_token,
+                        full: true,
+                    },
+                )
+            })
+            .into_iter()
+            .collect();
+        let payload = Provision {
+            pool: crate::api::config(dest)?.pool,
+            client: self.info()?,
+            users,
+            sessions: vec![],
+            migration: false,
+        };
+        crate::vault::send(dest, serde_json::to_vec(&payload)?)
+    }
+    // This key contains separators that cannot be part of an account alias.
+    // Auth::path hashes the key. A staged grant cannot replace a live one.
+    fn upgrade_key(&self, pool: &str, alias: &str) -> Result<String> {
+        Ok(format!("upgrade/{}/{pool}/{alias}", self.info()?.client_id))
+    }
+
+    fn desktop_accounts(&self, from: &Path) -> Result<(String, Vec<crate::model::Account>)> {
+        let config = crate::api::config(from)?;
+        ensure!(
+            !config.demo && !from.join("service.json").exists(),
+            "expected a desktop profile"
+        );
+        let source = rusqlite::Connection::open_with_flags(
+            from.join("metadata/pool.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let members = crate::db::accounts(&source)?;
+        ensure!(!members.is_empty(), "no accounts to upgrade");
+        Ok((config.pool, members))
+    }
+
+    /// Stage a replacement grant under the interactive user's DPAPI identity.
+    /// No daemon RPC, directory scan or cloud mutation runs during this step.
+    pub fn prepare_grant(
+        &self,
+        from: &Path,
+        alias: &str,
+        show: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
+        crate::index::check_alias(alias)?;
+        let (pool, members) = self.desktop_accounts(from)?;
+        let account = members
+            .iter()
+            .find(|a| a.alias == alias)
+            .context("unknown account key")?;
+        let key = self.upgrade_key(&pool, alias)?;
+        let (sub, token) = self.login(show)?;
+        ensure!(account.sub == sub, "selected a different Google account");
+        ensure!(
+            crate::api::config(from)?.pool == pool,
+            "desktop profile changed"
+        );
+        self.store(&key, sub, token)
+    }
+
+    pub fn check_prepared(&self, from: &Path, discard: bool) -> Result<usize> {
+        let (pool, members) = self.desktop_accounts(from)?;
+        for a in &members {
+            let key = self.upgrade_key(&pool, &a.alias)?;
+            if discard {
+                self.forget(&key)?;
+            } else {
+                self.verify_member(&key, &a.sub)
+                    .with_context(|| format!("check the prepared grant for {}", a.alias))?;
+                ensure!(
+                    self.full_scope(&key)?,
+                    "missing full Drive grant for {}",
+                    a.alias
+                );
+            }
+        }
+        Ok(members.len())
+    }
+
+    pub fn migrate(&self, source: &Path, dest: &Path, prepared: bool) -> Result<()> {
+        let pool = crate::migration::prior(source)?.pool;
+        ensure!(
+            pool == crate::api::config(dest)?.pool,
+            "mismatched source pool"
+        );
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(source.join("session.lock"))?;
+        ensure!(lock.try_lock().is_ok(), "previous daemon is still running");
+        let c = rusqlite::Connection::open_with_flags(
+            source.join("metadata/pool.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let mut users = vec![];
+        let mut used = vec![];
+        for a in crate::db::accounts(&c)? {
+            let key = if prepared {
+                let key = self.upgrade_key(&pool, &a.alias)?;
+                used.push(key.clone());
+                key
+            } else {
+                a.alias.clone()
+            };
+            let saved: Stored =
+                serde_json::from_slice(&crypt(&fs::read(self.path(&key))?, false)?)?;
+            ensure!(
+                saved.sub == a.sub && (!prepared || saved.full),
+                "wrong stored account or scope"
+            );
+            users.push((a.alias, saved));
+        }
+        let mut q = c.prepare("SELECT node,session FROM uploads WHERE session IS NOT NULL")?;
+        let mut sessions = vec![];
+        for row in q.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })? {
+            let (node, data) = row?;
+            sessions.push((node, crypt(&data, false)?));
+        }
+        let payload = Provision {
+            pool,
+            client: self.info()?,
+            users,
+            sessions,
+            migration: true,
+        };
+        crate::vault::send(dest, serde_json::to_vec(&payload)?)?;
+        for key in used {
+            self.forget(&key)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn full_scope(&self, alias: &str) -> Result<bool> {
+        // A restarted service has a persisted cursor but an empty token map.
+        // Resolve the grant before comparing scopes, or every start reindexes.
+        self.token(alias)?;
+        let entry = self
+            .tokens
+            .lock()
+            .get(alias)
+            .cloned()
+            .context("auth: credentials changed")?;
+        Ok(entry.lock().full)
+    }
+    pub fn forget(&self, alias: &str) -> Result<()> {
+        self.invalidate(alias);
+        let path = self.path(alias);
+        if path.is_file() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+}
+
+impl crate::engine::Engine {
+    pub(crate) fn receive_credentials(&self, data: &[u8]) -> Result<()> {
+        let _guard = self.registration.lock();
+        let bundle: Provision =
+            serde_json::from_slice(data).context("invalid encrypted account data")?;
+        ensure!(bundle.pool == self.config().pool, "mismatched pool");
+        let auth = self.drive.auth().context("not Google")?;
+        let pending = self.home.join("handoff.pending");
+        ensure!(
+            bundle.migration == pending.is_file(),
+            "unexpected credential operation"
+        );
+        ensure!(
+            bundle
+                .client
+                .client_id
+                .ends_with(".apps.googleusercontent.com")
+                && !bundle.client.client_secret.is_empty(),
+            "invalid client"
+        );
+        if bundle.migration {
+            let accounts = crate::db::accounts(&self.db.lock())?;
+            ensure!(
+                accounts.len() == bundle.users.len()
+                    && accounts.iter().all(|a| bundle
+                        .users
+                        .iter()
+                        .any(|(alias, s)| alias == &a.alias && s.sub == a.sub)),
+                "unmatched accounts"
+            );
+        } else {
+            ensure!(
+                bundle.users.len() <= 1 && bundle.sessions.is_empty(),
+                "unexpected handoff"
+            );
+        }
+        for (alias, s) in &bundle.users {
+            self.check_member(alias, &s.sub)?;
+        }
+        auth.save_client(&bundle.client)?;
+        for (alias, saved) in bundle.users {
+            auth.save_user(&alias, &saved)?;
+        }
+        if bundle.migration {
+            let c = self.db.lock();
+            let tx = c.unchecked_transaction()?;
+            for (node, bytes) in bundle.sessions {
+                ensure!(
+                    tx.execute(
+                        "UPDATE uploads SET session=? WHERE node=?",
+                        rusqlite::params![crypt(&bytes, true)?, node]
+                    )? == 1,
+                    "unknown upload"
+                );
+            }
+            self.save_members(&tx)?;
+            tx.commit()?;
+            fs::remove_file(pending)?;
+            self.online
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
     }
 }

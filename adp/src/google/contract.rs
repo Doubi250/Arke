@@ -11,7 +11,7 @@ use std::{
     time::Instant,
 };
 
-const GRANT: &str = r#"{"access_token":"unit-A","refresh_token":"test-refresh","expires_in":3600,"scope":"openid email https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file"}"#;
+const GRANT: &str = r#"{"access_token":"unit-A","refresh_token":"test-refresh","expires_in":3600,"scope":"openid email https://www.googleapis.com/auth/drive"}"#;
 const USER: &str = r#"{"sub":"subject-A"}"#;
 const DONE: &str = r#"{"id":"unitID","parents":["parent"],"name":"sample.bin","size":"8388621","version":"7","ownedByMe":true,"isAppAuthorized":true,"capabilities":{"canEdit":true,"canModifyContent":true,"canDownload":true}}"#;
 
@@ -170,7 +170,10 @@ fn desktop_pkce_state_grants_dpapi_and_refresh_identity() -> Result<()> {
         let q = url.query_pairs().into_owned().collect::<HashMap<_, _>>();
         assert_eq!(q["code_challenge_method"], "S256");
         assert_eq!(q["access_type"], "offline");
-        assert!(q["scope"].contains("drive.readonly") && q["scope"].contains("drive.file"));
+        assert_eq!(
+            q["scope"],
+            "openid email https://www.googleapis.com/auth/drive"
+        );
         check = q["code_challenge"].clone();
         let endpoint = q["redirect_uri"].clone();
         assert!(endpoint.starts_with("http://127.0.0.1:"));
@@ -222,20 +225,158 @@ fn desktop_pkce_state_grants_dpapi_and_refresh_identity() -> Result<()> {
     assert_eq!(calls[3].headers["authorization"], "Bearer unit-A");
     Ok(())
 }
+#[test]
+fn prepared_consent_checks_identity_without_touching_the_mounted_grant() -> Result<()> {
+    use crate::{api, db};
+    let r = Rig::new(vec![
+        ok(GRANT),
+        ok(r#"{"sub":"wrong-person"}"#),
+        ok(r#"{"access_token":"unit-A","expires_in":3600,"scope":"openid email"}"#),
+        ok(GRANT),
+        ok(USER),
+        ok(GRANT),
+        ok(USER),
+    ])?;
+    let home = r.dir.path();
+    api::init(home, &Config::default())?;
+    fs::create_dir_all(home.join("metadata"))?;
+    let c = db::open(&home.join("metadata/pool.db"))?;
+    db::put_account(
+        &c,
+        &Account {
+            alias: "A".into(),
+            sub: "subject-A".into(),
+            primary: true,
+            ..Default::default()
+        },
+    )?;
+    let auth = &r.google.auth;
+    auth.store("A", "subject-A".into(), "original".into())?;
+    let path = home.join("auth").join(stable("a") + ".dpapi");
+    let original = fs::read(&path)?;
+    let attempt = || -> Result<()> {
+        let mut worker = None;
+        let result = auth.prepare_grant(home, "A", |url| {
+            let q = Url::parse(url)?
+                .query_pairs()
+                .into_owned()
+                .collect::<HashMap<_, _>>();
+            worker = Some(thread::spawn(move || -> Result<()> {
+                let res = Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(8))
+                    .build()?
+                    .get(&q["redirect_uri"])
+                    .query(&[("state", q["state"].as_str()), ("code", "accepted")])
+                    .send()?;
+                assert_eq!(res.status(), 200);
+                Ok(())
+            }));
+            Ok(())
+        });
+        worker.unwrap().join().unwrap()?;
+        result
+    };
+    assert!(
+        attempt()
+            .unwrap_err()
+            .to_string()
+            .contains("different Google account")
+    );
+    assert!(auth.check_prepared(home, false).is_err());
+    assert!(
+        attempt()
+            .unwrap_err()
+            .to_string()
+            .contains("full Drive consent")
+    );
+    assert!(auth.check_prepared(home, false).is_err());
+    attempt()?;
+    assert_eq!(auth.check_prepared(home, false)?, 1);
+    assert_eq!(fs::read(&path)?, original);
+    for f in fs::read_dir(home.join("auth"))? {
+        let data = fs::read(f?.path())?;
+        assert!(!String::from_utf8_lossy(&data).contains("test-refresh"));
+    }
+    assert_eq!(auth.check_prepared(home, true)?, 1);
+    assert!(auth.check_prepared(home, false).is_err());
+    assert_eq!(fs::read(path)?, original);
+    assert_eq!(r.requests()?.len(), 7);
+    Ok(())
+}
 
 #[test]
-fn drive_counter_only_change_allows_an_immediate_cold_read() -> Result<()> {
+fn chunk_budget_tracks_a_slow_link_without_breaking_drive_granularity() {
+    assert_eq!(next_chunk(BLOCK, Duration::from_secs(5)), 16 * MIB);
+    assert_eq!(next_chunk(BLOCK, Duration::from_secs(40)), 2 * MIB);
+    assert_eq!(next_chunk(BLOCK, Duration::from_millis(400)), 64 * MIB);
+    assert_eq!(
+        next_chunk(BLOCK, Duration::from_millis(3001)) % (256 * 1024),
+        0
+    );
+}
+
+#[test]
+fn restart_with_a_cold_token_uses_only_the_saved_change_cursor() -> Result<()> {
     use crate::{db, lab_tests::lab};
     use std::sync::Arc;
-    let r = Rig::authorized(vec![
-        ok(
-            r#"{"id":"unitID","name":"note","parents":["root"],"version":"1","headRevisionId":"rev1","sha256Checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":"3","appProperties":{"adp":"pool","node":"test"}}"#,
-        ),
-        (206, "Content-Range: bytes 0-2/3\r\n", "abc"),
-        ok(
-            r#"{"id":"unitID","name":"note","parents":["root"],"version":"3","headRevisionId":"rev1","sha256Checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":"3","appProperties":{"node":"test","adp":"pool"}}"#,
-        ),
+    let r = Rig::new(vec![
+        ok(GRANT),
+        ok(r#"{"sub":"A"}"#),
+        ok(r#"{"changes":[],"newStartPageToken":"next"}"#),
     ])?;
+    r.google
+        .auth
+        .store("A", "A".into(), "test-refresh".into())?;
+    let (_dir, _lab, mut engine) = lab(1)?;
+    {
+        let db = engine.db.lock();
+        let mut member = db::account(&db, "A")?;
+        member.cursor = "saved".into();
+        db::put_account(&db, &member)?;
+    }
+    Arc::get_mut(&mut engine).unwrap().drive = Arc::new(r.google);
+    engine.sync_account("A", false)?;
+    let calls = r.server.join().unwrap()?;
+    assert_eq!(calls.len(), 3);
+    assert!(calls[2].path.starts_with("/drive/v3/changes?"));
+    assert_eq!(calls[2].field("pageToken"), "saved");
+    assert_eq!(db::account(&engine.db.lock(), "A")?.cursor, "next");
+    Ok(())
+}
+#[test]
+fn drive_counter_only_change_allows_an_immediate_cold_read() -> Result<()> {
+    for managed in [true, false] {
+        immediate_cold_read(managed)?;
+    }
+    Ok(())
+}
+
+fn immediate_cold_read(managed: bool) -> Result<()> {
+    use crate::{db, lab_tests::lab};
+    use std::sync::Arc;
+    let replies = if managed {
+        vec![
+            ok(
+                r#"{"id":"unitID","name":"note","parents":["root"],"version":"1","headRevisionId":"rev1","sha256Checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":"3","appProperties":{"adp":"pool","node":"test"}}"#,
+            ),
+            (206, "Content-Range: bytes 0-2/3\r\n", "abc"),
+            ok(
+                r#"{"id":"unitID","name":"note","parents":["root"],"version":"3","headRevisionId":"rev1","sha256Checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":"3","appProperties":{"node":"test","adp":"pool"}}"#,
+            ),
+        ]
+    } else {
+        vec![
+            ok(
+                r#"{"id":"unitID","name":"note","parents":["root"],"version":"1","headRevisionId":"rev1","sha256Checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":"3"}"#,
+            ),
+            (206, "Content-Range: bytes 0-2/3\r\n", "abc"),
+            ok(
+                r#"{"id":"unitID","name":"note","parents":["root"],"version":"3","headRevisionId":"rev1","sha256Checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":"3"}"#,
+            ),
+        ]
+    };
+    let r = Rig::authorized(replies)?;
     let (_dir, _lab, mut pool) = lab(1)?;
     Arc::get_mut(&mut pool).unwrap().drive = Arc::new(r.google);
     let file = pool.drive.stat("A", "unitID")?.unwrap();
@@ -253,6 +394,67 @@ fn drive_counter_only_change_allows_an_immediate_cold_read() -> Result<()> {
     assert_eq!(pool.cache_bytes(&node)?, 3);
     let requests = r.server.join().unwrap()?;
     assert!(requests[2].field("fields").contains("headRevisionId"));
+    Ok(())
+}
+
+#[test]
+fn continuous_media_is_verified_before_publication_and_on_the_final_byte() -> Result<()> {
+    const FILE: &str = r#"{"id":"unitID","name":"note","parents":["root"],"version":"1","headRevisionId":"rev1","sha256Checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":"3"}"#;
+    let object: Remote = serde_json::from_str(FILE)?;
+    let mut n = Node::new("/note", false);
+    n.remote = object.id.clone();
+    n.version = object.version_key();
+    let r = Rig::authorized(vec![
+        ok("abc"),
+        ok(FILE),
+        ok("abc"),
+        ok(DONE),
+        ok("abd"),
+        ok(FILE),
+        ok("ab"),
+    ])?;
+    let mut stream = r.google.sequential("A", &object)?.unwrap();
+    assert_eq!(stream.next(&n, 0)?.unwrap(), b"abc");
+    assert!(r.google.sequential("A", &object).is_err());
+    let mut corrupt = r.google.sequential("A", &object)?.unwrap();
+    assert!(corrupt.next(&n, 0).is_err());
+    assert!(r.google.sequential("A", &object).is_err());
+    let calls = r.requests()?;
+    assert_eq!(calls.len(), 9);
+    assert_eq!(calls[2].field("alt"), "media");
+    assert!(calls[3].field("fields").contains("headRevisionId"));
+    Ok(())
+}
+
+#[test]
+fn sequential_media_stops_on_seek_revision_and_early_eof() -> Result<()> {
+    use crate::media::Media;
+    use std::io::Cursor;
+    let data = vec![9; BLOCK as usize + 17];
+    let file = Remote {
+        id: "id".into(),
+        size: Some(data.len().to_string()),
+        head_revision_id: "v".into(),
+        sha256_checksum: crate::transfer::hex(&data),
+        ..Default::default()
+    };
+    let mut n = Node::new("/large", false);
+    n.remote = file.id.clone();
+    n.version = file.version_key();
+    let mut reader = Media::open(Cursor::new(data), &file, ())?;
+    assert_eq!(reader.next(&n, 0)?.unwrap().len() as u64, BLOCK);
+    assert_eq!(reader.next(&n, 1)?.unwrap(), vec![9; 17]);
+    let mut short = Media::open(std::io::empty(), &file, ())?;
+    assert!(short.next(&n, 0).is_err());
+    assert!(short.next(&n, 1)?.is_none());
+    n.version = "new".into();
+    assert!(short.next(&n, 0)?.is_none());
+    let gate = std::sync::Arc::new(crate::limits::Gate::<3>::default());
+    let a = gate.stream().unwrap();
+    let _b = gate.stream().unwrap();
+    assert!(gate.stream().is_none());
+    drop(a);
+    assert!(gate.stream().is_some());
     Ok(())
 }
 

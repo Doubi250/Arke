@@ -8,20 +8,171 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::params;
 use std::{fs, io::ErrorKind, path::PathBuf};
 
+/// A file context is bound to one node. Keep only its last two sources so that
+/// read-ahead can run past a block boundary without reopening the previous block.
+/// Never reuse a file after a local edit, a remote revision or a switch between
+/// staged content and clean blocks.
+#[derive(Default)]
+pub(crate) struct OpenReads {
+    sources: parking_lot::Mutex<std::collections::VecDeque<Source>>,
+    sequential: bool,
+    media: parking_lot::Mutex<Option<crate::media::Media>>,
+}
+struct Source {
+    generation: u64,
+    revision: String,
+    part: Option<u64>,
+    file: std::sync::Arc<fs::File>,
+}
+impl OpenReads {
+    pub(crate) fn new(sequential: bool) -> Self {
+        Self {
+            sequential,
+            ..Default::default()
+        }
+    }
+    pub(crate) fn streaming(&self) -> bool {
+        self.sequential && self.media.lock().is_some()
+    }
+    fn next_block(
+        &self,
+        engine: &Engine,
+        n: &Node,
+        part: u64,
+        request: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        if !self.sequential {
+            return Ok(None);
+        }
+        let mut active = self.media.lock();
+        if part == 0
+            && request >= 64 * 1024
+            && n.size > BLOCK
+            && !n.pinned
+            && n.state == "clean"
+            && n.version.starts_with("revision:")
+            && engine.cache_bytes(n)? == 0
+        {
+            let remote = db::object(&engine.db.lock(), &n.account, &n.remote)?;
+            if let Some(o) = remote
+                && !o.trashed
+                && o.id == n.remote
+                && o.size() == n.size
+                && o.version_key() == n.version
+            {
+                *active = engine.drive.sequential(&n.account, &o)?;
+                if active.is_some() {
+                    drop(engine.metrics.sequence(n.size));
+                }
+            }
+        }
+        let Some(stream) = active.as_mut() else {
+            return Ok(None);
+        };
+        match stream.next(n, part) {
+            Ok(Some(data)) => Ok(Some(data)),
+            Ok(None) => {
+                active.take();
+                Ok(None)
+            }
+            Err(e) => {
+                active.take();
+                self.sources.lock().clear();
+                // Reject all cached portions of this failed response. A newer
+                // version may already be cached by another reader.
+                let db = engine.db.lock();
+                let current = db::node(&db, &n.id)?;
+                if current.version == n.version && current.remote == n.remote {
+                    engine.drop_cached_content(&db, n)?;
+                }
+                Err(e)
+            }
+        }
+    }
+    fn lookup(&self, node: &Node, part: Option<u64>) -> Option<std::sync::Arc<fs::File>> {
+        self.sources
+            .lock()
+            .iter()
+            .find(|source| {
+                source.generation == node.generation
+                    && source.revision == node.version
+                    && source.part == part
+            })
+            .map(|source| source.file.clone())
+    }
+    fn remember(&self, n: &Node, part: Option<u64>, file: fs::File) {
+        let mut recent = self.sources.lock();
+        recent.push_front(Source {
+            generation: n.generation,
+            revision: n.version.clone(),
+            part,
+            file: std::sync::Arc::new(file),
+        });
+        recent.truncate(2);
+    }
+    pub(crate) fn staged(
+        &self,
+        n: &Node,
+        path: &std::path::Path,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<bool> {
+        if let Some(f) = self.lookup(n, None) {
+            read_at(&f, offset, out)?;
+            return Ok(true);
+        }
+        let f = match fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        read_at(&f, offset, out)?;
+        self.remember(n, None, f);
+        Ok(true)
+    }
+}
+fn read_at(file: &fs::File, mut offset: u64, mut out: &mut [u8]) -> Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !out.is_empty() {
+        let got = file.seek_read(out, offset)?;
+        ensure!(got != 0, std::io::Error::from(ErrorKind::UnexpectedEof));
+        out = &mut out[got..];
+        offset += got as u64;
+    }
+    Ok(())
+}
+
+// Four requests can receive media concurrently. Two extra workers can
+// verify revisions and commit blocks while those four receive data.
+pub const READ_AHEAD_WORKERS: u64 = 6;
+pub(crate) const READ_AHEAD_QUEUE: u64 = 2 * READ_AHEAD_WORKERS;
+
 impl Engine {
     /// Resolve only the requested slice on a hit. Sequential Win32 reads often ask for
     /// 64 KiB at a time, so reading the entire 8 MiB block on every call is expensive.
     fn block(&self, n: &Node, part: u64, skip: u64, out: &mut [u8]) -> Result<()> {
-        use std::io::{Read, Seek, SeekFrom};
+        self.read_block(n, part, skip, out, &OpenReads::default())
+    }
+    fn read_block(
+        &self,
+        n: &Node,
+        part: u64,
+        skip: u64,
+        out: &mut [u8],
+        reads: &OpenReads,
+    ) -> Result<()> {
+        if let Some(f) = reads.lookup(n, Some(part)) {
+            return read_at(&f, skip, out);
+        }
         let _single = self.blocks[(bucket(&n.id) + part as usize) % 127].lock();
         let path = self.cache_file(n, part);
         let begin = part * BLOCK;
         let count = BLOCK.min(n.size.saturating_sub(begin));
         let hit = match fs::File::open(&path) {
-            Ok(mut f) if f.metadata()?.len() == count => {
+            Ok(f) if f.metadata()?.len() == count => {
                 if !out.is_empty() {
-                    f.seek(SeekFrom::Start(skip))?;
-                    f.read_exact(out)?;
+                    read_at(&f, skip, out)?;
+                    reads.remember(n, Some(part), f);
                 }
                 true
             }
@@ -34,21 +185,27 @@ impl Engine {
             let account = db::account(&self.db.lock(), &n.account)?;
             ensure!(account.active(), "account paused or needs sign-in");
             self.space(count)?;
-            let data = self.drive.range(&n.account, &n.remote, begin, count)?;
+            let _stat = self.metrics.download(count);
+            let data = if let Some(data) = reads.next_block(self, n, part, out.len())? {
+                data
+            } else {
+                let _request = self.metrics.range_fetch(count);
+                let data = self.drive.range(&n.account, &n.remote, begin, count)?;
+                // Each independent HTTP response needs its own version check.
+                let after = self
+                    .drive
+                    .stat(&n.account, &n.remote)?
+                    .context("remote file no longer available")?;
+                ensure!(
+                    !after.trashed && after.matches_version(&n.version),
+                    "file changed during read, refresh the folder"
+                );
+                data
+            };
             ensure!(data.len() as u64 == count, "short remote read");
-            // A change feed can be several minutes behind an edit in the web client.
-            // Never associate a block from a different Drive revision with this cache key.
-            let after = self
-                .drive
-                .stat(&n.account, &n.remote)?
-                .context("remote file no longer available")?;
             let current = self.get(&n.id)?;
             ensure!(
-                !after.trashed
-                    && after.matches_version(&n.version)
-                    && !current.deleted
-                    && current.version == n.version
-                    && current.remote == n.remote,
+                !current.deleted && current.version == n.version && current.remote == n.remote,
                 "file changed during read, refresh the folder"
             );
             persist(&path, &data)?;
@@ -65,14 +222,17 @@ impl Engine {
             .execute(params![n.id, n.version, part as i64, count as i64, now()])?;
         Ok(())
     }
-    /// Only consecutive reads crossing the 75% boundary enqueue the next block.
+    /// The Google provider limits the total number of concurrent media requests.
+    /// Share the same block locks as foreground reads and cap queued work.
     /// No thumbnails, searches or directory listings enqueue original file data.
     pub fn prefetch_next(&self, id: &str, part: u64) {
         if !self.online() {
             return;
         }
         let mut queue = self.prefetch.lock();
-        if queue.len() < 8 {
+        if queue.len() < READ_AHEAD_QUEUE as usize
+            && !queue.iter().any(|(n, p)| n == id && *p == part)
+        {
             queue.push_back((id.to_string(), part));
             self.readers.notify_one();
         }
@@ -86,13 +246,16 @@ impl Engine {
                 continue;
             };
             drop(q);
+            let _storage = self.storage.read();
             let open = self.handles.lock().contains_key(&id);
             if self.online()
                 && open
                 && let Ok(n) = self.get(&id)
                 && !n.deleted
                 && n.state == "clean"
+                && !n.virtual_doc()
                 && part * BLOCK < n.size
+                && !self.cache_file(&n, part).is_file()
                 && let Err(e) = self.block(&n, part, 0, &mut [])
             {
                 self.events.publish(
@@ -103,12 +266,21 @@ impl Engine {
         }
     }
     pub fn read_cached(&self, n: &Node, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.read_blocks(n, offset, out, &OpenReads::default())
+    }
+    pub(crate) fn read_blocks(
+        &self,
+        n: &Node,
+        offset: u64,
+        out: &mut [u8],
+        reads: &OpenReads,
+    ) -> Result<()> {
         let mut copied = 0;
         while copied < out.len() {
             let pos = offset + copied as u64;
             let skip = pos % BLOCK;
             let len = (out.len() - copied).min((BLOCK - skip) as usize);
-            self.block(n, pos / BLOCK, skip, &mut out[copied..copied + len])?;
+            self.read_block(n, pos / BLOCK, skip, &mut out[copied..copied + len], reads)?;
             copied += len;
         }
         Ok(())
@@ -227,7 +399,7 @@ impl Engine {
     pub(crate) fn drop_cached_content(&self, c: &rusqlite::Connection, n: &Node) -> Result<()> {
         unlink(
             &self
-                .cfg
+                .config()
                 .cache
                 .join("thumbnails")
                 .join(stable(&format!("{}:{}", n.id, n.version))),
@@ -247,11 +419,17 @@ impl Engine {
     pub fn evict(&self, minimum: u64) -> Result<()> {
         let c = self.db.lock();
         let total=c.query_row("SELECT COALESCE(sum(bytes),0) FROM blocks JOIN nodes ON nodes.id=blocks.node WHERE pinned=0 OR deleted=1 OR blocks.version != json_extract(nodes.data,'$.version')",[],|r|r.get::<_,i64>(0))? as u64;
-        let mut need = minimum.max(total.saturating_sub(self.cfg.cache_max));
-        if need == 0 {
+        let config = self.config();
+        let cutoff = match config.cleanup.as_str() {
+            "week" => now() - 7 * 86400000,
+            "month" => now() - 30_i64 * 86400000,
+            _ => 0,
+        };
+        let mut need = minimum.max(total.saturating_sub(config.cache_max));
+        if need == 0 && cutoff == 0 {
             return Ok(());
         }
-        let mut stmt=c.prepare("SELECT node,version,part,bytes FROM blocks JOIN nodes ON nodes.id=blocks.node WHERE pinned=0 OR deleted=1 OR blocks.version != json_extract(nodes.data,'$.version') ORDER BY touched")?;
+        let mut stmt=c.prepare("SELECT node,version,part,bytes,touched FROM blocks JOIN nodes ON nodes.id=blocks.node WHERE nodes.state NOT IN ('dirty','uploading','conflict','blocked','retry') AND (pinned=0 OR deleted=1 OR blocks.version != json_extract(nodes.data,'$.version')) ORDER BY touched")?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -259,10 +437,14 @@ impl Engine {
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, version, part, bytes) in rows {
+        for (id, version, part, bytes, touched) in rows {
+            if need == 0 && touched >= cutoff {
+                break;
+            }
             if self.handles.lock().contains_key(&id) {
                 continue;
             }
@@ -277,9 +459,6 @@ impl Engine {
                 params![n.id, n.version, part],
             )?;
             need = need.saturating_sub(bytes as u64);
-            if need == 0 {
-                break;
-            }
         }
         Ok(())
     }
@@ -319,7 +498,7 @@ impl Engine {
     }
     pub fn thumbnail(&self, n: &Node) -> Result<PathBuf> {
         ensure!(!n.deleted && !n.remote.is_empty(), "no remote thumbnail");
-        let dir = self.cfg.cache.join("thumbnails");
+        let dir = self.config().cache.join("thumbnails");
         let path = dir.join(stable(&format!("{}:{}", n.id, n.version)));
         if path.is_file() {
             return Ok(path);
@@ -334,9 +513,12 @@ impl Engine {
         Ok(path)
     }
     pub fn trim_thumbnails(&self) -> Result<()> {
+        self.trim_to(self.config().thumbnails_max)
+    }
+    pub(crate) fn trim_to(&self, limit: u64) -> Result<()> {
         let mut items = Vec::new();
         let mut total = 0;
-        for entry in fs::read_dir(self.cfg.cache.join("thumbnails"))? {
+        for entry in fs::read_dir(self.config().cache.join("thumbnails"))? {
             let entry = entry?;
             let meta = entry.metadata()?;
             if !meta.is_file() {
@@ -351,7 +533,7 @@ impl Engine {
         }
         items.sort_by_key(|v| v.0);
         for (_, path, len) in items {
-            if total <= self.cfg.thumbnails_max {
+            if total <= limit {
                 break;
             }
             unlink(&path)?;

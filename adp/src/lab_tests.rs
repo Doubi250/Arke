@@ -27,6 +27,11 @@ pub fn lab(count: usize) -> Result<(tempfile::TempDir, Arc<Lab>, Arc<Engine>)> {
         db::put_account(
             &pool.db.lock(),
             &Account {
+                full_scope: true,
+                personal_root: "root".into(),
+                display_alias: String::new(),
+                reserve_bytes: None,
+                reserve_percent: None,
                 alias: alias.clone(),
                 sub: alias.clone(),
                 root: "root".into(),
@@ -55,13 +60,13 @@ fn disk_write_survives_restart() -> Result<()> {
     pool.write(&f.id, 0, b"abcdef", false, false)?;
     pool.write(&f.id, 2, b"XYZ", false, false)?;
     pool.flush(&f.id)?;
-    let cfg = pool.cfg.clone();
+    let cfg = pool.config().as_ref().clone();
     drop(pool);
     let p = Engine::open(dir.path(), cfg, drive)?;
     assert_eq!(
         p.stat(&format!(
             "{}:\\TEST\\你好.txt",
-            p.cfg.letter.to_ascii_lowercase()
+            p.config().letter.to_ascii_lowercase()
         ))?
         .path,
         "/Test/你好.txt"
@@ -74,11 +79,13 @@ fn disk_write_survives_restart() -> Result<()> {
     assert!(p.create("/@accounts/fake", false).is_err());
     Ok(())
 }
+#[path = "v2_tests.rs"]
+mod v2;
 #[test]
 #[ignore = "requires installed WinFsp and a free W: drive"]
 fn windows_mount() -> Result<()> {
     let (_dir, _drive, pool) = lab(2)?;
-    let root = PathBuf::from(format!("{}:\\", pool.cfg.letter));
+    let root = PathBuf::from(format!("{}:\\", pool.config().letter));
     ensure!(!root.exists(), "test letter already in use");
     let mut host = volume::mount(pool.clone())?;
     let base = root.join("中文 Office");
@@ -167,7 +174,7 @@ fn pool_offline_cache_and_rebuild() -> Result<()> {
     p.sync_account("A", false)?;
     assert_eq!(p.stat("/Renamed/笔记.txt")?.remote, file.remote);
     let db2 = tempfile::tempdir()?;
-    let rebuilt = Engine::open(db2.path(), p.cfg.clone(), p.drive.clone())?;
+    let rebuilt = Engine::open(db2.path(), p.config().as_ref().clone(), p.drive.clone())?;
     rebuilt.register("A", "A", true)?;
     rebuilt.sync_account("A", true)?;
     assert_eq!(rebuilt.stat("/Renamed/笔记.txt")?.id, file.id);
@@ -306,8 +313,8 @@ fn million_names() -> Result<()> {
     assert_eq!(query("99-9999-archive")?.len(), 1);
     eprintln!("Cold name index and query {:?}", started.elapsed());
     let mut timings = vec![];
-    for i in 0..25 {
-        let word = format!("{:02}-{:04}-archive", i * 3, i * 384);
+    for i in 0..31 {
+        let word = format!("{:02}-{:04}-archive", i * 3, i * 320);
         let start = Instant::now();
         let hits = query(&word)?;
         timings.push(start.elapsed());
@@ -317,7 +324,7 @@ fn million_names() -> Result<()> {
     let started = Instant::now();
     assert_eq!(p.list("/group-86")?.len(), 10000);
     let listing = started.elapsed();
-    let root = PathBuf::from(format!("{}:\\", p.cfg.letter));
+    let root = PathBuf::from(format!("{}:\\", p.config().letter));
     ensure!(!root.exists(), "test letter busy");
     let mut host = volume::mount(p.clone())?;
     let started = Instant::now();
@@ -329,7 +336,7 @@ fn million_names() -> Result<()> {
     let mut list_time = vec![];
     let mut first_time = vec![];
     let mut status_time = vec![];
-    for num in 0..25 {
+    for num in 0..31 {
         let path = format!("group-{num:02}");
         let start = Instant::now();
         assert_eq!(p.list(&format!("/{path}"))?.len(), 10000);
@@ -347,8 +354,8 @@ fn million_names() -> Result<()> {
     first_time.sort_unstable();
     status_time.sort_unstable();
     eprintln!(
-        "25 distinct 10k directories P95: SQLite {:?}, WinFsp first {:?}, pool summary {:?}",
-        list_time[23], first_time[23], status_time[23]
+        "31 distinct 10k directories P95: SQLite {:?}, WinFsp first {:?}, pool summary {:?}",
+        list_time[29], first_time[29], status_time[29]
     );
     let mut memory = PROCESS_MEMORY_COUNTERS::default();
     // SAFETY: the pseudo-handle refers to this test process and the counter buffer is writable.
@@ -361,10 +368,10 @@ fn million_names() -> Result<()> {
     };
     ensure!(ok != 0, "could not measure process");
     eprintln!(
-        "Warm 25 samples p50 {:?}, p95 {:?}, max {:?}. 10k SQLite {:?}, WinFsp first {:?}, all {:?}. Working set {} MiB, peak {} MiB",
-        timings[12],
-        timings[23],
-        timings[24],
+        "Warm 31 samples p50 {:?}, p95 {:?}, max {:?}. 10k SQLite {:?}, WinFsp first {:?}, all {:?}. Working set {} MiB, peak {} MiB",
+        timings[15],
+        timings[29],
+        timings[30],
         listing,
         first,
         all,
@@ -391,7 +398,7 @@ fn lost_success_response_after_restart_reuses_the_committed_object() -> Result<(
         .into_iter()
         .find(|o| o.property("node") == n.id)
         .unwrap();
-    let cfg = p.cfg.clone();
+    let cfg = p.config().as_ref().clone();
     drop(p);
     let p = Engine::open(tmp.path(), cfg, d.clone())?;
     p.sync_account("A", false)?;
@@ -482,6 +489,62 @@ fn import_can_be_read_pending_and_never_modifies_a_changed_external_source() -> 
     Ok(())
 }
 #[test]
+fn unmount_drains_a_delayed_cleanup_but_refuses_a_held_handle() -> Result<()> {
+    let (_dir, _, p) = lab(1)?;
+    p.hold("test");
+    p.hold("test");
+    p.close("test");
+    assert!(p.wait_closed().is_err());
+    let other = p.clone();
+    let close = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        other.close("test");
+    });
+    p.wait_closed()?;
+    close.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn cold_partial_edit_keeps_one_recoverable_copy_and_checks_revision() -> Result<()> {
+    use crate::provider::Drive;
+    let (tmp, d, p) = members(1)?;
+    let bytes = vec![17u8; (BLOCK + 8192) as usize];
+    let n = put(&p, "/partial.bin", &bytes)?;
+    p.release(&n.id)?;
+    let mut remote = d.stat("A", &n.remote)?.unwrap();
+    remote.name = "changed.bin".into();
+    d.external("A", remote)?;
+    assert!(p.write(&n.id, BLOCK - 1, b"replace", false, false).is_err());
+    assert_eq!(p.get(&n.id)?.state, "clean");
+    assert!(!p.dirty(&n.id).exists());
+    p.sync_account("A", false)?;
+    let current = p.stat("/changed.bin")?;
+    p.release(&current.id)?;
+    let before = p.metrics.snapshot();
+    p.write(&current.id, BLOCK - 1, b"replace", false, false)?;
+    p.flush(&current.id)?;
+    let after = p.metrics.snapshot();
+    assert_eq!(
+        after["download"]["calls"].as_u64().unwrap()
+            - before["download"]["calls"].as_u64().unwrap(),
+        1
+    );
+    assert_eq!(p.cache_bytes(&current)?, 0);
+    let cfg = (*p.config()).clone();
+    drop(p);
+    let pool = Engine::open(tmp.path(), cfg, d)?;
+    pool.online
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut restored = [0; 9];
+    pool.read(&current.id, BLOCK - 2, &mut restored)?;
+    assert_eq!(&restored, b"\x11replace\x11");
+    pool.read(&current.id, 0, &mut restored)?;
+    assert_eq!(restored, [17; 9]);
+    Ok(())
+}
+
+#[test]
 fn pin_failure_rolls_back_and_changed_remote_bytes_are_not_cached() -> Result<()> {
     use crate::provider::Drive;
     let (_tmp, d, p) = members(2)?;
@@ -520,6 +583,14 @@ fn scoped_queries_and_directory_badges_do_not_hydrate_content() -> Result<()> {
     p.create("/A/Pending.txt", false)?;
     let rows = p.dispatch("directory.states", &json!({"path":"/a"}), &a)?;
     assert_eq!(rows, json!([{"name":"Pending.txt","state":"dirty"}]));
+    let page = p.dispatch("directory.entries", &json!({"path":"/a"}), &a)?;
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page["items"][0]["remote"], false);
+    assert_eq!(page["items"][1]["name"], "Report.TXT");
+    assert_eq!(page["items"][1]["state"], "clean");
+    assert_eq!(page["items"][1]["remote"], true);
+    assert_eq!(page["items"][1]["account"], hits[0].account);
+    assert_eq!(p.cache_bytes(&n)?, 0);
     Ok(())
 }
 
@@ -622,7 +693,7 @@ fn lost_database_restores_members_roots_preferences_and_content() -> Result<()> 
         db::accounts(&rusqlite::Connection::open(&backup)?)?.len(),
         2
     );
-    let cfg = p.cfg.clone();
+    let cfg = p.config().as_ref().clone();
     p.release(&doc.id)?;
     drop(p);
     let root = tmp.path().join("metadata");
@@ -746,7 +817,7 @@ fn low_space_keeps_dirty_bytes_and_rejects_growth() -> Result<()> {
     let n = p.create("/pending", false)?;
     p.write(&n.id, 0, b"protected", false, false)?;
     p.flush(&n.id)?;
-    let mut cfg = p.cfg.clone();
+    let mut cfg = p.config().as_ref().clone();
     drop(p);
     cfg.min_free = u64::MAX;
     let p = Engine::open(tmp.path(), cfg, d)?;
@@ -809,7 +880,7 @@ fn retained_migration_has_one_writable_path_even_after_rebuild() -> Result<()> {
         p.sync_account(a, true)?;
     }
     check(&p)?;
-    let cfg = p.cfg.clone();
+    let cfg = p.config().as_ref().clone();
     drop(p);
     let dir = tmp.path().join("metadata");
     fs::rename(dir.join("pool.db"), dir.join("original.db"))?;
@@ -875,7 +946,7 @@ fn abrupt_exit_on_either_side_of_sqlite_commit_is_atomic() -> Result<()> {
         let n = p.create("/before", false)?;
         p.write(&n.id, 0, b"saved", false, false)?;
         p.flush(&n.id)?;
-        let cfg = p.cfg.clone();
+        let cfg = p.config().as_ref().clone();
         drop(p);
         let child = std::process::Command::new(std::env::current_exe()?)
             .current_dir(tmp.path())

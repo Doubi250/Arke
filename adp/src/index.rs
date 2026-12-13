@@ -1,10 +1,10 @@
 //! Account membership, initial enumeration, incremental updates and account-scoped visibility.
 use crate::{db, engine::Engine, model::*, provider::*};
-use anyhow::{Result, bail, ensure};
-use rusqlite::{Connection, params};
+use anyhow::{Result, ensure};
+use rusqlite::params;
 use std::collections::HashSet;
 
-fn stamp(s: &str) -> Option<i64> {
+pub(crate) fn stamp(s: &str) -> Option<i64> {
     s.parse::<jiff::Timestamp>()
         .ok()
         .map(|t| t.as_millisecond())
@@ -21,9 +21,37 @@ pub fn check_alias(s: &str) -> Result<()> {
     Ok(())
 }
 impl Engine {
+    /// Detached accounts keep their index identity for future reattachment.
+    pub fn member_key(&self, subject: &str) -> Result<String> {
+        let c = self.db.lock();
+        let mut taken = HashSet::new();
+        let mut statement =
+            c.prepare("SELECT alias,sub FROM accounts UNION ALL SELECT alias,sub FROM detached")?;
+        let mut keys = statement.query([])?;
+        while let Some(item) = keys.next()? {
+            let key = item.get::<_, String>(0)?;
+            if item.get::<_, String>(1)? == subject {
+                return Ok(key);
+            }
+            taken.insert(key.to_ascii_uppercase());
+        }
+        for account in db::accounts(&c)? {
+            taken.insert(account.label().to_ascii_uppercase());
+        }
+        ('A'..='Z')
+            .map(|c| c.to_string())
+            .chain((1..).map(|n| format!("Account{n}")))
+            .find(|key| !taken.contains(&key.to_ascii_uppercase()))
+            .ok_or_else(|| anyhow::anyhow!("no available key"))
+    }
     pub fn check_member(&self, alias: &str, sub: &str) -> Result<()> {
         check_alias(alias)?;
         let members = db::accounts(&self.db.lock())?;
+        let reused=self.db.lock().query_row("SELECT EXISTS(SELECT 1 FROM detached WHERE (alias=? OR sub=?) AND NOT(alias=? AND sub=?))",params![alias,sub,alias,sub],|r|r.get::<_,bool>(0))?;
+        ensure!(
+            !reused,
+            "use the original account key to reattach this member"
+        );
         for a in &members {
             if a.alias.eq_ignore_ascii_case(alias) || a.sub == sub {
                 ensure!(
@@ -44,9 +72,15 @@ impl Engine {
         ensure!(self.online(), "offline");
         self.check_member(alias, subject)?;
         let email = self.drive.verify_member(alias, subject)?;
+        let personal_root = self.drive.personal_root(alias)?;
+        let full_scope = self.drive.full_scope(alias)?;
         let existing = db::accounts(&self.db.lock())?
             .into_iter()
             .find(|a| a.alias == alias);
+        ensure!(
+            self.validation.is_none() || existing.is_some(),
+            "only reauthorize existing members during acceptance"
+        );
         let quota = self.drive.quota(alias)?;
         let mut page = String::new();
         let mut roots = vec![];
@@ -68,7 +102,7 @@ impl Engine {
         );
         let root = if let Some(o) = roots.pop() {
             ensure!(
-                o.property("adp") == self.cfg.pool,
+                o.property("adp") == self.config().pool,
                 "existing pool {} found; restore the matching pool configuration",
                 o.property("adp")
             );
@@ -84,7 +118,7 @@ impl Engine {
                 id: self.drive.generate(alias)?,
                 name: "ArkeDrivePool".into(),
                 parent: "root".into(),
-                pool: self.cfg.pool.clone(),
+                pool: self.config().pool.clone(),
                 node: ROOT.into(),
                 directory: true,
                 ..Default::default()
@@ -99,6 +133,11 @@ impl Engine {
             ensure!(a.root == root.id, "original managed root is missing")
         }
         let a = Account {
+            display_alias: prev.map(|a| a.display_alias.clone()).unwrap_or_default(),
+            full_scope,
+            personal_root,
+            reserve_bytes: prev.and_then(|a| a.reserve_bytes),
+            reserve_percent: prev.and_then(|a| a.reserve_percent),
             alias: alias.into(),
             sub: subject.into(),
             email,
@@ -112,7 +151,7 @@ impl Engine {
             used: quota.used,
             reserved: 0,
             checked: now(),
-            cursor: prev.map(|a| a.cursor.clone()).unwrap_or_default(),
+            cursor: String::new(),
             message: String::new(),
         };
         if a.primary {
@@ -125,6 +164,7 @@ impl Engine {
             }
         }
         db::put_account(&tx, &a)?;
+        tx.execute("DELETE FROM detached WHERE alias=?", [alias])?;
         db::put_object(&tx, alias, &root, "local")?;
         db::bind(&tx, ROOT, alias, &a.root)?;
         db::save(&tx, &crate::recovery::source_root(&a))?;
@@ -199,22 +239,31 @@ impl Engine {
         result
     }
     fn sync_inner(&self, alias: &str, full: bool) -> Result<()> {
-        let a = db::account(&self.db.lock(), alias)?;
+        let mut a = db::account(&self.db.lock(), alias)?;
         ensure!(a.active(), "account is paused");
+        let full =
+            full || a.personal_root.is_empty() || a.full_scope != self.drive.full_scope(alias)?;
         if full || a.checked < now() - 900_000 || matches!(a.status.as_str(), "offline" | "limited")
         {
             self.quota(alias)?;
         }
         let mut cursor = a.cursor.clone();
         if full || cursor.is_empty() {
-            self.drive.verify_member(alias, &a.sub)?;
+            a.email = self.drive.verify_member(alias, &a.sub)?;
+            let personal = self.drive.personal_root(alias)?;
+            ensure!(
+                a.personal_root.is_empty() || a.personal_root == personal,
+                "auth: personal root changed"
+            );
+            a.personal_root = personal;
+            a.full_scope = self.drive.full_scope(alias)?;
             let root = self.drive.stat(alias, &a.root)?;
             ensure!(
                 root.as_ref().is_some_and(|r| r.dir()
                     && !r.trashed
                     && r.owned_by_me
                     && r.is_app_authorized
-                    && r.property("adp") == self.cfg.pool
+                    && r.property("adp") == self.config().pool
                     && r.property("node") == ROOT),
                 "managed root unavailable or does not belong to this account"
             );
@@ -227,7 +276,7 @@ impl Engine {
                     let c = self.db.lock();
                     let tx = c.unchecked_transaction()?;
                     for f in batch.rows {
-                        db::put_object(&tx, alias, &f, &epoch)?;
+                        db::observe(&tx, alias, &f, &epoch)?;
                     }
                     tx.commit()?;
                 }
@@ -276,18 +325,18 @@ impl Engine {
             let tx = c.unchecked_transaction()?;
             let mut modified = vec![];
             for change in batch.rows {
-                if let Some(f) = change.file
-                    && !f.trashed
-                {
-                    db::put_object(&tx, alias, &f, "delta")?;
-                    modified.push(f.id);
-                } else {
-                    self.removed(&tx, &a, &change.id)?;
+                if let Some(f) = change.file {
+                    if !db::observe(&tx, alias, &f, "delta")? {
+                        continue;
+                    }
+                    if !f.trashed {
+                        modified.push(f.id);
+                        continue;
+                    }
                 }
+                self.removed(&tx, &a, &change.id)?;
             }
-            for id in modified {
-                self.materialize(&tx, &a, &id, &mut HashSet::new())?;
-            }
+            self.project_delta(&tx, &a, modified)?;
             let mut current = db::account(&tx, alias)?;
             cursor = if batch.next.is_empty() {
                 batch.cursor
@@ -295,6 +344,9 @@ impl Engine {
                 batch.next.clone()
             };
             current.cursor = cursor.clone();
+            current.email.clone_from(&a.email);
+            current.full_scope = a.full_scope;
+            current.personal_root = a.personal_root.clone();
             db::put_account(&tx, &current)?;
             tx.commit()?;
             if batch.next.is_empty() {
@@ -303,207 +355,19 @@ impl Engine {
         }
         Ok(())
     }
-    fn removed(&self, c: &Connection, a: &Account, id: &str) -> Result<()> {
-        if id == a.root {
-            bail!("managed root is no longer available")
-        }
-        if let Some(mut n) = db::bound(c, &a.alias, id)? {
-            if n.state == "clean" {
-                c.execute(
-                    "DELETE FROM bindings WHERE account=? AND remote=?",
-                    params![a.alias, id],
-                )?;
-                let others = db::bindings(c, &n.id)?;
-                if let Some((alias, remote)) = others.first() {
-                    if n.account == a.alias {
-                        n.account = alias.clone();
-                        n.remote = remote.clone();
-                    }
-                } else {
-                    n.deleted = true;
-                    n.state = "removed".into();
-                    self.drop_cached_content(c, &n)?;
-                    if n.dir {
-                        for mut child in db::descendants(c, &n.path)? {
-                            if child.account == a.alias && child.state == "clean" {
-                                child.deleted = true;
-                                child.state = "removed".into();
-                                self.drop_cached_content(c, &child)?;
-                                db::save(c, &child)?;
-                            }
-                        }
-                    }
-                }
-                db::save(c, &n)?;
-                self.notify(&n.path);
-            } else if n.state != "delete" && !n.deleted {
-                db::set_error(c, &n.id, "conflict", "source removed or permission revoked")?;
-            }
-        }
-        c.execute(
-            "DELETE FROM objects WHERE account=? AND remote=?",
-            params![a.alias, id],
-        )?;
-        Ok(())
-    }
-    pub(crate) fn materialize(
-        &self,
-        c: &Connection,
-        a: &Account,
-        id: &str,
-        seen: &mut HashSet<String>,
-    ) -> Result<Option<Node>> {
-        if id == a.root {
-            return Ok(Some(db::node(c, ROOT)?));
-        }
-        ensure!(
-            seen.insert(id.into()) && seen.len() <= 256,
-            "cyclic or excessively deep cloud ancestry"
-        );
-        let Some(o) = db::object(c, &a.alias, id)? else {
-            return Ok(None);
-        };
-        // A completed trash operation may still have a local object row when a
-        // full listing is replayed. Only an explicit untrash may bring it back.
-        if o.trashed {
-            return Ok(None);
-        }
-        let current = db::bound(c, &a.alias, id)?;
-        if let Some(n) = &current {
-            if self.active.lock().contains(&n.id) {
-                return Ok(current);
-            }
-            if !matches!(n.state.as_str(), "clean" | "removed" | "trashed") {
-                if !n.deleted
-                    && !n.version.is_empty()
-                    && n.account == a.alias
-                    && !o.matches_version(&n.version)
-                {
-                    db::set_error(
-                        c,
-                        &n.id,
-                        "conflict",
-                        "remote version changed during local edit",
-                    )?;
-                }
-                return Ok(current);
-            }
-            if o.matches_version(&n.version) && !n.deleted && !n.dir && (o.writable() || n.readonly)
-            {
-                return Ok(current);
-            }
-        }
-        // Migration preserves the old Drive object. Keep it readable in the
-        // owner's source view without creating a second editable pool file.
-        let retained = !o.dir()
-            && o.property("adp") == self.cfg.pool
-            && c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM retained WHERE account=? AND remote=?)",
-                params![a.alias, id],
-                |r| r.get::<_, bool>(0),
-            )?;
-        let parent_node = if retained {
-            db::resolve(c, &child(SOURCES, &a.alias))?
-        } else if o.parent() == a.root {
-            db::node(c, ROOT)?
-        } else if let Some(p) = db::bound(c, &a.alias, o.parent())?
-            && !p.deleted
-        {
-            p
-        } else if let Some(p) = self.materialize(c, a, o.parent(), seen)? {
-            p
-        } else {
-            db::resolve(c, &child(SOURCES, &a.alias))?
-        };
-        let managed = !source(&parent_node.path);
-        let tagged = o.property("adp") == self.cfg.pool
-            && uuid::Uuid::parse_str(o.property("node")).is_ok()
-            && !matches!(o.property("node"), ROOT | ACCOUNTS);
-        let key = if managed && tagged {
-            o.property("node").to_owned()
-        } else {
-            stable(&format!("{}:{}", a.sub, id))
-        };
-        if let Some(pending) = db::get(c, &key)?
-            && !matches!(pending.state.as_str(), "clean" | "removed" | "trashed")
-            && current.is_none()
-        {
-            return Ok(Some(pending));
-        }
-        let mut n = if let Some(n) = current {
-            n
-        } else if let Some(n) = db::get(c, &key)?
-            && (n.remote == id && n.account == a.alias || n.dir && o.dir() && managed && tagged)
-        {
-            if n.dir && n.account != a.alias && !n.deleted {
-                db::bind(c, &n.id, &a.alias, id)?;
-                return Ok(Some(n));
-            }
-            n
-        } else {
-            let mut n = Node::new("", o.dir());
-            n.id = if db::get(c, &key)?.is_some() {
-                stable(&format!("{}:{id}", a.sub))
-            } else {
-                key
-            };
-            n
-        };
-        if n.dir && n.account != a.alias && !n.account.is_empty() && !n.deleted {
-            return Ok(Some(n));
-        }
-        if n.path.is_empty() {
-            n.pinned = parent_node.pinned;
-        }
-        let version = o.version_key();
-        if n.version != version && !n.version.is_empty() && !n.dir {
-            self.drop_cached_content(c, &n)?;
-        }
-        n.mime = o.mime_type.clone();
-        n.link = o.web_view_link.clone();
-        let name = if n.virtual_doc() {
-            format!("{}.url", o.name)
-        } else {
-            o.name.clone()
-        };
-        let path = db::available_name(c, &parent_node.path, &name, &n.id)?;
-        let previous = n.path.clone();
-        n.size = if n.virtual_doc() {
-            n.shortcut().len() as u64
-        } else {
-            o.size()
-        };
-        n.account = a.alias.clone();
-        n.remote = id.into();
-        n.version = version;
-        n.deleted = false;
-        n.state = "clean".into();
-        n.message.clear();
-        n.created = stamp(&o.created_time).unwrap_or(n.created);
-        n.modified = stamp(&o.modified_time).unwrap_or(n.modified);
-        n.readonly = !managed || parent_node.readonly || !o.writable() || n.virtual_doc();
-        n.updated = now();
-        n.synced = n.updated;
-        if !previous.is_empty() && previous != path {
-            db::relocate(c, &mut n, &path)?;
-            self.notify(&previous);
-        } else {
-            n.path = path;
-            db::save(c, &n)?;
-        }
-        db::bind(c, &n.id, &a.alias, id)?;
-        self.notify(&n.path);
-        Ok(Some(n))
-    }
     pub fn bind_folder(&self, path: &str, alias: &str) -> Result<()> {
         let c = self.db.lock();
-        let mut n = db::resolve(&c, &self.cfg.path(path)?)?;
+        let mut n = db::resolve(&c, &self.config().path(path)?)?;
         n.writeable()?;
         ensure!(n.dir, "select a directory");
         let account = db::account(&c, alias)?;
         ensure!(account.eligible(), "target not ready");
         n.account = account.alias;
-        db::save(&c, &n)
+        let tx = c.unchecked_transaction()?;
+        tx.execute("INSERT INTO folder_preferences VALUES(?,?) ON CONFLICT(node) DO UPDATE SET account=excluded.account",params![n.id,n.account])?;
+        db::save(&tx, &n)?;
+        tx.commit()?;
+        Ok(())
     }
 }
 pub fn error_status(message: &str) -> &'static str {

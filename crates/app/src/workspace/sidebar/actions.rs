@@ -24,7 +24,7 @@ impl Workspace {
     ) {
         match event {
             SidebarEvent::Pool(view) => {
-                crate::adp::panel::open_view(Arc::clone(&self.services.shell), None, *view, cx);
+                crate::adp::panel::open_view(None, *view, cx);
             }
             SidebarEvent::PoolSearch(query) => self.search_computer((*query).into(), window, cx),
             SidebarEvent::Open { path, modifiers } => {

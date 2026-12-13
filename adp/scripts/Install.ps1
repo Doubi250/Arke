@@ -4,6 +4,8 @@ param(
     [ValidatePattern('^[D-Z]$')][string]$Drive = 'G',
     [string]$Cache,
     [switch]$Login,
+    [switch]$Service,
+    [string]$Proxy,
     [switch]$NoShortcut,
     [switch]$NoMount
 )
@@ -15,9 +17,13 @@ if (!(Test-Path -LiteralPath "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x64.dll
 }
 $target = Join-Path $env:LOCALAPPDATA 'Programs\ArkeDrivePool'
 $state = Join-Path $env:LOCALAPPDATA 'ArkeDrivePool'
+$globalState=Join-Path $env:ProgramData 'ArkeDrivePool'
 $first = !(Test-Path -LiteralPath "$state\config.toml")
-if ($first -and [IO.Directory]::Exists($Drive + ':\')) {throw "Drive $Drive is in use. Pass -Drive X to select a free letter."}
-$files = 'adp.exe','adpd.exe','arke.exe','commit.txt','portable','README.md','LICENSE','NOTICE','THIRD_PARTY_LICENSES.md','THIRD_PARTY_NOTICES.md','WinFsp-License.txt','ADP-LICENSES.txt','Install.ps1','Open.ps1','Uninstall.ps1','Test-GoogleDrivePool.ps1','SHA256FILES'
+if (!$NoShortcut -and (Test-Path -LiteralPath "$globalState\service.json")) {$Service=$true}
+if ($Service -and !([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Run service installation from an elevated PowerShell'}
+if (!$Service -and (Test-Path -LiteralPath "$state\config.pre-service.toml")) {throw 'Parked legacy profile. Use the service upgrade or rollback procedure.'}
+if (!$Service -and $first -and [IO.Directory]::Exists($Drive + ':\')) {throw "Drive $Drive is in use. Pass -Drive X to select a free letter."}
+$files = 'adp.exe','adpd.exe','arke.exe','commit.txt','portable','README.md','LICENSE','NOTICE','THIRD_PARTY_LICENSES.md','THIRD_PARTY_NOTICES.md','WinFsp-License.txt','ADP-LICENSES.txt','Install.ps1','Install-Service.ps1','Remove-Service.ps1','Open.ps1','Uninstall.ps1','Test-GoogleDrivePool.ps1','SHA256FILES'
 $checks = @{}
 foreach ($line in Get-Content -LiteralPath "$PSScriptRoot\SHA256FILES") {
     if ($line -cnotmatch '^([0-9a-f]{64})  ([a-zA-Z0-9_./-]+)$') {throw 'Invalid checksum entry'}
@@ -35,7 +41,13 @@ if ($PSScriptRoot -ne $target) {
     if (Test-Path -LiteralPath $target) {
         if (!(Test-Path -LiteralPath "$target\commit.txt")) {throw "Unrecognized install folder $target"}
         $busy = Get-Process arke,adp,adpd -ErrorAction SilentlyContinue | Where-Object { $_.Path -and (Split-Path $_.Path) -eq $target }
-        if ($busy) {throw "Exit the portable Arke app and run $target\adp.exe unmount before updating"}
+        if ($busy | Where-Object ProcessName -in 'arke','adpd') {throw "Exit this Arke edition, unmount and stop its portable daemon (v2: adp.exe call pool.stop). Keep an installed Windows service running."}
+        if ($busy) {
+            $null=& "$PSScriptRoot\adp.exe" shell --restore
+            foreach ($program in $busy) {
+                if (!$program.WaitForExit(3000)) {throw 'Finish open command-line operations first'}
+            }
+        }
         $was = (Get-Content -Raw -LiteralPath "$target\commit.txt").Trim()
         if ($was -cnotmatch '^[0-9a-f]{40}$') {throw 'Invalid previous version marker'}
         if ($was -ne (Get-Content -Raw -LiteralPath "$PSScriptRoot\commit.txt").Trim()) {
@@ -58,10 +70,26 @@ if ($PSScriptRoot -ne $target) {
     }
 }
 $adp = Join-Path $target adp.exe
-if ($first) {
+if ($Service) {
+    $options = @{Drive=$Drive}
+    if ($Cache) {$options.Cache=$Cache}
+    if ($Proxy) {$options.Proxy=$Proxy}
+    if (Test-Path -LiteralPath "$globalState\service.json") {
+        $installed=Join-Path $env:ProgramFiles 'ArkeDrivePool'
+        $options.Update=$true
+        $update=$Proxy -or (Get-FileHash -LiteralPath "$installed\adpd.exe").Hash -ne $checks['adpd.exe'] -or (Get-FileHash -LiteralPath "$installed\adp.exe").Hash -ne $checks['adp.exe']
+        if ($update) {& "$target\Install-Service.ps1" @options}
+        $running=& $adp --json status | ConvertFrom-Json
+        if (!$running.service -or $running.demo -or $running.owner -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {throw 'Unexpected service identity'}
+    } else {
+        if (!$first) {$options.From=$state}
+        & "$target\Install-Service.ps1" @options
+    }
+} elseif ($first) {
     $options = @('init','--drive',$Drive)
     if ($Cache) {$options += @('--cache',$Cache)}
-    & $adp @options
+    $env:ADP_HOME=$state
+    try {& $adp @options} finally {$env:ADP_HOME=$null}
 }
 if (!$NoShortcut) {
     $shell = New-Object -ComObject WScript.Shell
@@ -71,17 +99,24 @@ if (!$NoShortcut) {
     $lnk.Arguments = "-NoProfile -WindowStyle Hidden -File ""$target\Open.ps1"""
     $lnk.IconLocation = "$target\arke.exe,0"
     $lnk.WorkingDirectory = $target
-    $lnk.Description = 'Mount Arke Drive Pool and start portable Arke'
+    $lnk.Description = 'Open Arke and Google Drive'
     $lnk.Save()
-    if ($Login) {
+    if ($Login -or $Service) {
         $lnk = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'Arke Drive Pool.lnk'))
-        $lnk.TargetPath = $adp
-        $lnk.Arguments = 'mount'
+        $lnk.TargetPath=(Get-Command pwsh.exe).Source
+        $lnk.Arguments="-NoProfile -WindowStyle Hidden -File ""$target\Open.ps1"" -ShellOnly"
         $lnk.WindowStyle = 7
         $lnk.WorkingDirectory = $target
         $lnk.Save()
     }
 }
-if (!$NoMount) {& $adp mount}
+if ($Service) {
+    (Get-Content -LiteralPath "$globalState\service.json" -Raw|ConvertFrom-Json).pool | Set-Content -LiteralPath "$target\service.link" -Encoding utf8NoBOM
+    & "$target\Open.ps1" -ShellOnly
+}
+if (!$NoMount -and !$Service) {
+    & $adp mount
+    if (!$NoShortcut) {Start-Process -FilePath $adp -WindowStyle Hidden -WorkingDirectory $target -ArgumentList 'shell'}
+}
 Write-Host "Installed $target. See README.md for Google setup."
 Write-Host 'WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos · https://github.com/winfsp/winfsp'

@@ -355,7 +355,7 @@ impl Explorer {
             (None, None) if pictured => div().into_any_element(),
             (None, None) => icon_body(kind_icon(file_kind(entry), icon)),
         };
-        let name = self.shown_name_of(entry);
+        let name = self.tile_caption(entry);
         // A picture's name shows when hovered (or always while it is renamed); anything else's
         // under its icon.
         let caption = match rename {

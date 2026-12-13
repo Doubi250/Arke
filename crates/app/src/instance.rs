@@ -150,6 +150,7 @@ pub(crate) fn encode(req: &Request) -> Vec<u8> {
             let bench = match open.bench {
                 None => "",
                 Some(BenchMode::Startup) => "startup",
+                Some(BenchMode::Relist) => "relist",
                 Some(BenchMode::Scroll) => "scroll",
                 Some(BenchMode::ScrollGrid) => "scroll-grid",
             };
@@ -191,6 +192,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Request> {
             let path = as_path(fields.next()?);
             let bench = match as_string(fields.next()?)?.as_str() {
                 "" => None,
+                "relist" => Some(BenchMode::Relist),
                 "scroll" => Some(BenchMode::Scroll),
                 "scroll-grid" => Some(BenchMode::ScrollGrid),
                 _ => Some(BenchMode::Startup),

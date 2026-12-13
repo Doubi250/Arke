@@ -25,7 +25,7 @@ pub struct Google {
     api: String,
     media: String,
     metadata: crate::limits::Gate<4>,
-    downloads: crate::limits::Gate<4>,
+    downloads: std::sync::Arc<crate::limits::Gate<4>>,
     thumbnails: crate::limits::Gate<4>,
 }
 fn string(v: &Value, key: &str) -> String {
@@ -84,6 +84,14 @@ fn rows(v: &mut Value, field: &str) -> Result<Vec<Remote>> {
             .unwrap_or_else(|| json!([])),
     )?)
 }
+/// Target ten seconds per request to amortize round trips on high-latency
+/// links while keeping resumable checkpoints. Drive accepts a partial prefix and
+/// reports the next byte in its Range header. Keep the server's offset.
+fn next_chunk(bytes: u64, elapsed: Duration) -> u64 {
+    const UNIT: u64 = 256 * 1024;
+    let per_window = bytes.saturating_mul(10_000) / (elapsed.as_millis() as u64).max(1);
+    per_window.clamp(2 * MIB, 64 * MIB) / UNIT * UNIT
+}
 fn received(r: &Response) -> Result<u64> {
     match r.headers().get(header::RANGE) {
         Some(h) => Ok(h
@@ -100,6 +108,10 @@ impl Google {
     pub fn new(home: &Path) -> Result<Self> {
         let http = Client::builder()
             .user_agent("ArkeDrivePool/0.1")
+            // A fresh TLS connection over a high RTT proxy can exhaust a
+            // small HTTP/2 flow-control window before one range has arrived.
+            .http2_initial_stream_window_size(BLOCK as u32)
+            .http2_initial_connection_window_size(4 * BLOCK as u32)
             .timeout(Duration::from_secs(120))
             .connect_timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::none())
@@ -163,6 +175,23 @@ impl Google {
         };
         Ok((req.query(&[("fields", FIELDS)]), value))
     }
+    fn media_request(&self, a: &str, object: &Remote) -> Result<Response> {
+        let stream = checked(
+            self.send(
+                a,
+                self.http
+                    .get(self.file(&object.id)?)
+                    .query(&[("alt", "media")])
+                    .timeout(Duration::from_secs(1200)),
+            )?,
+        )?;
+        ensure!(
+            stream.status() == StatusCode::OK
+                && stream.content_length().is_none_or(|n| n == object.size()),
+            "invalid full response size"
+        );
+        Ok(stream)
+    }
     fn session_url(&self, url: &str) -> Result<Url> {
         #[cfg(test)]
         if self.media.starts_with("http://127.0.0.1:")
@@ -201,10 +230,11 @@ impl Google {
                 _ => return Ok(checked(res)?.json().map_err(reqwest::Error::without_url)?),
             }
         }
+        let mut chunk = BLOCK;
         loop {
             ensure!(sent <= size, "invalid upload resume offset");
             f.seek(SeekFrom::Start(sent))?;
-            let count = (size - sent).min(BLOCK);
+            let count = (size - sent).min(chunk);
             let mut data = vec![0; count as usize];
             f.read_exact(&mut data)?;
             let mut req = self
@@ -217,11 +247,14 @@ impl Google {
                     format!("bytes {sent}-{}/{size}", sent + count - 1),
                 );
             }
+            let start = std::time::Instant::now();
             let res = self.send(a, req.header(header::CONTENT_LENGTH, count).body(data))?;
             match res.status().as_u16() {
                 308 => {
                     let next = received(&res)?;
                     ensure!(next > sent && next <= size, "retry: no upload progress");
+                    ensure!(next <= sent + count, "invalid upload receipt");
+                    chunk = next_chunk(next - sent, start.elapsed());
                     sent = next;
                     progress(session, sent)?;
                 }
@@ -235,6 +268,19 @@ impl Google {
     }
 }
 impl Drive for Google {
+    fn personal_root(&self, alias: &str) -> Result<String> {
+        let o = self
+            .stat(alias, "root")?
+            .context("personal Drive unavailable")?;
+        ensure!(o.dir() && !o.trashed, "invalid Drive root");
+        Ok(o.id)
+    }
+    fn auth(&self) -> Option<&Auth> {
+        Some(&self.auth)
+    }
+    fn full_scope(&self, alias: &str) -> Result<bool> {
+        self.auth.full_scope(alias)
+    }
     fn verify_member(&self, alias: &str, subject: &str) -> Result<String> {
         self.auth.verify_member(alias, subject)
     }
@@ -377,10 +423,37 @@ impl Drive for Google {
                 "range not aligned"
             );
         }
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(size as usize + 1);
         res.take(size + 1).read_to_end(&mut out)?;
         ensure!(out.len() as u64 == size, "invalid download size");
         Ok(out)
+    }
+    fn sequential(&self, a: &str, object: &Remote) -> Result<Option<crate::media::Media>> {
+        let Some(permit) = self.downloads.stream() else {
+            return Ok(None);
+        };
+        let response = self.media_request(a, object)?;
+        let reader = crate::media::Media::open(response, object, permit)?;
+        // Issue this GET after Drive has selected the media for the active
+        // response. No bytes can reach the cache before the identity check.
+        let current = self
+            .stat(a, &object.id)?
+            .context("remote file no longer available")?;
+        ensure!(
+            !current.trashed && current.version_key() == object.version_key(),
+            "file changed before sequential read"
+        );
+        Ok(Some(reader))
+    }
+    fn download_full(&self, a: &str, object: &Remote, out: &mut File) -> Result<()> {
+        let _permit = self.downloads.enter();
+        let stream = self.media_request(a, object)?;
+        let bytes = std::io::copy(
+            &mut std::io::BufReader::with_capacity(1024 * 1024, stream.take(object.size() + 1)),
+            out,
+        )?;
+        ensure!(bytes == object.size(), "incomplete direct download");
+        Ok(())
     }
     fn put(
         &self,

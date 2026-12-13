@@ -14,10 +14,19 @@ pub struct Volume {
 }
 pub struct Handle {
     id: String,
+    cleaned: std::sync::atomic::AtomicBool,
     dirs: DirBuffer,
     last_read: std::sync::atomic::AtomicU64,
+    prefetched: std::sync::atomic::AtomicU64,
+    parts: u64,
+    sequential: bool,
+    reads: crate::cache::OpenReads,
 }
 fn status(e: anyhow::Error) -> FspError {
+    #[cfg(test)]
+    if std::env::var_os("ADP_TEST_LIVE").is_some() && !e.is::<std::io::Error>() {
+        eprintln!("live volume error: {e}");
+    }
     if let Ok(io) = e.downcast::<std::io::Error>() {
         return io.into();
     }
@@ -55,11 +64,25 @@ fn info(n: &Node) -> FileInfo {
         ..Default::default()
     }
 }
+// NT create options passed by WinFsp, distinct from Win32 FILE_FLAG_*.
+const FILE_SEQUENTIAL_ONLY: u32 = 4;
+const FILE_RANDOM_ACCESS: u32 = 0x800;
+
 fn name(p: &U16CStr) -> Result<String> {
     p.to_string().map_err(|_| FspError::WIN32(123))
 }
 impl Volume {
-    fn handle(&self, n: &Node, out: &mut OpenFileInfo) -> Handle {
+    fn handle(&self, n: &Node, opt: u32, access: u32, out: &mut OpenFileInfo) -> Handle {
+        // Writer handles already have a durable, file-backed staging area.
+        // Avoid the kernel's second dirty copy and its paging/EOF callbacks.
+        // Read-only opens still benefit from the Windows Cache Manager.
+        if !n.dir && access & (2 | 4) != 0 {
+            // SAFETY: only called from successful synchronous Open/Create
+            // callbacks. The dispatcher owns this thread's Create.Opened union.
+            unsafe {
+                self.with_operation_response(|r| r.Rsp.Create.Opened.set_DisableCache(1));
+            }
+        }
         *out.as_mut() = info(n);
         let s: Vec<_> = n.path.replace('/', "\\").encode_utf16().collect();
         if s.len() * 2 <= out.normalized_name_size() as usize {
@@ -68,8 +91,19 @@ impl Volume {
         self.engine.hold(&n.id);
         Handle {
             id: n.id.clone(),
+            cleaned: false.into(),
             last_read: std::sync::atomic::AtomicU64::new(0),
+            prefetched: std::sync::atomic::AtomicU64::new(0),
+            sequential: opt & FILE_SEQUENTIAL_ONLY != 0,
+            parts: if n.state == "clean" && !n.pinned && opt & FILE_RANDOM_ACCESS == 0 {
+                n.size.div_ceil(BLOCK)
+            } else {
+                0
+            },
             dirs: DirBuffer::new(),
+            reads: crate::cache::OpenReads::new(
+                opt & FILE_SEQUENTIAL_ONLY != 0 && opt & FILE_RANDOM_ACCESS == 0,
+            ),
         }
     }
     fn sd(&self, out: Option<&mut [c_void]>) -> Result<u64> {
@@ -87,6 +121,27 @@ impl Volume {
             }
         }
         Ok(self.sd.len() as u64)
+    }
+    fn look_ahead(&self, h: &Handle, offset: u64) {
+        let first = offset / BLOCK + 1;
+        // Start with a short window. Only expand for a confirmed long
+        // sequential read, so header probes don't fetch a large tail.
+        let depth = if h.sequential && offset >= BLOCK {
+            // A slow early block must not drain every lane behind it.
+            // Bound the queue independently of the HTTP permit count.
+            crate::cache::READ_AHEAD_QUEUE
+        } else if offset >= BLOCK / 2 {
+            crate::cache::READ_AHEAD_WORKERS
+        } else {
+            3
+        };
+        let tail = (first + depth).min(h.parts);
+        let prev = h
+            .prefetched
+            .fetch_max(tail, std::sync::atomic::Ordering::Relaxed);
+        for part in first.max(prev)..tail {
+            self.engine.prefetch_next(&h.id, part);
+        }
     }
     fn stat(&self, h: &Handle) -> Result<Node> {
         self.engine.get(&h.id).map_err(status)
@@ -118,14 +173,16 @@ impl FileSystemContext for Volume {
             .filter(|a| a.eligible())
             .map(Account::available)
             .sum();
-        out.set_volume_label(if self.engine.cfg.demo {
-            "ADP Lab"
-        } else {
-            "Google Drive Pool"
-        });
+        out.set_volume_label(&self.engine.config().volume_name);
         Ok(())
     }
     fn open(&self, p: &U16CStr, opt: u32, access: u32, out: &mut OpenFileInfo) -> Result<Handle> {
+        let _permit = self
+            .engine
+            .mount
+            .admission
+            .try_read()
+            .ok_or(FspError::WIN32(170))?;
         let n = self.engine.stat(&name(p)?).map_err(status)?;
         if opt & 1 != 0 && !n.dir {
             return Err(FspError::WIN32(267));
@@ -133,16 +190,19 @@ impl FileSystemContext for Volume {
         if opt & 64 != 0 && n.dir {
             return Err(FspError::WIN32(5));
         }
+        if access & (2 | 4 | 16 | 64 | 256 | 0x10000) != 0 {
+            self.engine.permit_write(&n.path).map_err(status)?;
+        }
         if n.readonly && !n.dir && access & (2 | 4 | 0x10000) != 0 {
             return Err(FspError::WIN32(5));
         }
-        Ok(self.handle(&n, out))
+        Ok(self.handle(&n, opt, access, out))
     }
     fn create(
         &self,
         p: &U16CStr,
         opt: u32,
-        _access: u32,
+        access: u32,
         attr: u32,
         _sd: Option<&[c_void]>,
         _alloc: u64,
@@ -150,6 +210,12 @@ impl FileSystemContext for Volume {
         reparse: bool,
         out: &mut OpenFileInfo,
     ) -> Result<Handle> {
+        let _permit = self
+            .engine
+            .mount
+            .admission
+            .try_read()
+            .ok_or(FspError::WIN32(170))?;
         if reparse {
             return Err(FspError::WIN32(50));
         }
@@ -158,12 +224,27 @@ impl FileSystemContext for Volume {
             .create(&name(p)?, opt & 1 != 0)
             .map_err(status)?;
         let n = self.engine.basic(&n.id, attr, 0, 0).map_err(status)?;
-        Ok(self.handle(&n, out))
+        Ok(self.handle(&n, opt, access, out))
     }
     fn close(&self, h: Handle) {
-        self.engine.close(&h.id);
+        if !h.cleaned.load(std::sync::atomic::Ordering::Acquire) {
+            self.cleanup(&h, None, 0);
+        }
     }
     fn cleanup(&self, h: &Handle, _p: Option<&U16CStr>, flags: u32) {
+        if h.cleaned.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        if let Err(e) = self.engine.close_write(&h.id) {
+            let _ = db::set_error(
+                &self.engine.db.lock(),
+                &h.id,
+                "conflict",
+                &format!("local staging failure: {e}"),
+            );
+            eprintln!("failed to commit local staging: {e}");
+        }
+        self.engine.close(&h.id);
         if flags & 1 != 0
             && let Err(e) = self.engine.delete(&h.id)
         {
@@ -210,19 +291,26 @@ impl FileSystemContext for Volume {
         Ok(h.dirs.read(marker, buf))
     }
     fn read(&self, h: &Handle, buf: &mut [u8], offset: u64) -> Result<u32> {
-        let count = self.engine.read(&h.id, offset, buf).map_err(status)?;
+        #[cfg(test)]
+        if offset == 0 && std::env::var_os("ADP_TEST_LIVE").is_some() {
+            eprintln!("first read sequential={} size={}", h.sequential, buf.len());
+        }
+        let count = self
+            .engine
+            .read_open(&h.id, offset, buf, &h.reads)
+            .map_err(status)?;
         if count == 0 && !buf.is_empty() {
             return Err(FspError::NTSTATUS(0xc0000011u32 as i32));
         }
         let end = offset + count as u64;
         let last = h.last_read.swap(end, std::sync::atomic::Ordering::Relaxed);
-        if count > 0
-            && offset > 0
-            && offset == last
-            && offset / BLOCK != (end + BLOCK / 4) / BLOCK
-            && offset % BLOCK < 3 * BLOCK / 4
+        if offset == last
+            && end >= 256 * 1024
+            && h.parts > 1
+            && (offset > 0 || h.sequential)
+            && !h.reads.streaming()
         {
-            self.engine.prefetch_next(&h.id, offset / BLOCK + 1);
+            self.look_ahead(h, offset);
         }
         Ok(count as u32)
     }
@@ -237,14 +325,14 @@ impl FileSystemContext for Volume {
     ) -> Result<u32> {
         let (count, n) = self
             .engine
-            .write(&h.id, offset, buf, eof, limit)
+            .write_open(&h.id, offset, buf, eof, limit)
             .map_err(status)?;
         *out = info(&n);
         Ok(count as u32)
     }
     fn flush(&self, h: Option<&Handle>, out: &mut FileInfo) -> Result<()> {
         if let Some(h) = h {
-            self.engine.flush(&h.id).map_err(status)?;
+            self.engine.flush_windows(&h.id).map_err(status)?;
             *out = info(&self.stat(h)?);
         } else {
             self.engine.flush_all().map_err(status)?;
@@ -260,7 +348,7 @@ impl FileSystemContext for Volume {
         _extra: Option<&[u8]>,
         out: &mut FileInfo,
     ) -> Result<()> {
-        let n = self.engine.truncate(&h.id, 0).map_err(status)?;
+        let n = self.engine.resize_open(&h.id, 0).map_err(status)?;
         *out = info(
             &self
                 .engine
@@ -276,13 +364,15 @@ impl FileSystemContext for Volume {
         allocation: bool,
         out: &mut FileInfo,
     ) -> Result<()> {
-        let n = self.stat(h)?;
-        if !allocation || value < n.size {
-            *out = info(&self.engine.truncate(&h.id, value).map_err(status)?);
-        } else {
-            *out = info(&n);
-            out.allocation_size = value.next_multiple_of(4096);
+        if allocation {
+            let n = self.stat(h)?;
+            if value >= n.size {
+                *out = info(&n);
+                out.allocation_size = value.next_multiple_of(4096);
+                return Ok(());
+            }
         }
+        *out = info(&self.engine.resize_open(&h.id, value).map_err(status)?);
         Ok(())
     }
     fn set_basic_info(
@@ -339,34 +429,35 @@ impl NotifyingFileSystemContext<Vec<String>> for Volume {
 pub fn mount(engine: Arc<Engine>) -> anyhow::Result<FileSystemHost<Volume>> {
     let _init = winfsp::winfsp_init()
         .map_err(|e| anyhow::anyhow!("WinFsp initialization failed: {e:?}"))?;
-    let letter = engine.cfg.letter;
+    let config = engine.config();
+    let letter = config.letter;
     let mut params = VolumeParams::new();
+    if config.mount_type == "network" {
+        params.prefix(format!(r"\ADP\{}", &config.pool[..8]));
+    }
+    let sd = security::descriptor(&engine.owner, &config.access)?;
     params
         .filesystem_name("ADP")
-        .prefix(format!(r"\ADP\{}", &engine.cfg.pool[..8]))
-        .volume_serial_number(0x41445031)
+        .volume_serial_number(u32::from_str_radix(&config.pool[..8], 16)?)
         .sector_size(512)
         .sectors_per_allocation_unit(8)
         .max_component_length(255)
-        .file_info_timeout(500)
+        .file_info_timeout(u32::MAX)
+        .dir_info_timeout(350)
+        .security_timeout(500)
         .volume_info_timeout(3000)
         .unicode_on_disk(true)
         .case_preserved_names(true)
         .case_sensitive_search(false)
         .flush_and_purge_on_cleanup(true)
         .post_cleanup_when_modified_only(false)
-        .persistent_acls(false)
+        .persistent_acls(true)
         .pass_query_directory_pattern(false);
     let mut opts = FileSystemParams::default_params(params);
     opts.use_dir_info_by_name = true;
-    let mut host = FileSystemHost::<Volume>::new_with_timer::<Vec<String>, 500>(
-        opts,
-        Volume {
-            engine,
-            sd: security::descriptor()?,
-        },
-    )
-    .map_err(|e| anyhow::anyhow!("create WinFsp volume: {e:?}"))?;
+    let mut host =
+        FileSystemHost::<Volume>::new_with_timer::<Vec<String>, 500>(opts, Volume { engine, sd })
+            .map_err(|e| anyhow::anyhow!("create WinFsp volume: {e:?}"))?;
     host.mount(&format!("{letter}:"))
         .map_err(|e| anyhow::anyhow!("mount {letter}: {e:?}"))?;
     host.start()
