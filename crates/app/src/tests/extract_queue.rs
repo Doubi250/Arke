@@ -211,6 +211,23 @@ fn a_second_extraction_waits_in_the_line_and_can_be_cancelled(cx: &mut TestAppCo
         "not refused"
     );
 
+    // The UI marks a job queued before its worker enters the line. Wait for
+    // both workers to publish the new length before checking their positions.
+    wait_until_app(
+        cx,
+        &view,
+        "both extractions have entered the line",
+        |_, cx| {
+            let jobs = OpCenter::jobs(cx);
+            jobs.len() == 2
+                && jobs.iter().all(|job| {
+                    job.progress
+                        .queue_total
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        == 2
+                })
+        },
+    );
     // The list shows both as queued, newest first, each with its Cancel.
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();

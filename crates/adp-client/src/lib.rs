@@ -94,6 +94,46 @@ pub fn verify_volume(letter: char, pool: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// A service in session 0 cannot see a user's local drive mappings. Reject a
+/// collision before the service can detach the current volume. The daemon also
+/// checks its own namespace and clients verify the mounted volume separately.
+#[cfg(windows)]
+fn check_mount_target(session: &Value, method: &str, args: &Value) -> io::Result<()> {
+    let target = match method {
+        "settings.apply" | "settings.preview" => args["patch"]["letter"].as_str(),
+        "mount.start" | "mount.remount" if session["mounted"] == false => {
+            session["volume"].as_str()
+        }
+        _ => return Ok(()),
+    };
+    let Some(letter) = target
+        .and_then(|s| s.chars().next())
+        .map(|c| c.to_ascii_uppercase())
+    else {
+        return Ok(());
+    };
+    if !letter.is_ascii_uppercase()
+        || (session["mounted"] == true
+            && session["volume"]
+                .as_str()
+                .is_some_and(|v| v.starts_with(letter)))
+    {
+        return Ok(());
+    }
+    // SAFETY: GetLogicalDrives takes no pointers and reads the caller's drive mask.
+    let drives = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    if drives == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if drives & (1 << (letter as u8 - b'A')) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "drive letter already in use in this Windows session",
+        ));
+    }
+    Ok(())
+}
+
 /// Validated user-session discovery record. A stale record still needs a live handshake.
 pub fn runtime(root: &Path) -> io::Result<Value> {
     let data = serde_json::from_slice(&fs::read(root.join("runtime.json"))?)?;
@@ -165,6 +205,8 @@ pub fn call(
     #[cfg(windows)]
     opts.security_qos_flags(0x10000); // SECURITY_IDENTIFICATION
     let pipe = endpoint(session)?;
+    #[cfg(windows)]
+    check_mount_target(session, method, args)?;
     let start = Instant::now();
     let mut file = loop {
         match opts.read(true).write(true).open(pipe) {
@@ -225,6 +267,34 @@ pub fn call(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn changing_letters_checks_drives_visible_to_the_caller()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let drive = std::env::var("SystemDrive")?;
+        let letter = drive
+            .chars()
+            .next()
+            .ok_or("missing system drive letter")?
+            .to_ascii_lowercase();
+        let current = if letter == 'v' { "U:\\" } else { "V:\\" };
+        let session = json!({"mounted":true,"volume":current});
+        for method in ["settings.preview", "settings.apply"] {
+            let err = check_mount_target(&session, method, &json!({"patch":{"letter":letter}}))
+                .err()
+                .ok_or("system drive is occupied")?;
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            check_mount_target(&session, method, &json!({"patch":{"show_trash":false}}))?;
+        }
+        let stopped = json!({"mounted":false,"volume":format!("{drive}\\")});
+        let err = check_mount_target(&stopped, "mount.start", &Value::Null)
+            .err()
+            .ok_or("occupied since unmount")?;
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        check_mount_target(&session, "mount.stop", &Value::Null)?;
+        Ok(())
+    }
+
     #[test]
     fn accepts_only_versioned_local_adp_pipe() {
         let pipe = r"\\.\pipe\arke-adp-c923bcf2-98ad-4fa9-a13b-baf6646080ba";
