@@ -44,7 +44,7 @@ function Get-WorkloadStats([double[]]$Samples) {
 function Measure-WorkloadRandom([string]$Path,[bool]$Write) {
     $data=[byte[]]::new(4096)
     $access=if($Write){'ReadWrite'}else{'Read'}
-    $f=[IO.FileStream]::new($Path,'Open',$access,'Read',1,'RandomAccess')
+    $f=[IO.FileStream]::new($Path,'Open',$access,'Read',1,[IO.FileOptions]::RandomAccess)
     $timer=[Diagnostics.Stopwatch]::new()
     try {
         $samples=foreach ($offset in $offsets) {
