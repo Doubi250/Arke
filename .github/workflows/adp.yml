@@ -1,6 +1,8 @@
 name: ADP verified merge and release
 run-name: "ADP · ${{ github.event_name }} · ${{ inputs.mode || 'sync' }} · ${{ inputs.source || 'published releases' }}"
 on:
+  schedule:
+    - cron: '13,43 * * * *'
   workflow_dispatch:
     inputs:
       source:

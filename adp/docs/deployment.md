@@ -1,6 +1,6 @@
 # 部署、升级与自动合并
 
-## 个人安装
+## 独立便携安装
 
 1. 安装 WinFsp 2.2 与 PowerShell 7.4+。从 [Doubi250/Arke Releases](https://github.com/Doubi250/Arke/releases) 的同一个版本下载 Windows x64 ZIP、`SHA256SUMS` 和 `commit.txt`。当前是未签名的预发布包。
 2. 在下载目录打开 PowerShell。以下命令要求目录中使用同一版的校验文件。确认来源和哈希后才执行脚本。
@@ -19,6 +19,15 @@ pwsh -NoProfile -File .\Install.ps1 -Service
 3. 桌面程序位于 `%LOCALAPPDATA%\Programs\ArkeDrivePool`，原有 Scoop 和普通版设置独立保留。服务二进制位于 `%ProgramFiles%\ArkeDrivePool`，状态目录是 `%ProgramData%\ArkeDrivePool`。服务依赖 WinFsp.Launcher。Windows 登录后用户会话只启动卷标及图标助手。服务可独立挂载和传输，默认仅文件所有者、服务与系统访问。其他 Windows 身份须在云盘设置获得单独文件授权。
 4. 便携模式使用 `%LOCALAPPDATA%\ArkeDrivePool`，`-Login` 可在用户登录后挂载。首次可传 `-Drive X` 或 `-Cache D:\PrivateCache`。只在需要时向服务安装器传入本机代理，例如 `-Proxy http://127.0.0.1:7890`。仅登录后可用的代理会影响登录前的云端同步，挂载和本地缓存读取可离线工作。
 5. 打开开始菜单中的 **Arke Drive Pool**，在设置中按[授权说明](google-oauth.md)添加账号。未授权时没有可用云端容量。配置、缓存、恢复资料、测试回执与错误日志均属私人数据。
+
+## 非便携安装和设置迁移
+
+使用已配置的个人 Scoop 源时，在开始菜单中打开 **Arke**。检查 `scoop prefix arke`，其中的 `arke.exe` 应是快捷方式的直接目标。该目录不应含有 `portable`、`portable.txt` 或 `data`。安装脚本中的 `Install.ps1` 用于另装便携版，Scoop 用户无需执行。
+
+1. 关闭 Arke 的文件操作和窗口，运行 `arke --quit`。复制 `%APPDATA%\Arke`、`%LOCALAPPDATA%\Arke`、原安装清单和快捷方式，保留单独的便携数据。如已启用系统服务，检查 `adp.exe --json status` 和 `adp.exe --json doctor`，等上传和冲突处理结束后再升级。
+2. 用 `scoop search '^arke$'` 和 `scoop info local/arke` 核对来源及版本。已通过该源安装时运行 `scoop update arke`。检查原设置、历史记录、文件夹处理程序和搜索。索引使用原来的本地数据目录，云端凭据独立保存在服务配置中。
+3. 首次安装后台时从 Scoop 的当前程序目录按需运行 `Install-Service.ps1`。已安装时由清单检查服务升级，可能短暂重新挂载。不要重复初始化同一组账号。卷标和图标助手由登录项单独启动，关闭桌面窗口不会停止系统服务。
+4. 普通桌面设置需恢复时，退出 Arke，先另存当前状态，再用备份还原对应的 Roaming 文件。不要把过期的服务数据库覆盖到已有写入的云盘上。云盘恢复另见[恢复指南](recovery.md)。
 
 ## 从便携版迁入系统服务
 
@@ -53,24 +62,31 @@ $old=Join-Path $env:LOCALAPPDATA 'ArkeDrivePool'
 
 ## GitHub Actions
 
-[ADP verified merge and release](https://github.com/Doubi250/Arke/actions/workflows/adp.yml) 在 fork 的 `adp/stable` 上通过 Run workflow 启动。验证和合并在触发后自动执行，发布还需同包实机审核。`source` 可选 `latest`、上游正式标签 `vX.Y.Z` 或本 fork 的 `adp/integration`。建议填写 `expected` 固定来源完整提交 SHA。
+[ADP verified merge and release](https://github.com/Doubi250/Arke/actions/workflows/adp.yml) 在默认分支 `adp/stable` 上运行。每小时的第 13 和第 43 分钟查询上游已发布的正式版和 RC。发现新版本时，先锁定标签对应的完整提交，再生成合并候选。若两个通道同时有新版本，先处理正式版，下一轮处理更新的 RC。草稿、夜间构建和不符合版本格式的标签不参与。已具备完整包时只做检查。
 
-| mode | 成功后的动作 |
+正式版进入 `adp/stable`，候选版进入对应的 `adp/preview/X.Y.Z`，例如 `adp/preview/0.13.0`。同一版本的后续 RC 继承前次预览合并。正式版本从稳定分支和上游正式标签构建。上游的 Actions 文件不会替换本仓的工作流。遇到代码冲突、测试失败、来源提交变化或基线变化时停止晋级。
+
+| 模式 | 行为 |
 |---|---|
-| `verify` | 生成候选合并，执行双 workspace 测试、构建、挂载和安装验证，保留产物，不推动分支 |
-| `merge` | 全部通过且稳定分支未变化时自动快进到受测提交 |
-| `release` | 额外要求与 Cargo 版本匹配的新标签 `adp-vX.Y.Z-N`，原子推送分支和标签，将本次受测包发布为预发布版 |
+| `sync` | 定时任务使用此模式。验证通过后快进目标分支，发布同一 ZIP 为 `adp-ci-vX.Y.Z-0` 或 `adp-ci-vX.Y.Z-rc.N-0`。仅声明自动验证范围 |
+| `verify` | 生成和验证候选，保留产物，分支不变 |
+| `merge` | 将验证过的提交快进到目标分支，跳过发包 |
+| `release` | 需要 `adp-release` 的同包实机审核，使用正整数修订号，例如 `adp-v0.13.0-1`。原子推送分支和标签 |
+
+手动运行时，`source` 可选 `latest`、`stable`、已发布的精确上游标签或本仓的 `adp/integration`。后者仅供人工选择，不能自动发包。`expected` 可指定完整提交 SHA。以下命令只验证最新版本。
 
 ```bash
 gh workflow run adp.yml -R Doubi250/Arke --ref adp/stable -f source=latest -f mode=verify
 gh run list -R Doubi250/Arke --workflow adp.yml --limit 5
 ```
 
+[GitHub 定时触发](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)可能排队。公开仓库连续 60 天没有活动时，GitHub 可能停用定时工作流。可在 Actions 中重新启用，再手动使用 `sync` 检查更新。个人 Scoop 源另行检查 Releases，只接受匹配的 x64 ZIP、`SHA256SUMS`、`commit.txt` 和 `RELEASE.md` 都上传完成的版本。安装版号末段是包修订号，例如 `0.13.0-rc.2.0`。正式版 `0.13.0.0` 的顺序高于同系列的 RC。
+
 准备任务先测试真实分叉合并、冲突中止、已包含来源、SHA 和标签不匹配及候选修改验证流程等分支。随后生成精确合并提交和 git bundle。Windows 两个任务从同一 bundle 检出并校验 SHA，分别做测试与打包。独立 Windows 服务任务从同一 ZIP 检查启停、权限、模拟验收、老版本升级和回退。Linux 写入任务依赖上述检查全部成功，检查基线、提交祖先关系、ZIP、包内文件清单和哈希。只有经过验证的候选才会晋级。此流程限制工作流自己的写入，仓库管理员仍需避免直接推送稳定分支。
 
-发布从开始即使用 `mode=release` 和最终标签。受保护环境 `adp-release` 挂起晋级。取回本次运行的 ZIP、提交与摘要，完成实机验证后保留脱敏报告。审核备注严格使用 `adp-evidence-v1 <运行ID> <合并SHA> <ZIP的SHA256> <报告的SHA256>`，各摘要均为小写十六进制。流程从 GitHub [审核记录](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run)核对批准状态、环境、此次运行、受测提交和包，公开报告摘要。授权、邮箱、账号标识、真实路径或内部回执均不要放入审核备注。合并模式保持全自动，发布仅晋级原包。
+实机审核版从开始即使用 `mode=release` 和最终标签。受保护环境 `adp-release` 挂起晋级。取回本次运行的 ZIP、提交与摘要，完成实机验证后保留脱敏报告。审核备注严格使用 `adp-evidence-v1 <运行ID> <合并SHA> <ZIP的SHA256> <报告的SHA256>`，各摘要均为小写十六进制。流程从 GitHub [审核记录](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run)核对批准状态、环境、此次运行、受测提交和包，公开报告摘要。授权、邮箱、账号标识、真实路径或内部回执均不要放入审核备注。自动通道不向实机审核通道提交验收记录。
 
-发生冲突时基线保持不变。在 `adp/integration` 处理并提交，再指定该分支重新触发。涉及 `.github/workflows` 或 `.github/adp` 的变化须单独审核，候选不能直接修改验证流程。发布 API 若在标签推送后失败，先比较稳定分支、标签、产物 `commit.txt` 和校验和，用相同受测产物补建 Release。不可移动已公开的标签。
+发生冲突时保留原分支。维护者需在独立分支上解决冲突，复核后再引用对应提交。涉及 `.github/workflows` 或 `.github/adp` 的变化须单独审核，候选不能直接修改验证流程。发布 API 若在标签推送后失败，先比较稳定分支、标签、产物 `commit.txt` 和校验和，用相同受测产物补建 Release。不可移动已公开的标签。自动通道若在分支快进后发包失败，应先核对标签和草稿。没有占用的标签可直接重试原版本。
 
 ## 分发
 

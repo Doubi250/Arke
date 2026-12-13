@@ -1,10 +1,12 @@
 # 在 Arke 中使用 Google Drive
 
-将本人管理的 2–4 个独立个人账号合成一个 Windows 盘符。默认显示 **Google Drive (G:)**，位于“设备和驱动器”。通过开始菜单 **Arke Drive Pool** 打开此 fork 的便携 Arke。在 **设置 → 云盘** 管理账号、分配、显示、缓存、挂载和 Windows 访问权限。
+将本人管理的 2–4 个独立个人账号合成一个 Windows 盘符。默认显示 **Google Drive (G:)**，位于“设备和驱动器”。通过开始菜单 **Arke** 打开非便携版，独立便携版的入口为 **Arke Drive Pool**。在 **设置 → 云盘** 管理账号、分配、显示、缓存、挂载和 Windows 访问权限。
 
 [预发布版](https://github.com/Doubi250/Arke/releases) · [部署与升级](docs/deployment.md) · [授权](docs/google-oauth.md) · [恢复](docs/recovery.md) · [自动验证](https://github.com/Doubi250/Arke/actions/workflows/adp.yml)
 
 ## Windows 11 x64 安装
+
+已使用个人 Scoop 源的用户请按[非便携安装和设置迁移](docs/deployment.md#非便携安装和设置迁移)升级。以下步骤用于独立便携版。
 
 1. 安装 [PowerShell 7.4+](https://github.com/PowerShell/PowerShell/releases) 和 [WinFsp 2.2](https://github.com/winfsp/winfsp/releases/tag/v2.2)。核对 ZIP 的 SHA-256 与同一版本的 SHA256SUMS，解压到本机普通目录。发行包尚未签名。
 2. 需要登录前挂载时，以本人管理员身份打开 PowerShell 7，在解压目录运行 `.\Install.ps1 -Service`。其他 Windows 用户默认没有文件访问权限。仅需当前用户会话时，在普通终端运行 `.\Install.ps1`。首次安装可加 `-Drive X` 或 `-Cache D:\Cache\ArkeDrivePool`。已有用户请先按[部署手册](docs/deployment.md)停写与备份，避免两个后台同时写同一个池。
@@ -22,7 +24,7 @@
 
 ## 日常使用
 
-从开始菜单打开 **Arke Drive Pool**。以下命令在 `%LOCALAPPDATA%\Programs\ArkeDrivePool` 运行。`--json` 输出结构化结果，`--help` 查看命令和参数。
+以下命令在程序目录运行。Scoop 版用 `scoop prefix arke` 查看路径，独立安装版位于 `%LOCALAPPDATA%\Programs\ArkeDrivePool`。`--json` 输出结构化结果，`--help` 查看命令和参数。
 
 ```powershell
 .\adp.exe pool usage
