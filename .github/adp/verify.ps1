@@ -82,7 +82,9 @@ Windows x64 · Based on Koimsurai/Arke v$base · AGPL-3.0 · [Source](https://gi
 
 个人维护的预发布版，适合小范围试用。将 2–4 个独立 Google Drive 账号映射到同一个盘符。升级前请先备份本地待传内容和索引，逐个核对 Google 授权及文件权限。功能、服务安装方式和访问边界以随包文档为准。
 
-请核对 SHA256SUMS，安装 PowerShell 7.4+ 和 WinFsp 2.2，解压并运行 Install.ps1。按包内 README.md 配置桌面 OAuth 客户端。便携数据与原版隔离，未启用上游自动更新。此包未进行 Authenticode 签名。
+默认在“设备和驱动器”显示 Google Drive (G:)。Arke 设置可管理账号、分配、缓存、访问权限和挂载。授予完整 Drive 权限后，修改及删除会影响原件，已同步文件移入账号的云端回收站。未获完整权限时原有文件的操作受限。
+
+核对 SHA256SUMS，安装 PowerShell 7.4+ 和 WinFsp 2.2，解压并阅读 README.md。需要登录前挂载时，在管理员终端运行 ./Install.ps1 -Service。旧版用户须先停止旧挂载并按升级手册备份，逐个确认 Google 授权。便携数据与原版隔离，未启用上游自动更新。此包未进行 Authenticode 签名。
 
 自动验证覆盖 Arke 回归、ADP 的模拟账号和真实 WinFsp 盘符。个人 Google 授权、冷启动与实际性能在受控设备上另行验证，按同一提交和 ZIP 摘要审核。首次使用请先测试可恢复的副本。
 

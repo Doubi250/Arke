@@ -1,7 +1,7 @@
 # Trusted entry point from adp/stable. Never run this against a production pool.
 #requires -Version 7.4
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Packages)
+param([Parameter(Mandatory)][string]$Packages,[Parameter(Mandatory)][string]$Candidate,[string]$LegacyZip)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 if ($env:SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Expected full candidate SHA' }
@@ -42,7 +42,9 @@ function Wait-AdpDisk([System.IO.DriveType]$Type) {
     throw "Expected $Type drive in this session"
 }
 try {
-    & "$bin/Install-Service.ps1" -Lab -Drive V
+    & "$bin/Install-Service.ps1" -Lab -Drive V -BootProbe
+    $proof=Get-Content -Raw -LiteralPath "$homeDir/last-start.json" | ConvertFrom-Json
+    if (!$proof.lab_read_write -or !$proof.verified_volume) {throw "Lab startup round trip failed"}
     $env:ADP_HOME=$homeDir
     Wait-AdpDisk Fixed
     $service=Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
@@ -71,3 +73,33 @@ try {
     if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {& "$bin/Remove-Service.ps1" -Lab}
 }
 if ((Get-Service -Name $serviceName -ErrorAction SilentlyContinue) -or (Test-Path 'V:\')) {throw 'Service cleanup failed'}
+# Test the same extracted binaries in each run. Test code comes from the
+# verified merge bundle, on this disposable job with no write credentials.
+$tests=Join-Path $Candidate 'adp/tests'
+try {
+    $env:ADP_HOME=$homeDir
+    & "$bin/Install-Service.ps1" -Lab -Drive V -Validation
+    Wait-AdpDisk Fixed
+    & "$tests/acceptance.ps1" -Bin $bin -Drive V -MiB 10 -Trials 2 -Scratch $homeDir
+    & "$bin/Install-Service.ps1" -Lab -Update -Activate
+    if ((Invoke-CheckedAdp status).validation_root) {throw 'Activation failed'}
+    & "$tests/service-data.ps1" -Bin $bin
+    & "$tests/access.ps1" -Bin $bin
+    $null=Invoke-CheckedAdp client lab-check
+    Restart-Service -Name $serviceName
+    Wait-AdpDisk Fixed
+    if ((Invoke-CheckedAdp doctor).integrity -ne 'ok') {throw 'Failed after restart'}
+} finally {
+    $env:ADP_HOME=$prior
+    if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {& "$bin/Remove-Service.ps1" -Lab}
+}
+$oldName='arke-drive-pool-0.12.3-adp.2-windows-x64'
+if (!$LegacyZip) {
+    $LegacyZip=Join-Path $work "$oldName.zip"
+    Invoke-WebRequest "https://github.com/Doubi250/Arke/releases/download/adp-v0.12.3-2/$oldName.zip" -OutFile $LegacyZip -MaximumRetryCount 2
+}
+if ((Get-FileHash -LiteralPath $LegacyZip).Hash -ne '4bde627e73956530e2a26fe8db50d7d80aab00312e3575a147ec9851ed03acb4') {throw 'Wrong legacy artifact'}
+[IO.Compression.ZipFile]::ExtractToDirectory($LegacyZip,"$work/previous")
+& "$tests/service-upgrade.ps1" -LegacyBin "$work/previous/$oldName" -Bin $bin
+if ((Get-Service -Name $serviceName -ErrorAction SilentlyContinue) -or (Test-Path 'V:\')) {throw 'Rollback leaked service or drive'}
+Write-Host 'PASS package, service, isolated sample fence, ACL matrix, v1 upgrade and rollback'
