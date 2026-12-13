@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$Bin,
     [Parameter(Mandatory)][string]$OutputFolder,
     [ValidatePattern('^[P-Z]$')][string]$Drive='W',
-    [string]$CacheBase='D:\Cache'
+    [string]$CacheBase='D:\Cache',
+    [switch]$Thumbnails
 )
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
@@ -31,7 +32,8 @@ function Measure-DesktopListing([string]$Folder,[string]$Kind,[int]$Count,[strin
     $lines=Get-Content -LiteralPath $log
     if ("entries: $Count" -notin $lines) {throw "Unexpected entry count in $log"}
     if ($Mode -eq 'relist' -and !($lines -match '^refresh_ms: n=30 ')){throw 'Incomplete relist test'}
-    $lines | Where-Object { $_ -match '^(entries|refresh_ms|first_listing_ms|list_total_ms|scroll_frames|scroll_frames_over_33ms):' }
+    if ($Kind -like 'images-*' -and !($lines -match '^first_thumbnail_ms: \d+')) {throw "No visible image thumbnail in $log"}
+    $lines | Where-Object { $_ -match '^(entries|refresh_ms|first_listing_ms|first_thumbnail_ms|list_total_ms|scroll_frames|scroll_frames_over_33ms):' }
 }
 try {
     $null=Invoke-BenchmarkPool init --drive $Drive --lab 2
@@ -56,9 +58,24 @@ try {
             Measure-DesktopListing $pool 'pool' $n $mode
         }
     }
+    if ($Thumbnails) {
+        # Keep the staged images local. This measures visible grid tiles without any provider traffic.
+        $bytes=[IO.File]::ReadAllBytes((Resolve-Path -LiteralPath "$PSScriptRoot\..\..\crates\app\assets\brand\arke-96.png").Path)
+        $count=640
+        $physical=Join-Path $root 'images'
+        $pool=Join-Path $volume 'images'
+        foreach ($dir in $physical,$pool) {
+            $null=[IO.Directory]::CreateDirectory($dir)
+            for ($i=0;$i -lt $count;$i++){[IO.File]::WriteAllBytes(("$dir\picture-{0:D4}.png" -f $i),$bytes)}
+        }
+        Write-Host "Physical disk, $count images, scroll-grid"
+        Measure-DesktopListing $physical 'images-disk' $count 'scroll-grid'
+        Write-Host "Virtual disk, $count staged images, scroll-grid"
+        Measure-DesktopListing $pool 'images-pool' $count 'scroll-grid'
+    }
     $after=Invoke-BenchmarkPool call metrics.snapshot
     if ($after.download.calls -ne $prior.download.calls){throw 'Listing should not download originals'}
-    [ordered]@{at=[datetimeoffset]::Now;entries=$fixture.entries;exe=(Get-FileHash $arke).Hash;daemon=(Get-FileHash "$bin\adpd.exe").Hash;meters=$after} |
+    [ordered]@{at=[datetimeoffset]::Now;entries=$fixture.entries;images=if($Thumbnails){$count}else{0};exe=(Get-FileHash $arke).Hash;daemon=(Get-FileHash "$bin\adpd.exe").Hash;meters=$after} |
         ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$out\run.json" -Encoding UTF8
 } finally {
     if ($s.demo -and $s.volume -eq $volume){

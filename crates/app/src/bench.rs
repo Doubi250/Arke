@@ -45,6 +45,8 @@ pub(crate) struct Bench {
     rows_time: Vec<f64>,
     refresh_started: Option<Instant>,
     refresh_times: Vec<f64>,
+    /// First frame in which a visible image tile has a decoded thumbnail.
+    pub(crate) first_thumbnail: Option<Duration>,
     pub(crate) scroll_ix: usize,
 }
 
@@ -67,6 +69,7 @@ impl Bench {
             rows_time: Vec::new(),
             refresh_started: None,
             refresh_times: Vec::new(),
+            first_thumbnail: None,
             scroll_ix: 0,
         }
     }
@@ -140,6 +143,9 @@ impl Bench {
         let mut s = String::new();
         let _ = writeln!(s, "{header}");
         let _ = writeln!(s, "mode: {:?}", self.mode);
+        if let Some(elapsed) = self.first_thumbnail {
+            let _ = writeln!(s, "first_thumbnail_ms: {:.2}", elapsed.as_secs_f64() * 1e3);
+        }
         let _ = writeln!(s, "loading_frames: {}", stats(&self.loading_frames));
         if self.mode == BenchMode::Relist {
             let _ = writeln!(s, "refresh_ms: {}", stats(&self.refresh_times));

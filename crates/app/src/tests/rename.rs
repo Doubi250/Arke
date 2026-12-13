@@ -243,10 +243,14 @@ fn a_new_folder_shows_without_a_change_notice(cx: &mut TestAppContext) {
     wait_until(cx, &view, "load", loaded(r"C:\quiet"));
     wait_watcher(&fs, dir_path);
     cx.simulate_keystrokes("ctrl-shift-n");
-    cx.run_until_parked();
+    // The real worker can finish after the GPUI test executor parks. The watch
+    // timer starts once the operation has returned and the new name is selected.
+    let name = t!("ops.new_folder_name").into_owned();
+    wait_until(cx, &view, "new folder operation completed", |v| {
+        v.selection.contains(&name)
+    });
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(600));
-    let name = t!("ops.new_folder_name").into_owned();
     wait_until(cx, &view, "the new folder shows, in rename mode", |v| {
         v.renaming.as_ref().is_some_and(|r| *r.name == *name)
     });

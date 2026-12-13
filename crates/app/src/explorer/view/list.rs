@@ -661,9 +661,24 @@ impl Explorer {
         self.media.update(cx, |m, cx| m.want(view, wanted, cx));
         let media = self.media.read(cx);
         // A thumbnail decoded for another icon size stands in until this size's arrives.
-        keys.iter()
+        let images: Vec<_> = keys
+            .iter()
             .map(|k| k.as_ref().and_then(|k| media.get_or_nearby(k)))
-            .collect()
+            .collect();
+        // Only the visible range counts. Prefetched rows and generic icons arrive earlier.
+        if let Some(bench) = &mut self.bench
+            && bench.first_thumbnail.is_none()
+            && thumb_px.is_some()
+            && keys.iter().zip(&images).any(|(key, image)| {
+                image.is_some()
+                    && key
+                        .as_ref()
+                        .is_some_and(|k| k.kind == crate::media::MediaKind::Thumbnail)
+            })
+        {
+            bench.first_thumbnail = Some(self.started_at.elapsed());
+        }
+        images
     }
 
     /// Which of the items in `range` of `dir`'s listing are known folders (Desktop, Downloads...),
