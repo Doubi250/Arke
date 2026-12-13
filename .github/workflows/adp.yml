@@ -126,13 +126,58 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  promote:
-    if: inputs.mode != 'verify'
+  service:
+    name: Windows x64 · installed service
     needs: [prepare, windows]
+    runs-on: windows-2025
+    timeout-minutes: 25
+    outputs:
+      digest: ${{ steps.check.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.prepare.outputs.base }}
+          persist-credentials: false
+          sparse-checkout: .github/adp
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: windows-x64
+          path: packages
+      - id: check
+        name: Validate distributed service, volume modes and restart
+        shell: pwsh
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          ./.github/adp/winfsp.ps1
+          ./.github/adp/service.ps1 -Packages packages
+
+  live:
+    name: Check physical device and consent evidence for this exact ZIP
+    needs: [prepare, windows, service]
+    if: inputs.mode == 'release'
+    environment: adp-release
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Record reviewed candidate
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: echo "Reviewed candidate $SHA from run $GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+
+  promote:
+    needs: [prepare, windows, service, live]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      needs.windows.result == 'success' && needs.service.result == 'success' &&
+      ((inputs.mode == 'merge' && needs.live.result == 'skipped') ||
+       (inputs.mode == 'release' && needs.live.result == 'success'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
+      DIGEST: ${{ needs.service.outputs.digest }}
       BASE: ${{ needs.prepare.outputs.base }}
       SHA: ${{ needs.prepare.outputs.sha }}
       SOURCE: ${{ needs.prepare.outputs.source }}
@@ -159,6 +204,8 @@ jobs:
           git merge-base --is-ancestor "$SOURCE" "$SHA"
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/adp/stable" --jq .object.sha)" = "$BASE"
           (cd packages && sha256sum -c SHA256SUMS && printf '%s\n' "$SHA" | cmp - commit.txt)
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$(sha256sum packages/*.zip | cut -d' ' -f1)" = "$DIGEST"
           python3 - <<'PY'
           import hashlib, pathlib, zipfile
           dist = pathlib.Path("packages")
@@ -167,7 +214,7 @@ jobs:
               root = archive.stem + "/"
               assert z.read(root + "commit.txt") == (dist / "commit.txt").read_bytes()
               hashes = {k: v for v,k in (row.split("  ",1) for row in z.read(root + "SHA256FILES").decode().splitlines())}
-              assert {"arke.exe", "adp.exe", "adpd.exe", "Install.ps1", "portable"} <= hashes.keys()
+              assert {"arke.exe", "adp.exe", "adpd.exe", "Install.ps1", "Install-Service.ps1", "Remove-Service.ps1", "portable"} <= hashes.keys()
               files = [p for p in z.namelist() if not p.endswith("/")]
               assert len(files) == len(set(files)) == len(hashes) + 1
               for rel, digest in hashes.items():

@@ -80,11 +80,11 @@ $hash = (Get-FileHash "$out/$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant(
 @"
 Windows x64 · Based on Koimsurai/Arke v$base · AGPL-3.0 · [Source](https://github.com/Doubi250/Arke/tree/$head)
 
-个人维护的预发布版，适合小范围试用。将 2–4 个独立 Google Drive 账号挂成一个 Windows 盘符，可通过 Arke 管理整文件分配、搜索、离线固定、迁移、冲突、回收站和工程快照。原盘以只读账号视图展示。
+个人维护的预发布版，适合小范围试用。将 2–4 个独立 Google Drive 账号映射到同一个盘符。升级前请先备份本地待传内容和索引，逐个核对 Google 授权及文件权限。功能、服务安装方式和访问边界以随包文档为准。
 
 请核对 SHA256SUMS，安装 PowerShell 7.4+ 和 WinFsp 2.2，解压并运行 Install.ps1。按包内 README.md 配置桌面 OAuth 客户端。便携数据与原版隔离，未启用上游自动更新。此包未进行 Authenticode 签名。
 
-自动验证覆盖 Arke 回归、ADP 的离线提供程序和真实 WinFsp 盘符。未包含 Google 客户端密钥或账号，CI 不验证个人 Google 授权。首次使用请先测试可恢复的副本。
+自动验证覆盖 Arke 回归、ADP 的模拟账号和真实 WinFsp 盘符。个人 Google 授权、冷启动与实际性能在受控设备上另行验证，按同一提交和 ZIP 摘要审核。首次使用请先测试可恢复的副本。
 
 WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos · https://github.com/winfsp/winfsp
 "@ | Set-Content -Encoding utf8 "$out/RELEASE.md"
