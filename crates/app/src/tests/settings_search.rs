@@ -149,7 +149,7 @@ fn chinese_and_english_find_the_same_setting(cx: &mut TestAppContext) {
     rust_i18n::set_locale("en");
 }
 
-/// The categories are the eleven pages, in their order.
+/// The categories are the twelve pages, in their order.
 #[gpui::test]
 fn the_pages_are_listed_in_order(cx: &mut TestAppContext) {
     let (_ws, cx) = settings_window(cx);
@@ -168,15 +168,10 @@ fn the_pages_are_listed_in_order(cx: &mut TestAppContext) {
     assert_eq!(tabs, page_names());
 }
 
-/// Every row the pages had before they were rearranged is found by its name, on the page it
-/// moved to (each page notes its rows under its own index).
+// Each title is typed into the search box and its result read from the
+// accessibility tree. Keep the two groups roughly equal in number of titles.
 #[gpui::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one table with the rows of every page"
-)]
-fn every_page_is_searched(cx: &mut TestAppContext) {
-    let (_ws, cx) = settings_window(cx);
+fn search_finds_general_through_browsing(cx: &mut TestAppContext) {
     let cases: &[(usize, &[&str])] = &[
         (
             0,
@@ -232,6 +227,13 @@ fn every_page_is_searched(cx: &mut TestAppContext) {
                 "settings.details_tree",
             ],
         ),
+    ];
+    check_page_results(cx, cases);
+}
+
+#[gpui::test]
+fn search_finds_tabs_through_about(cx: &mut TestAppContext) {
+    let cases: &[(usize, &[&str])] = &[
         (
             3,
             &[
@@ -308,6 +310,11 @@ fn every_page_is_searched(cx: &mut TestAppContext) {
             ],
         ),
     ];
+    check_page_results(cx, cases);
+}
+
+fn check_page_results(cx: &mut TestAppContext, cases: &[(usize, &[&str])]) {
+    let (_ws, cx) = settings_window(cx);
     cx.simulate_keystrokes("ctrl-f");
     for (page, keys) in cases {
         for key in *keys {
