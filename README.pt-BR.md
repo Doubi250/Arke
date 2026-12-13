@@ -196,7 +196,11 @@ lugar](docs/what-arke-wont-do.md) (em inglês).
 
 **Configurações › Sobre e atualizações › Relatar um problema** preenche uma issue com as suas
 versões, as principais configurações e as últimas linhas do log, sem os nomes de conta, computador,
-servidor e arquivos. Se o Arke não iniciar, o log está em `%LOCALAPPDATA%\Arke\arke.log`. Ideias e
+servidor e arquivos. Também informa como o Arke está instalado (com os nomes de pastas ocultos) e
+o uso de memória, os antivírus que a Segurança do Windows lista e se estão ativos, os filtros
+antivírus do sistema de arquivos e, de cada unidade, o tipo, o sistema de arquivos, se é Dev Drive,
+o bloqueio do BitLocker e o espaço livre (rótulos ocultos). Você vê o texto exato antes de enviar.
+Se o Arke não iniciar, o log está em `%LOCALAPPDATA%\Arke\arke.log`. Ideias e
 correções de texto também são bem-vindas como [issues](https://github.com/Koimsurai/Arke/issues).
 
 ## Compilar a partir do código-fonte

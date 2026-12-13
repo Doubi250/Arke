@@ -196,7 +196,11 @@ lugar](docs/what-arke-wont-do.md) (en inglés).
 
 **Configuración › Acerca de y actualizaciones › Informar de un problema** rellena una incidencia con
 sus versiones, los ajustes principales y las últimas líneas del registro, sin los nombres de su
-cuenta, equipo, servidor ni archivos. Si Arke no inicia, el registro está en
+cuenta, equipo, servidor ni archivos. También indica cómo está instalado Arke (con los nombres de
+carpeta ocultos) y su uso de memoria, los antivirus que muestra Seguridad de Windows y si están
+activos, los filtros antivirus del sistema de archivos y, de cada unidad, el tipo, el sistema de
+archivos, si es Dev Drive, el bloqueo de BitLocker y el espacio libre (etiquetas ocultas). Verá el
+texto exacto antes de enviar nada. Si Arke no inicia, el registro está en
 `%LOCALAPPDATA%\Arke\arke.log`. Las ideas y las correcciones de redacción también son bienvenidas
 como [incidencias](https://github.com/Koimsurai/Arke/issues).
 

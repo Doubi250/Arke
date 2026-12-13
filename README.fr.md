@@ -200,7 +200,11 @@ place](docs/what-arke-wont-do.md) (en anglais).
 
 **Paramètres › À propos et mises à jour › Signaler un problème** renseigne un ticket avec vos
 versions, les principaux paramètres et les dernières lignes du journal, sans vos noms de compte,
-d'ordinateur, de serveur et de fichiers. Si Arke ne démarre pas, le journal se trouve dans
+d'ordinateur, de serveur et de fichiers. Il indique aussi comment Arke est installé (noms de
+dossiers masqués) et sa mémoire, les antivirus que liste Sécurité Windows et s'ils sont actifs, les
+filtres antivirus du système de fichiers, et pour chaque lecteur son type, son système de fichiers,
+Dev Drive, le verrouillage BitLocker et l'espace libre (noms de volume masqués). Vous voyez le texte
+exact avant tout envoi. Si Arke ne démarre pas, le journal se trouve dans
 `%LOCALAPPDATA%\Arke\arke.log`. Les idées et les corrections de formulation sont aussi les bienvenues
 sous forme de [tickets](https://github.com/Koimsurai/Arke/issues).
 

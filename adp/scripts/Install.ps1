@@ -95,8 +95,15 @@ if (!$NoShortcut) {
     $shell = New-Object -ComObject WScript.Shell
     $start = Join-Path ([Environment]::GetFolderPath('Programs')) 'Arke Drive Pool.lnk'
     $lnk = $shell.CreateShortcut($start)
-    $lnk.TargetPath = (Get-Command pwsh.exe).Source
-    $lnk.Arguments = "-NoProfile -WindowStyle Hidden -File ""$target\Open.ps1"""
+    if ($Service) {
+        # The service already owns the volume. Go directly to the GUI subsystem
+        # so Windows never starts a terminal host when the user opens Arke.
+        $lnk.TargetPath = "$target\arke.exe"
+        $lnk.Arguments = ''
+    } else {
+        $lnk.TargetPath = (Get-Command pwsh.exe).Source
+        $lnk.Arguments = "-NoProfile -WindowStyle Hidden -File ""$target\Open.ps1"""
+    }
     $lnk.IconLocation = "$target\arke.exe,0"
     $lnk.WorkingDirectory = $target
     $lnk.Description = 'Open Arke and Google Drive'
