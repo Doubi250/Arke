@@ -49,6 +49,8 @@ series!(
     space,
     node,
     download,
+    sequence,
+    range_fetch,
     upload,
     snapshot_copy,
     upload_digest,

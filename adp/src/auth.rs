@@ -350,7 +350,71 @@ impl Auth {
         };
         crate::vault::send(dest, serde_json::to_vec(&payload)?)
     }
-    pub fn migrate(&self, source: &Path, dest: &Path) -> Result<()> {
+    // This key contains separators that cannot be part of an account alias.
+    // Auth::path hashes the key. A staged grant cannot replace a live one.
+    fn upgrade_key(&self, pool: &str, alias: &str) -> Result<String> {
+        Ok(format!("upgrade/{}/{pool}/{alias}", self.info()?.client_id))
+    }
+
+    fn desktop_accounts(&self, from: &Path) -> Result<(String, Vec<crate::model::Account>)> {
+        let config = crate::api::config(from)?;
+        ensure!(
+            !config.demo && !from.join("service.json").exists(),
+            "expected a desktop profile"
+        );
+        let source = rusqlite::Connection::open_with_flags(
+            from.join("metadata/pool.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let members = crate::db::accounts(&source)?;
+        ensure!(!members.is_empty(), "no accounts to upgrade");
+        Ok((config.pool, members))
+    }
+
+    /// Stage a replacement grant under the interactive user's DPAPI identity.
+    /// No daemon RPC, directory scan or cloud mutation runs during this step.
+    pub fn prepare_grant(
+        &self,
+        from: &Path,
+        alias: &str,
+        show: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
+        crate::index::check_alias(alias)?;
+        let (pool, members) = self.desktop_accounts(from)?;
+        let account = members
+            .iter()
+            .find(|a| a.alias == alias)
+            .context("unknown account key")?;
+        let key = self.upgrade_key(&pool, alias)?;
+        let (sub, token) = self.login(show)?;
+        ensure!(account.sub == sub, "selected a different Google account");
+        ensure!(
+            crate::api::config(from)?.pool == pool,
+            "desktop profile changed"
+        );
+        self.store(&key, sub, token)
+    }
+
+    pub fn check_prepared(&self, from: &Path, discard: bool) -> Result<usize> {
+        let (pool, members) = self.desktop_accounts(from)?;
+        for a in &members {
+            let key = self.upgrade_key(&pool, &a.alias)?;
+            if discard {
+                self.forget(&key)?;
+            } else {
+                self.verify_member(&key, &a.sub)
+                    .with_context(|| format!("check the prepared grant for {}", a.alias))?;
+                ensure!(
+                    self.full_scope(&key)?,
+                    "missing full Drive grant for {}",
+                    a.alias
+                );
+            }
+        }
+        Ok(members.len())
+    }
+
+    pub fn migrate(&self, source: &Path, dest: &Path, prepared: bool) -> Result<()> {
         let pool = crate::migration::prior(source)?.pool;
         ensure!(
             pool == crate::api::config(dest)?.pool,
@@ -366,10 +430,21 @@ impl Auth {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         let mut users = vec![];
+        let mut used = vec![];
         for a in crate::db::accounts(&c)? {
+            let key = if prepared {
+                let key = self.upgrade_key(&pool, &a.alias)?;
+                used.push(key.clone());
+                key
+            } else {
+                a.alias.clone()
+            };
             let saved: Stored =
-                serde_json::from_slice(&crypt(&fs::read(self.path(&a.alias))?, false)?)?;
-            ensure!(saved.sub == a.sub, "wrong stored account");
+                serde_json::from_slice(&crypt(&fs::read(self.path(&key))?, false)?)?;
+            ensure!(
+                saved.sub == a.sub && (!prepared || saved.full),
+                "wrong stored account or scope"
+            );
             users.push((a.alias, saved));
         }
         let mut q = c.prepare("SELECT node,session FROM uploads WHERE session IS NOT NULL")?;
@@ -387,14 +462,23 @@ impl Auth {
             sessions,
             migration: true,
         };
-        crate::vault::send(dest, serde_json::to_vec(&payload)?)
+        crate::vault::send(dest, serde_json::to_vec(&payload)?)?;
+        for key in used {
+            self.forget(&key)?;
+        }
+        Ok(())
     }
-    pub(crate) fn has_full_scope(&self, alias: &str) -> bool {
-        self.tokens
+    pub(crate) fn full_scope(&self, alias: &str) -> Result<bool> {
+        // A restarted service has a persisted cursor but an empty token map.
+        // Resolve the grant before comparing scopes, or every start reindexes.
+        self.token(alias)?;
+        let entry = self
+            .tokens
             .lock()
             .get(alias)
             .cloned()
-            .is_some_and(|t| t.lock().full)
+            .context("auth: credentials changed")?;
+        Ok(entry.lock().full)
     }
     pub fn forget(&self, alias: &str) -> Result<()> {
         self.invalidate(alias);

@@ -73,7 +73,7 @@ impl Engine {
         self.check_member(alias, subject)?;
         let email = self.drive.verify_member(alias, subject)?;
         let personal_root = self.drive.personal_root(alias)?;
-        let full_scope = self.drive.full_scope(alias);
+        let full_scope = self.drive.full_scope(alias)?;
         let existing = db::accounts(&self.db.lock())?
             .into_iter()
             .find(|a| a.alias == alias);
@@ -242,21 +242,21 @@ impl Engine {
         let mut a = db::account(&self.db.lock(), alias)?;
         ensure!(a.active(), "account is paused");
         let full =
-            full || a.personal_root.is_empty() || a.full_scope != self.drive.full_scope(alias);
+            full || a.personal_root.is_empty() || a.full_scope != self.drive.full_scope(alias)?;
         if full || a.checked < now() - 900_000 || matches!(a.status.as_str(), "offline" | "limited")
         {
             self.quota(alias)?;
         }
         let mut cursor = a.cursor.clone();
         if full || cursor.is_empty() {
-            self.drive.verify_member(alias, &a.sub)?;
+            a.email = self.drive.verify_member(alias, &a.sub)?;
             let personal = self.drive.personal_root(alias)?;
             ensure!(
                 a.personal_root.is_empty() || a.personal_root == personal,
                 "auth: personal root changed"
             );
             a.personal_root = personal;
-            a.full_scope = self.drive.full_scope(alias);
+            a.full_scope = self.drive.full_scope(alias)?;
             let root = self.drive.stat(alias, &a.root)?;
             ensure!(
                 root.as_ref().is_some_and(|r| r.dir()
@@ -344,6 +344,7 @@ impl Engine {
                 batch.next.clone()
             };
             current.cursor = cursor.clone();
+            current.email.clone_from(&a.email);
             current.full_scope = a.full_scope;
             current.personal_root = a.personal_root.clone();
             db::put_account(&tx, &current)?;

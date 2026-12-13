@@ -9,6 +9,7 @@ param(
     [string]$From,
     [switch]$Update,
     [switch]$Validation,
+    [switch]$Prepared,
     [switch]$Activate,
     [switch]$BootProbe
 )
@@ -19,6 +20,7 @@ $state=Join-Path $env:ProgramData $name
 $bin=Join-Path $env:ProgramFiles $name
 $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $prior=$env:ADP_HOME
+if ($Prepared -and (!$From -or $Update -or $Lab)) {throw 'Staged grants require migration from a desktop Google profile'}
 if ($Validation -and ($Update -or (!$Lab -and !$From))) {throw 'Validation requires a new lab or a stopped desktop profile'}
 if ($Activate -and !$Update) {throw 'Use -Update -Activate on a verified candidate'}
 if ($BootProbe -and (!$Lab -or $Validation -or $From -or $Update)) {throw 'Boot probe requires a fresh dedicated lab installation'}
@@ -34,6 +36,10 @@ foreach ($exe in 'adp.exe','adpd.exe') {
 if ($From) {
     $From=(Resolve-Path -LiteralPath $From).Path
     if (!(Test-Path -LiteralPath "$From\config.toml" -PathType Leaf)) {throw 'Select the stopped desktop profile'}
+    if ($Prepared) {
+        $ready=& "$PSScriptRoot\adp.exe" --json client check-prepared --from $From | ConvertFrom-Json
+        if (!$ready.ready) {throw 'Prepare all desktop grants before upgrading'}
+    }
 }
 $payload='adp.exe','adpd.exe','SHA256FILES','commit.txt'
 function Stop-AdpForUpgrade {
@@ -134,7 +140,9 @@ try {
     & icacls.exe "$state\bridge" /grant ("*"+$owner+':(WD)') ("*"+$owner+':(OI)(IO)M') | Out-Null
     Start-Service -Name $name
     if ($From -and !$Lab) {
-        $null=& "$bin\adp.exe" --json client transfer --from $From
+        $clientArgs=@('client','transfer','--from',$From)
+        if ($Prepared) {$clientArgs+='--prepared'}
+        $null=& "$bin\adp.exe" --json @clientArgs
         $null=& "$bin\adp.exe" --json mount
     }
     $result=& "$bin\adp.exe" --json status | ConvertFrom-Json

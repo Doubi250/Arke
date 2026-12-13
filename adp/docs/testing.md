@@ -33,6 +33,62 @@ cargo test --locked --release --lib million_names -- --ignored --test-threads=1 
 Pop-Location
 ```
 
+## 服务和账号融合
+
+在一次性 Windows 设备使用同一候选 ZIP。系统服务演练需本人管理员权限、空闲 V 盘及 WinFsp。`.github/adp/service.ps1` 先核对 ZIP 和提交，使用固定摘要的 v1 发行包演练迁移。不要使用生产配置执行模拟断电和权限撤销。
+
+| 脚本 | 核对内容 |
+|---|---|
+| `adp/tests/service-data.ps1` | 使用当前用户路径导入、导出、工程快照、刷盘、缓存固定和迁移 |
+| `adp/tests/access.ps1` | 限制令牌的未授权、只读、读写、撤销。检查盘符、UNC、管理管道、数据库、凭据及缓存 |
+| `adp/tests/service-upgrade.ps1` | 旧版锁、固定数据、待传文件、新服务更新及旧版本恢复 |
+| `adp/tests/acceptance.ps1` | 专用验收配置。原盘同名文件、来源 ID、双账号目录移动、单账号 API 改名和恢复、回收、摘要、冷读和上传 |
+| `adp/tests/boot.ps1` | 首次交互登录后核对启动、首次登录事件、服务 PID、卷身份和会话 0 样本。使用 `-Lab -BootProbe` 在专用测试服务上预先启用，须实际重启。`boot.ps1 -Live` 仅验证真实服务的挂载时间及卷身份 |
+
+## 旧授权下的可选开发对照
+
+`validation::desktop::desktop_transfer_control` 默认跳过，仅供本机账户所有者有意运行。它需要正在使用的便携版旧授权、空闲 W 盘和独立缓存空间。它不另建托管根，不枚举个人目录，不替代发行验收。它会在指定账号创建随机二进制样本并消耗网络流量与回收站空间。
+
+`ADP_TEST_LIVE=desktop-control` 显式启用，`ADP_TEST_MEMBER` 指定原键，`ADP_TEST_MIB` 为 8 到 1024，`ADP_TEST_COLD_REPEATS` 最多追加六组重挂后的冷读对照。仅使用上述环境变量的进程运行 `cargo test --locked --release --lib desktop_transfer_control -- --ignored --nocapture --test-threads=1`。完成后核对三项回收回执。若中断时只有目录和直连文件的完整回执，可在同账号、同样本长度下用 `ADP_TEST_RESUME` 指定本机回执名中的 UUID 继续。恢复轮不用于上传比值。其他中断保留回执，核对云端 ID 后再处理。
+
+## 同包实号验收
+
+先按[部署说明](deployment.md)用 `-Validation` 安装，确认旧配置已停写，验收盘符没有占用。只有两个独立、完整授权并就绪的账号均可用时方可执行。先核对身份、容量、索引与待处理队列。下面的命令只针对本机专用目录，样本最终会占用云端回收站空间。请按网络与存储预算确定大小。不要提交 `receipts.json` 或实际路径。
+
+```powershell
+$bin='D:\已核对的解压目录'
+$env:ADP_HOME=Join-Path $env:ProgramData 'ArkeDrivePool'
+$opt=@{Bin=$bin;Drive='W';Scratch='D:\已存在的本机测试目录'}
+& ./adp/tests/acceptance.ps1 @opt -Phase functional
+& ./adp/tests/acceptance.ps1 @opt -Phase benchmark -MiB 32 -Trials 1
+& ./adp/tests/acceptance.ps1 @opt -Phase benchmark -Offset 1 -MiB 256 -Trials 5 -Report .\private-rounds.json
+& ./adp/tests/acceptance.ps1 @opt -Phase cleanup
+Remove-Item Env:ADP_HOME
+```
+
+`Scratch` 与缓存应位于同一物理卷。功能脚本通过独立 API 调用模拟网页改名，仍需用网页交叉核对实际云端视图。出现中断时先查待传与回执。使用未用过的 `Offset` 继续新的配对，保留已完成轮次。清理核对注册 ID，发现未登记条目时停止。请勿直接递归删除测试根或清空云端回收站。
+
+## 性能口径
+
+- `adp/tests/benchmark-io.ps1 -Bin $bin -Drive W -MiB 1024 -Trials 7` 使用单独的本机模拟后端，比较同一物理卷的热读 T1 和含刷盘本地写入 T2。`-HotOnly` 单测热读，`-Online` 观察后台并发影响。
+- `adp/tests/benchmark-desktop.ps1 -Bin $bin -OutputFolder <新目录>` 在桌面测文件列表与网格，另测百万项索引。记录交互 P50、P95、长帧与物理盘差值。万项目录额外延迟目标 100 ms。
+- T3 以同账号直接 API 下载和冷盘读取比较，双方计至落盘。T4 对比完整上传至确认长度及 SHA-256 的耗时。通过首次读之前的缓存计数、请求量、实际字节、源与目标哈希排除错误样本。保留正常暂存和排队时间。至少 5 轮交替次序，取配对吞吐比值中位数，目标逐项 95%。本地模拟后端的 T3、T4 仅校对计时和完整性。
+- 结果需绑定运行 ID、合并提交与 ZIP 摘要。预发布说明单列未达项目和真实外部环境差异。服务重启不能替代冷启动。
+
+## 复算四项传输结果
+
+`benchmark-workloads.ps1` 另测 4 KiB 随机读写、跨块局部改写、批量文件创建和改名、同步期间列目录与整文件回读。先确认缓存卷、磁盘空间及可用测试盘符。为保留退回能力，局部修改冷文件时会读取原始内容，上传仍按整文件计。请分别记录首写和后续写入的延迟。
+
+```powershell
+& ./adp/tests/benchmark-workloads.ps1 -Bin $bin -Drive X > .\workloads.json
+& ./adp/tests/benchmark-io.ps1 -Bin $bin -Drive X -MiB 1024 -Trials 9 -HotOnly > .\hot.json
+& ./adp/tests/benchmark-io.ps1 -Bin $bin -Drive X -MiB 1024 -Trials 7 > .\write.json
+& ./adp/tests/benchmark-io.ps1 -Bin $bin -Drive X -MiB 1024 -Trials 7 -Online > .\online.json
+python ./adp/tests/report-performance.py --package $zip --hot hot.json --write write.json --cloud private-rounds.json > performance.json
+```
+
+`$zip` 指向与 `SHA256SUMS`、`commit.txt` 同目录的原始 ZIP。汇总程序只接受对应客户端和后台程序的原始记录。T1、T2 不含预热轮。T3、T4 要求至少五组同档位实号数据，按轮次交替顺序。未达标时输出原始比值与中位数并返回非零。若数据跨越门槛，应保留原始轮次并增加配对样本。公开时仅提交脱敏摘要，单独保留 ZIP、原始测量与验收时的哈希。
+
 ## 首版参考实测
 
 Windows 11 x64、本地 SSD，合成元数据 100 万文件。单独执行 release 模式下的 `million_names`，25 次样本。冷启动构造名称索引并查询约 1.09 秒。下表是开发期间的参考结果，未计网络耗时。WinFsp 首条枚举测量的是文件系统返回，未计 GUI 排版与绘制。

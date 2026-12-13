@@ -525,10 +525,10 @@ pub struct Remote {
 }
 impl Remote {
     /// Drive can increment the server counter after upload with no visible change.
-    /// For verified managed blobs include the exact revision, digest and every
+    /// For managed and pre-existing blobs include the exact revision, digest and every
     /// tracked metadata field in the cache and conflict key, excluding only that counter.
     pub fn version_key(&self) -> String {
-        if self.property("adp").is_empty()
+        if self.dir()
             || self.head_revision_id.is_empty()
             || self.sha256_checksum.len() != 64
             || !self.sha256_checksum.bytes().all(|b| b.is_ascii_hexdigit())
@@ -584,8 +584,13 @@ impl Remote {
 mod tests {
     use super::*;
     #[test]
-    fn managed_revision_key_preserves_changes_and_legacy_counters() {
-        let file = Remote {
+    fn revision_key_preserves_changes_and_legacy_counters() {
+        for managed in [true, false] {
+            check_revision_key(managed);
+        }
+    }
+    fn check_revision_key(managed: bool) {
+        let mut file = Remote {
             id: "id".into(),
             name: "report".into(),
             version: "12".into(),
@@ -595,6 +600,9 @@ mod tests {
             sha256_checksum: "a".repeat(64),
             ..Default::default()
         };
+        if !managed {
+            file.app_properties.clear();
+        }
         let key = file.version_key();
         assert!(file.matches_version("12"));
         let mut later = file.clone();
@@ -632,6 +640,9 @@ mod tests {
         ] {
             assert!(!change.matches_version(&key));
         }
+        let mut folder = later.clone();
+        folder.mime_type = FOLDER.to_owned();
+        assert_eq!(folder.version_key(), "14");
         later.head_revision_id.clear();
         assert_eq!(later.version_key(), "14");
         let mut unknown = file;

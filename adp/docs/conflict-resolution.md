@@ -10,7 +10,7 @@
 | `blocked` | 检查权限、源文件和容量，处理原因后再试 |
 | `conflict` | 云端变更或校验不一致。停止改写，分别检查两侧 |
 | `delete`、`trashed`、`restore` | 正在删除、已移入回收站、正在恢复 |
-| `clean` | 对该节点没有待传操作。普通托管文件还应有远端 ID 和版本 |
+| `clean` | 对该节点没有待传操作。已同步普通文件还应有远端 ID 和版本 |
 
 ```powershell
 .\adp.exe --json transfer list
@@ -30,6 +30,8 @@ Google Drive 的 [`version` 计数器](https://developers.google.com/workspace/d
 ## 网络中断或授权失效
 
 保留原配置和未传文件。断点上传记录远端 ID 和受保护的会话地址，重试先确认服务器进度或已完成的对象。账号状态为 `auth` 时用原别名再次登录。`limited` 等待退避，`full` 检查账号真实余额。修复原因后执行 `adp transfer retry --failed`，再核对队列。失败的跨账号迁移先看两个账号，避免把保留源当成可删除的重复项。
+
+合并目录包含多来源时，`file.status` 的 `changes.done` 和 `changes.total` 显示成功数与总数。仅重试剩余操作。外部客户端单独改动一个来源后应先核对新的路径和版本。
 
 ## 恢复误删
 

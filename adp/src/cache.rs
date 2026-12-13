@@ -13,7 +13,11 @@ use std::{fs, io::ErrorKind, path::PathBuf};
 /// Never reuse a file after a local edit, a remote revision or a switch between
 /// staged content and clean blocks.
 #[derive(Default)]
-pub(crate) struct OpenReads(parking_lot::Mutex<std::collections::VecDeque<Source>>);
+pub(crate) struct OpenReads {
+    sources: parking_lot::Mutex<std::collections::VecDeque<Source>>,
+    sequential: bool,
+    media: parking_lot::Mutex<Option<crate::media::Media>>,
+}
 struct Source {
     generation: u64,
     revision: String,
@@ -21,8 +25,72 @@ struct Source {
     file: std::sync::Arc<fs::File>,
 }
 impl OpenReads {
+    pub(crate) fn new(sequential: bool) -> Self {
+        Self {
+            sequential,
+            ..Default::default()
+        }
+    }
+    pub(crate) fn streaming(&self) -> bool {
+        self.sequential && self.media.lock().is_some()
+    }
+    fn next_block(
+        &self,
+        engine: &Engine,
+        n: &Node,
+        part: u64,
+        request: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        if !self.sequential {
+            return Ok(None);
+        }
+        let mut active = self.media.lock();
+        if part == 0
+            && request >= 64 * 1024
+            && n.size > BLOCK
+            && !n.pinned
+            && n.state == "clean"
+            && n.version.starts_with("revision:")
+            && engine.cache_bytes(n)? == 0
+        {
+            let remote = db::object(&engine.db.lock(), &n.account, &n.remote)?;
+            if let Some(o) = remote
+                && !o.trashed
+                && o.id == n.remote
+                && o.size() == n.size
+                && o.version_key() == n.version
+            {
+                *active = engine.drive.sequential(&n.account, &o)?;
+                if active.is_some() {
+                    drop(engine.metrics.sequence(n.size));
+                }
+            }
+        }
+        let Some(stream) = active.as_mut() else {
+            return Ok(None);
+        };
+        match stream.next(n, part) {
+            Ok(Some(data)) => Ok(Some(data)),
+            Ok(None) => {
+                active.take();
+                Ok(None)
+            }
+            Err(e) => {
+                active.take();
+                self.sources.lock().clear();
+                // Reject all cached portions of this failed response. A newer
+                // version may already be cached by another reader.
+                let db = engine.db.lock();
+                let current = db::node(&db, &n.id)?;
+                if current.version == n.version && current.remote == n.remote {
+                    engine.drop_cached_content(&db, n)?;
+                }
+                Err(e)
+            }
+        }
+    }
     fn lookup(&self, node: &Node, part: Option<u64>) -> Option<std::sync::Arc<fs::File>> {
-        self.0
+        self.sources
             .lock()
             .iter()
             .find(|source| {
@@ -33,7 +101,7 @@ impl OpenReads {
             .map(|source| source.file.clone())
     }
     fn remember(&self, n: &Node, part: Option<u64>, file: fs::File) {
-        let mut recent = self.0.lock();
+        let mut recent = self.sources.lock();
         recent.push_front(Source {
             generation: n.generation,
             revision: n.version.clone(),
@@ -74,6 +142,11 @@ fn read_at(file: &fs::File, mut offset: u64, mut out: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+// Four requests can receive media concurrently. Two extra workers can
+// verify revisions and commit blocks while those four receive data.
+pub const READ_AHEAD_WORKERS: u64 = 6;
+pub(crate) const READ_AHEAD_QUEUE: u64 = 2 * READ_AHEAD_WORKERS;
+
 impl Engine {
     /// Resolve only the requested slice on a hit. Sequential Win32 reads often ask for
     /// 64 KiB at a time, so reading the entire 8 MiB block on every call is expensive.
@@ -113,21 +186,26 @@ impl Engine {
             ensure!(account.active(), "account paused or needs sign-in");
             self.space(count)?;
             let _stat = self.metrics.download(count);
-            let data = self.drive.range(&n.account, &n.remote, begin, count)?;
+            let data = if let Some(data) = reads.next_block(self, n, part, out.len())? {
+                data
+            } else {
+                let _request = self.metrics.range_fetch(count);
+                let data = self.drive.range(&n.account, &n.remote, begin, count)?;
+                // Each independent HTTP response needs its own version check.
+                let after = self
+                    .drive
+                    .stat(&n.account, &n.remote)?
+                    .context("remote file no longer available")?;
+                ensure!(
+                    !after.trashed && after.matches_version(&n.version),
+                    "file changed during read, refresh the folder"
+                );
+                data
+            };
             ensure!(data.len() as u64 == count, "short remote read");
-            // A change feed can be several minutes behind an edit in the web client.
-            // Never associate a block from a different Drive revision with this cache key.
-            let after = self
-                .drive
-                .stat(&n.account, &n.remote)?
-                .context("remote file no longer available")?;
             let current = self.get(&n.id)?;
             ensure!(
-                !after.trashed
-                    && after.matches_version(&n.version)
-                    && !current.deleted
-                    && current.version == n.version
-                    && current.remote == n.remote,
+                !current.deleted && current.version == n.version && current.remote == n.remote,
                 "file changed during read, refresh the folder"
             );
             persist(&path, &data)?;
@@ -144,7 +222,7 @@ impl Engine {
             .execute(params![n.id, n.version, part as i64, count as i64, now()])?;
         Ok(())
     }
-    /// A confirmed sequential stream can use three of the four media permits.
+    /// The Google provider limits the total number of concurrent media requests.
     /// Share the same block locks as foreground reads and cap queued work.
     /// No thumbnails, searches or directory listings enqueue original file data.
     pub fn prefetch_next(&self, id: &str, part: u64) {
@@ -152,7 +230,9 @@ impl Engine {
             return;
         }
         let mut queue = self.prefetch.lock();
-        if queue.len() < 12 && !queue.iter().any(|(n, p)| n == id && *p == part) {
+        if queue.len() < READ_AHEAD_QUEUE as usize
+            && !queue.iter().any(|(n, p)| n == id && *p == part)
+        {
             queue.push_back((id.to_string(), part));
             self.readers.notify_one();
         }

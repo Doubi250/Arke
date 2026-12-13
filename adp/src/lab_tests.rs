@@ -489,6 +489,62 @@ fn import_can_be_read_pending_and_never_modifies_a_changed_external_source() -> 
     Ok(())
 }
 #[test]
+fn unmount_drains_a_delayed_cleanup_but_refuses_a_held_handle() -> Result<()> {
+    let (_dir, _, p) = lab(1)?;
+    p.hold("test");
+    p.hold("test");
+    p.close("test");
+    assert!(p.wait_closed().is_err());
+    let other = p.clone();
+    let close = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        other.close("test");
+    });
+    p.wait_closed()?;
+    close.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn cold_partial_edit_keeps_one_recoverable_copy_and_checks_revision() -> Result<()> {
+    use crate::provider::Drive;
+    let (tmp, d, p) = members(1)?;
+    let bytes = vec![17u8; (BLOCK + 8192) as usize];
+    let n = put(&p, "/partial.bin", &bytes)?;
+    p.release(&n.id)?;
+    let mut remote = d.stat("A", &n.remote)?.unwrap();
+    remote.name = "changed.bin".into();
+    d.external("A", remote)?;
+    assert!(p.write(&n.id, BLOCK - 1, b"replace", false, false).is_err());
+    assert_eq!(p.get(&n.id)?.state, "clean");
+    assert!(!p.dirty(&n.id).exists());
+    p.sync_account("A", false)?;
+    let current = p.stat("/changed.bin")?;
+    p.release(&current.id)?;
+    let before = p.metrics.snapshot();
+    p.write(&current.id, BLOCK - 1, b"replace", false, false)?;
+    p.flush(&current.id)?;
+    let after = p.metrics.snapshot();
+    assert_eq!(
+        after["download"]["calls"].as_u64().unwrap()
+            - before["download"]["calls"].as_u64().unwrap(),
+        1
+    );
+    assert_eq!(p.cache_bytes(&current)?, 0);
+    let cfg = (*p.config()).clone();
+    drop(p);
+    let pool = Engine::open(tmp.path(), cfg, d)?;
+    pool.online
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut restored = [0; 9];
+    pool.read(&current.id, BLOCK - 2, &mut restored)?;
+    assert_eq!(&restored, b"\x11replace\x11");
+    pool.read(&current.id, 0, &mut restored)?;
+    assert_eq!(restored, [17; 9]);
+    Ok(())
+}
+
+#[test]
 fn pin_failure_rolls_back_and_changed_remote_bytes_are_not_cached() -> Result<()> {
     use crate::provider::Drive;
     let (_tmp, d, p) = members(2)?;

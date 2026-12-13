@@ -171,9 +171,34 @@ pub fn watch(home: &Path, once: bool, restore: bool) -> Result<()> {
         .write(true)
         .read(true)
         .open(root.join("watch.lock"))?;
-    if lock.try_lock().is_err() {
-        ensure!(!restore, "shell companion is running");
-        return Ok(());
+    let quit = root.join("stop.request");
+    if let Err(error) = lock.try_lock() {
+        if let std::fs::TryLockError::Error(e) = error {
+            return Err(e.into());
+        }
+        if !restore {
+            return Ok(());
+        }
+        // Only the owner can request shutdown in their own Shell profile.
+        // Let the watcher put back values it owns before replacing the binary.
+        fs::write(&quit, [])?;
+        let start = std::time::Instant::now();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    ensure!(
+                        start.elapsed() < Duration::from_secs(12),
+                        "shell companion did not stop"
+                    );
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+    if quit.try_exists()? {
+        fs::remove_file(&quit)?;
     }
     let mut last = None;
     let mut first = true;
@@ -202,7 +227,7 @@ pub fn watch(home: &Path, once: bool, restore: bool) -> Result<()> {
         if once {
             return Ok(());
         }
-        if !home.join("service.json").is_file() {
+        if quit.try_exists()? || (!home.join("service.json").is_file() && stamp.is_none()) {
             revert(&record)?;
             return Ok(());
         }

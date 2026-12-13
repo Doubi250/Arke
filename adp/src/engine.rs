@@ -248,6 +248,9 @@ impl Engine {
             *n -= 1;
             if *n == 0 {
                 h.remove(id);
+                if h.is_empty() {
+                    self.mount.drained.notify_all();
+                }
             }
         }
     }
@@ -491,6 +494,56 @@ impl Engine {
         db::save(&c, &n)?;
         Ok(n)
     }
+    /// A first partial edit needs a recoverable full base. With no reusable
+    /// blocks, download straight into the unpublished working file. Never
+    /// publish a partial, stale or corrupt base as the user's dirty generation.
+    fn stage_base(&self, n: &Node, temp: &mut tempfile::NamedTempFile) -> Result<()> {
+        if n.state == "clean"
+            && !n.pinned
+            && n.size > BLOCK
+            && !n.remote.is_empty()
+            && self.online()
+            && self.cache_bytes(n)? == 0
+        {
+            let object = db::object(&self.db.lock(), &n.account, &n.remote)?;
+            if let Some(o) = object
+                && o.sha256_checksum.len() == 64
+            {
+                ensure!(
+                    o.id == n.remote
+                        && o.size() == n.size
+                        && !o.trashed
+                        && o.matches_version(&n.version),
+                    "file changed before staging"
+                );
+                ensure!(
+                    db::account(&self.db.lock(), &n.account)?.active(),
+                    "account paused or needs sign-in"
+                );
+                let _stat = self.metrics.download(n.size);
+                self.drive
+                    .download_full(&n.account, &o, temp.as_file_mut())?;
+                ensure!(
+                    temp.as_file().metadata()?.len() == n.size
+                        && crate::provider::hash_file(temp.path())?
+                            .eq_ignore_ascii_case(&o.sha256_checksum),
+                    "incomplete or corrupt base for partial write"
+                );
+                let after = self
+                    .drive
+                    .stat(&n.account, &n.remote)?
+                    .context("remote file no longer available")?;
+                ensure!(
+                    !after.trashed
+                        && after.matches_version(&n.version)
+                        && after.sha256_checksum == o.sha256_checksum,
+                    "file changed during staging"
+                );
+                return Ok(());
+            }
+        }
+        self.copy_content(n, temp.as_file_mut())
+    }
     fn stage(&self, n: &Node, truncate: bool) -> Result<File> {
         ensure!(!n.dir, io(ErrorKind::IsADirectory));
         self.permit_write(&n.path)?;
@@ -500,7 +553,7 @@ impl Engine {
             let mut temp = tempfile::NamedTempFile::new_in(self.config().cache.join("dirty"))?;
             if !truncate && n.size > 0 {
                 self.space(n.size)?;
-                self.copy_content(n, temp.as_file_mut())?;
+                self.stage_base(n, &mut temp)?;
             }
             temp.as_file().sync_all()?;
             let c = self.db.lock();

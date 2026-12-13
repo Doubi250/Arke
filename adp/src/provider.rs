@@ -68,8 +68,8 @@ pub trait Drive: Send + Sync {
     fn auth(&self) -> Option<&crate::auth::Auth> {
         None
     }
-    fn full_scope(&self, _alias: &str) -> bool {
-        true
+    fn full_scope(&self, _alias: &str) -> Result<bool> {
+        Ok(true)
     }
     fn verify_member(&self, _alias: &str, _subject: &str) -> Result<String> {
         Ok(String::new())
@@ -84,6 +84,9 @@ pub trait Drive: Send + Sync {
     fn changes(&self, a: &str, cursor: &str) -> Result<Page<Change>>;
     fn stat(&self, a: &str, id: &str) -> Result<Option<Remote>>;
     fn range(&self, a: &str, id: &str, offset: u64, size: u64) -> Result<Vec<u8>>;
+    fn sequential(&self, _a: &str, _object: &Remote) -> Result<Option<crate::media::Media>> {
+        Ok(None)
+    }
     fn download_full(&self, a: &str, object: &Remote, out: &mut File) -> Result<()> {
         for offset in (0..object.size()).step_by(BLOCK as usize) {
             out.write_all(&self.range(

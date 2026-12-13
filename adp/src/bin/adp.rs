@@ -180,9 +180,28 @@ enum Client {
     Import {
         file: PathBuf,
     },
+    /// Prepare full consent for a desktop account before stopping the old disk.
+    Prepare {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        alias: String,
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Verify staged credentials for every member or discard only the staged copies.
+    CheckPrepared {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        discard: bool,
+    },
     /// One-time protected transfer from a stopped v1 desktop profile to its service copy.
     Transfer {
+        #[arg(long)]
         from: PathBuf,
+        #[arg(long)]
+        prepared: bool,
     },
     /// Isolated Windows service credential lifecycle self-test.
     LabCheck,
@@ -418,6 +437,16 @@ fn init(
         json!({"profile":home,"cache":cfg.cache,"volume":cfg.letter,"pool":cfg.pool,"demo":cfg.demo}),
     )
 }
+fn show_login(url: &str, no_browser: bool) -> Result<()> {
+    if no_browser {
+        writeln!(io::stderr(), "{url}")?;
+    } else {
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()?;
+    }
+    Ok(())
+}
 fn run(cmd: Cmd) -> Result<Value> {
     let home = data_home();
     let rpc = |method: &str, args: Value| call(&home, method, &args);
@@ -502,9 +531,28 @@ fn run(cmd: Cmd) -> Result<Value> {
             Ok(json!({"imported":true}))
         }
         Cmd::Client {
-            action: Client::Transfer { from },
+            action:
+                Client::Prepare {
+                    from,
+                    alias,
+                    no_browser,
+                },
         } => {
-            Google::new(&from)?.auth.migrate(&from, &home)?;
+            Google::new(&from)?
+                .auth
+                .prepare_grant(&from, &alias, |url| show_login(url, no_browser))?;
+            Ok(json!({"prepared":true,"alias":alias}))
+        }
+        Cmd::Client {
+            action: Client::CheckPrepared { from, discard },
+        } => {
+            let count = Google::new(&from)?.auth.check_prepared(&from, discard)?;
+            Ok(json!({"accounts":count,"discarded":discard,"ready":!discard}))
+        }
+        Cmd::Client {
+            action: Client::Transfer { from, prepared },
+        } => {
+            Google::new(&from)?.auth.migrate(&from, &home, prepared)?;
             Ok(json!({"transferred":true}))
         }
         Cmd::Client {
@@ -537,16 +585,7 @@ fn run(cmd: Cmd) -> Result<Value> {
                 if call(&home, "pool.status", &Value::Null).is_err() {
                     start(&home, None, false)?;
                 }
-                let (sub, token) = g.auth.login(|url| {
-                    if no_browser {
-                        writeln!(io::stderr(), "{url}")?;
-                    } else {
-                        Command::new("rundll32.exe")
-                            .args(["url.dll,FileProtocolHandler", url])
-                            .spawn()?;
-                    }
-                    Ok(())
-                })?;
+                let (sub, token) = g.auth.login(|url| show_login(url, no_browser))?;
                 let alias = if let Some(key) = alias {
                     key
                 } else {
@@ -655,6 +694,48 @@ fn run(cmd: Cmd) -> Result<Value> {
         Cmd::Call { method, params } => rpc(&method, serde_json::from_str(&params)?),
     }
 }
+#[test]
+fn service_installer_commands_parse() {
+    for prepared in [false, true] {
+        let mut args = vec![
+            "adp.exe",
+            "--json",
+            "client",
+            "transfer",
+            "--from",
+            r"C:\Previous profile",
+        ];
+        if prepared {
+            args.push("--prepared");
+        }
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(
+            matches!(cli.cmd,Cmd::Client{action:Client::Transfer{from,prepared:flag}} if from==Path::new(r"C:\Previous profile") && flag==prepared)
+        );
+    }
+    Cli::try_parse_from([
+        "adp.exe",
+        "--json",
+        "client",
+        "prepare",
+        "--from",
+        "old",
+        "--alias",
+        "A",
+        "--no-browser",
+    ])
+    .unwrap();
+    Cli::try_parse_from([
+        "adp.exe",
+        "--json",
+        "client",
+        "check-prepared",
+        "--from",
+        "old",
+    ])
+    .unwrap();
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let value = run(cli.cmd)?;

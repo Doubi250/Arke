@@ -31,7 +31,11 @@ if ($service) {
     Remove-Item -LiteralPath "$target\service.link"
 } elseif (Test-Path -LiteralPath "$env:LOCALAPPDATA\ArkeDrivePool\runtime.json") {
     $env:ADP_HOME=Join-Path $env:LOCALAPPDATA 'ArkeDrivePool'
-    try {$null=& "$target\adp.exe" call pool.stop} finally {$env:ADP_HOME=$null}
+    try {
+        $null=& "$target\adp.exe" call pool.stop
+        $null=& "$target\adp.exe" shell --restore
+    } finally {$env:ADP_HOME=$null}
+    Get-Process adp -ErrorAction SilentlyContinue | Where-Object Path -eq "$target\adp.exe" | Wait-Process -Timeout 20
     Get-Process adpd -ErrorAction SilentlyContinue | Where-Object Path -eq "$target\adpd.exe" | Wait-Process -Timeout 90
 }
 foreach ($key in 'Startup','Programs') {

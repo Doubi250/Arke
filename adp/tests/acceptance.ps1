@@ -149,7 +149,8 @@ function Measure-AcceptDownload([string]$Path) {
         $end=Invoke-AcceptRpc metrics.snapshot
         $bytes=$end.download.bytes-$start.download.bytes
         Assert-Accept ((Get-AcceptHash $scratchFile) -eq $payload.sha256 -and $bytes -ge $payload.bytes) 'mounted cold download hash and network bytes'
-        return @{seconds=$read.seconds;first_ms=$read.first_ms;download_bytes=$bytes;requests=$end.download.calls-$start.download.calls}
+        $requests=($end.sequence.calls-$start.sequence.calls)+($end.range_fetch.calls-$start.range_fetch.calls)
+        return @{seconds=$read.seconds;first_ms=$read.first_ms;download_bytes=$bytes;requests=$requests;blocks=$end.download.calls-$start.download.calls}
     } finally {
         if ([IO.File]::Exists($scratchFile)) {Remove-Item -LiteralPath $scratchFile}
     }
@@ -160,6 +161,12 @@ function Measure-AcceptTransfers {
     $null=Invoke-AcceptRpc directory.bind @{alias=$Member;path=$root}
     $payload=Invoke-AcceptRpc accept.source @{mib=$MiB}
     Assert-Accept ((Get-AcceptHash $payload.source) -eq $payload.sha256) 'source hash'
+    $runtime=Get-Content -LiteralPath "$env:ADP_HOME\runtime.json" -Raw | ConvertFrom-Json
+    $daemon=(Get-Process -Id $runtime.pid).Path
+    Assert-Accept ($runtime.pool -ceq $status.pool -and $runtime.mounted -and $daemon) 'test daemon identity'
+    $daemonHash=(Get-FileHash -LiteralPath $daemon).Hash
+    $cliHash=(Get-FileHash -LiteralPath $cli).Hash
+    Assert-Accept ($daemonHash -eq (Get-FileHash -LiteralPath "$Bin\adpd.exe").Hash) 'installed service differs from candidate'
     $runs=@()
     for ($i=$Offset; $i -lt $Trials+$Offset; $i++) {
         $q=@{alias=$Member;index=$i}
@@ -172,7 +179,7 @@ function Measure-AcceptTransfers {
         Assert-Accept ($straight.sha256 -eq $payload.sha256 -and $straight.bytes -eq $payload.bytes) 'direct download hash'
         if ($i%2) {$download=Measure-AcceptDownload $direct.path}
         $pair=[ordered]@{
-            round=$i;simulated=$status.demo;MiB=$MiB;sha256=$payload.sha256
+            round=$i;simulated=$status.demo;MiB=$MiB;sha256=$payload.sha256;binary=$cliHash;daemon=$daemonHash
             upload=$upload;direct_up_s=$direct.seconds;T4=100*$direct.seconds/$upload.seconds
             download=$download;direct_down_s=$straight.seconds;T3=100*$straight.seconds/$download.seconds
         }

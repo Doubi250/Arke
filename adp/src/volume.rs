@@ -19,9 +19,14 @@ pub struct Handle {
     last_read: std::sync::atomic::AtomicU64,
     prefetched: std::sync::atomic::AtomicU64,
     parts: u64,
+    sequential: bool,
     reads: crate::cache::OpenReads,
 }
 fn status(e: anyhow::Error) -> FspError {
+    #[cfg(test)]
+    if std::env::var_os("ADP_TEST_LIVE").is_some() && !e.is::<std::io::Error>() {
+        eprintln!("live volume error: {e}");
+    }
     if let Ok(io) = e.downcast::<std::io::Error>() {
         return io.into();
     }
@@ -59,11 +64,15 @@ fn info(n: &Node) -> FileInfo {
         ..Default::default()
     }
 }
+// NT create options passed by WinFsp, distinct from Win32 FILE_FLAG_*.
+const FILE_SEQUENTIAL_ONLY: u32 = 4;
+const FILE_RANDOM_ACCESS: u32 = 0x800;
+
 fn name(p: &U16CStr) -> Result<String> {
     p.to_string().map_err(|_| FspError::WIN32(123))
 }
 impl Volume {
-    fn handle(&self, n: &Node, access: u32, out: &mut OpenFileInfo) -> Handle {
+    fn handle(&self, n: &Node, opt: u32, access: u32, out: &mut OpenFileInfo) -> Handle {
         // Writer handles already have a durable, file-backed staging area.
         // Avoid the kernel's second dirty copy and its paging/EOF callbacks.
         // Read-only opens still benefit from the Windows Cache Manager.
@@ -85,13 +94,16 @@ impl Volume {
             cleaned: false.into(),
             last_read: std::sync::atomic::AtomicU64::new(0),
             prefetched: std::sync::atomic::AtomicU64::new(0),
-            parts: if n.state == "clean" && !n.pinned {
+            sequential: opt & FILE_SEQUENTIAL_ONLY != 0,
+            parts: if n.state == "clean" && !n.pinned && opt & FILE_RANDOM_ACCESS == 0 {
                 n.size.div_ceil(BLOCK)
             } else {
                 0
             },
             dirs: DirBuffer::new(),
-            reads: Default::default(),
+            reads: crate::cache::OpenReads::new(
+                opt & FILE_SEQUENTIAL_ONLY != 0 && opt & FILE_RANDOM_ACCESS == 0,
+            ),
         }
     }
     fn sd(&self, out: Option<&mut [c_void]>) -> Result<u64> {
@@ -109,6 +121,27 @@ impl Volume {
             }
         }
         Ok(self.sd.len() as u64)
+    }
+    fn look_ahead(&self, h: &Handle, offset: u64) {
+        let first = offset / BLOCK + 1;
+        // Start with a short window. Only expand for a confirmed long
+        // sequential read, so header probes don't fetch a large tail.
+        let depth = if h.sequential && offset >= BLOCK {
+            // A slow early block must not drain every lane behind it.
+            // Bound the queue independently of the HTTP permit count.
+            crate::cache::READ_AHEAD_QUEUE
+        } else if offset >= BLOCK / 2 {
+            crate::cache::READ_AHEAD_WORKERS
+        } else {
+            3
+        };
+        let tail = (first + depth).min(h.parts);
+        let prev = h
+            .prefetched
+            .fetch_max(tail, std::sync::atomic::Ordering::Relaxed);
+        for part in first.max(prev)..tail {
+            self.engine.prefetch_next(&h.id, part);
+        }
     }
     fn stat(&self, h: &Handle) -> Result<Node> {
         self.engine.get(&h.id).map_err(status)
@@ -163,7 +196,7 @@ impl FileSystemContext for Volume {
         if n.readonly && !n.dir && access & (2 | 4 | 0x10000) != 0 {
             return Err(FspError::WIN32(5));
         }
-        Ok(self.handle(&n, access, out))
+        Ok(self.handle(&n, opt, access, out))
     }
     fn create(
         &self,
@@ -191,7 +224,7 @@ impl FileSystemContext for Volume {
             .create(&name(p)?, opt & 1 != 0)
             .map_err(status)?;
         let n = self.engine.basic(&n.id, attr, 0, 0).map_err(status)?;
-        Ok(self.handle(&n, access, out))
+        Ok(self.handle(&n, opt, access, out))
     }
     fn close(&self, h: Handle) {
         if !h.cleaned.load(std::sync::atomic::Ordering::Acquire) {
@@ -258,6 +291,10 @@ impl FileSystemContext for Volume {
         Ok(h.dirs.read(marker, buf))
     }
     fn read(&self, h: &Handle, buf: &mut [u8], offset: u64) -> Result<u32> {
+        #[cfg(test)]
+        if offset == 0 && std::env::var_os("ADP_TEST_LIVE").is_some() {
+            eprintln!("first read sequential={} size={}", h.sequential, buf.len());
+        }
         let count = self
             .engine
             .read_open(&h.id, offset, buf, &h.reads)
@@ -267,15 +304,13 @@ impl FileSystemContext for Volume {
         }
         let end = offset + count as u64;
         let last = h.last_read.swap(end, std::sync::atomic::Ordering::Relaxed);
-        if offset == last && offset > 0 && end >= 256 * 1024 && h.parts > 1 {
-            let first = offset / BLOCK + 1;
-            let tail = (first + 3).min(h.parts);
-            let prev = h
-                .prefetched
-                .fetch_max(tail, std::sync::atomic::Ordering::Relaxed);
-            for part in first.max(prev)..tail {
-                self.engine.prefetch_next(&h.id, part);
-            }
+        if offset == last
+            && end >= 256 * 1024
+            && h.parts > 1
+            && (offset > 0 || h.sequential)
+            && !h.reads.streaming()
+        {
+            self.look_ahead(h, offset);
         }
         Ok(count as u32)
     }

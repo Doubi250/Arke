@@ -166,7 +166,7 @@ fn run(home: std::path::PathBuf, headless: bool, service: bool) -> Result<()> {
         let p = pool.clone();
         jobs.push(thread::spawn(move || uploader(p)));
     }
-    for _ in 0..3 {
+    for _ in 0..adp::cache::READ_AHEAD_WORKERS {
         let p = pool.clone();
         jobs.push(thread::spawn(move || p.prefetch_worker()));
     }

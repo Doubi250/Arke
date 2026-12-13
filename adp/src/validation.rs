@@ -10,6 +10,8 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
 use rand::RngCore;
+#[cfg(test)]
+mod desktop;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -33,6 +35,7 @@ pub(crate) struct Trial {
     pub root: String,
     folder: PathBuf,
     receipts: Mutex<Vec<Receipt>>,
+    journal: PathBuf,
 }
 impl Trial {
     pub fn load(home: &Path) -> Result<Option<Self>> {
@@ -46,7 +49,7 @@ impl Trial {
         fs::create_dir_all(&folder)?;
         let file = folder.join("receipts.json");
         let receipts = if file.try_exists()? {
-            serde_json::from_slice(&fs::read(file)?)?
+            serde_json::from_slice(&fs::read(&file)?)?
         } else {
             vec![]
         };
@@ -54,13 +57,11 @@ impl Trial {
             root,
             folder,
             receipts: Mutex::new(receipts),
+            journal: file,
         }))
     }
     fn save(&self, records: &[Receipt]) -> Result<()> {
-        persist(
-            &self.folder.join("receipts.json"),
-            &serde_json::to_vec(records)?,
-        )
+        persist(&self.journal, &serde_json::to_vec(records)?)
     }
     fn create(
         &self,

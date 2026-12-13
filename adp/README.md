@@ -1,41 +1,28 @@
-# Arke Drive Pool · Windows x64
+# 在 Arke 中使用 Google Drive
 
-将本人管理的 2–4 个个人 Google Drive 账号挂在一个 Windows 盘符下，支持其他应用直接读写。预发布版，先用有备份的测试文件完成下方验收。
+将本人管理的 2–4 个独立个人账号合成一个 Windows 盘符。默认显示 **Google Drive (G:)**，位于“设备和驱动器”。通过开始菜单 **Arke Drive Pool** 打开此 fork 的便携 Arke。在 **设置 → 云盘** 管理账号、分配、显示、缓存、挂载和 Windows 访问权限。
 
-**从这里开始**　[Releases](https://github.com/Doubi250/Arke/releases) · [安装、升级与自动合并](docs/deployment.md) · [Actions](https://github.com/Doubi250/Arke/actions/workflows/adp.yml) · [Google 授权](docs/google-oauth.md) · [恢复手册](docs/recovery.md)
+[预发布版](https://github.com/Doubi250/Arke/releases) · [部署与升级](docs/deployment.md) · [授权](docs/google-oauth.md) · [恢复](docs/recovery.md) · [自动验证](https://github.com/Doubi250/Arke/actions/workflows/adp.yml)
 
-安装后从开始菜单打开 **Arke Drive Pool**。盘内右键“管理统一云盘”进入“账号”，先导入桌面客户端 JSON，再逐个添加账号。原有 Arke 和 Scoop 配置独立保留。
+## Windows 11 x64 安装
 
-## 安装与授权
+1. 安装 [PowerShell 7.4+](https://github.com/PowerShell/PowerShell/releases) 和 [WinFsp 2.2](https://github.com/winfsp/winfsp/releases/tag/v2.2)。核对 ZIP 的 SHA-256 与同一版本的 SHA256SUMS，解压到本机普通目录。发行包尚未签名。
+2. 需要登录前挂载时，以本人管理员身份打开 PowerShell 7，在解压目录运行 `.\Install.ps1 -Service`。其他 Windows 用户默认没有文件访问权限。仅需当前用户会话时，在普通终端运行 `.\Install.ps1`。首次安装可加 `-Drive X` 或 `-Cache D:\Cache\ArkeDrivePool`。已有用户请先按[部署手册](docs/deployment.md)停写与备份，避免两个后台同时写同一个池。
+3. 按[授权说明](docs/google-oauth.md)准备本人项目的桌面 OAuth 客户端。在云盘设置导入 JSON，逐个添加 Google 账号。升级可用“重新授权”确认原身份。请核对应用名称、账号和权限。凭据、索引和缓存保存在本机。请勿提交授权材料、个人目录或诊断日志。
+4. 等待账号就绪后用小样本验证上传、下载与回收。退出 Arke 后后台仍可工作。手动卸载只撤下卷。可在设置关闭自动挂载，下次重启后仍能通过设置连接系统服务。
 
-1. 在 Windows 11 x64 安装 [PowerShell 7.4+](https://github.com/PowerShell/PowerShell/releases) 和 [WinFsp 2.2](https://github.com/winfsp/winfsp/releases/tag/v2.2)。也可用 `winget install -e --id WinFsp.WinFsp`。运行个人用户会话，不要从管理员终端挂载。
-2. 从 [fork 发布页](https://github.com/Doubi250/Arke/releases) 下载 Windows x64 ZIP 和 SHA256SUMS，执行 `Get-FileHash .\*.zip` 核对后解压。在解压目录运行 `pwsh -File .\Install.ps1`。默认 G 盘，首次安装可加 `-Drive X` 或 `-Cache D:\Cache\ArkeDrivePool`。如需登录 Windows 时挂载，可显式加 `-Login`。未授权时盘内只有空的只读入口。
-3. 在同一个 [Google Cloud 项目](https://console.cloud.google.com/apis/library/drive.googleapis.com) 启用 Google Drive API，配置 Google Auth Platform 的应用名称、受众和权限。个人测试项目选择 External，添加本人控制的两个测试用户。创建 **桌面应用** 客户端，下载 JSON 到私有目录。请阅读并自行确认 Google 的相关条款。
-4. 打开普通 PowerShell，执行以下命令。输入自己的 JSON 路径。每次在系统浏览器里选择不同的 Google 账号，A 为主账号。首轮索引可能耗时。可加 `--no-browser` 以手动打开本机一次性授权地址。
+## 原件与副本
 
-```powershell
-Set-Location "$env:LOCALAPPDATA\Programs\ArkeDrivePool"
-.\adp.exe client import 'D:\private\client_secret.json'
-.\adp.exe mount
-.\adp.exe account add --alias A --primary
-.\adp.exe account add --alias B
-.\adp.exe account list
-.\adp.exe doctor
-.\Open.ps1
-```
-
-OAuth 使用桌面回环、PKCE、openid、email、drive.readonly 和 drive.file。前者允许列出并读取已有 Drive 文件，写入限制在应用授权的托管区。Google 测试状态的刷新令牌通常在 7 天后过期，重新对同一账号执行原 `account add`。使用同一个 OAuth 客户端。授权材料以当前 Windows 用户的 DPAPI 加密存放。不要将原始 JSON、profile、日志或授权链接提交到 Git。
-
-## 读写规则
-
-- `G:\` 下的普通文件属于托管区，每个账号使用自己的 ArkeDrivePool 根目录。`G:\@Accounts\A` 等展示原盘内容，只读。新增文件按目录亲和性、主账号和剩余可用量选择单个账号。已有文件沿用原账号。账号预留 2% 空间，最少 256 MiB、最多 20 GiB，扣除待写预订。`pool usage` 的 largest 表示当前最大整文件可用空间。配额来自各账号 API，独立额度才可相加。
-- 默认缓存位于 `D:\Cache\ArkeDrivePool` 下的独立子目录。没有 D 盘时在用户数据目录。为本地盘保留 40 GiB，按需缓存 80 GiB，缩略图 2 GiB，固定及未上传数据另计。不要手动清理未完成写入。配置和索引在 `%LOCALAPPDATA%\ArkeDrivePool`。程序和便携设置在 `%LOCALAPPDATA%\Programs\ArkeDrivePool`。
-- 保存成功表示本地写入成功。用 `transfer list` 或 `status` 确认上传。远端版本冲突保留本地副本，检查后执行 `resolve`。迁移默认保留源，显式 `--trash-source` 才会在确认目标后把来源移入回收站。云盘聚合没有冗余。只允许一台电脑挂载写入同一池。
-- 不在盘内运行数据库、虚拟机、编译或活跃 Git 工作区。项目用本机 Git 做快照，恢复到新目录。快照可能包含历史、未跟踪文件和机密，先检查内容。不要依赖 Git LFS 对象或子模块自动备份。
+- 已有文件映射到统一盘，首次扫描不搬动原件。完整 `drive` 授权和文件权限都允许时，编辑会修改原账号的原文件。改名或移动合并目录会修改各账号的来源目录。只在网页或手机端移动某个账号的目录时，仅该来源随之变化。
+- 同名目录合并，同名文件自动编号。第二份 `照片.jpg` 可显示为 `照片 (2).jpg`。Arke 的账号标签独立于路径。默认隐藏 `@Accounts`，可在设置开启独立只读账号视图。星标、最近、离线、传输与冲突、回收站可分别控制。
+- 删除会将已同步原件移入所属账号的 Google Drive 回收站。恢复依赖对应权限和云端保留情况。Google 原生文档以链接和导出方式提供。
+- 新文件按主账号优先、剩余空间优先或均衡分配策略整份存到单个账号。各账号可单独预留。`pool usage` 的 `largest` 是最大整文件可用空间。仅叠加独立额度。聚合容量不提供冗余。
+- 默认本地优先，保存后查看“传输与冲突”确认上传。切到云端同步后，显式单文件刷盘等待确认，未主动刷盘的程序关闭文件后继续异步上传。
+- 云盘设置显示缓存位置、容量与可清理量。默认可淘汰缓存 80 GiB，缩略图 2 GiB，本地最低保留 40 GiB。固定、待传和恢复数据另计。数据库、虚拟机和活跃工程宜在本机运行，按需用[工程快照](docs/snapshot.md)归档。每个池只用一台电脑写入。
 
 ## 日常使用
 
-从开始菜单打开 **Arke Drive Pool**。以下命令在程序目录运行。`--json` 输出结构化结果，`--help` 查看命令和参数。
+从开始菜单打开 **Arke Drive Pool**。以下命令在 `%LOCALAPPDATA%\Programs\ArkeDrivePool` 运行。`--json` 输出结构化结果，`--help` 查看命令和参数。
 
 ```powershell
 .\adp.exe pool usage
@@ -55,19 +42,17 @@ OAuth 使用桌面回环、PKCE、openid、email、drive.readonly 和 drive.file
 
 可用 `account pause B`、`account readonly B`、`account drain B` 和 `account resume B` 控制账号。`pool offline` 暂停网络，`pool online` 恢复。搜索 `cloud:`、`pool:`、`account:`、`ext:`、`size:>5mb`、`starred:`、`gdoc:`、`pending:`、`conflict:` 使用本机索引。`gcontent:关键词` 会向 Google 提交检索请求。
 
-## 实号验收与回退
+## 验收与维护
 
-在安装目录执行 `pwsh -NoProfile -File .\Test-GoogleDrivePool.ps1 -First A -Second B`。脚本在新建目录分别上传随机样本，清除缓存并重新下载核对 SHA-256。默认保留样本。可选 `-Cleanup` 仅在验证后把本轮样本移入回收站。CI 通过隔离后端检查该脚本，真实 Google 账号需要本人授权。
+请在安装目录执行 `.\Test-GoogleDrivePool.ps1 -First A -Second B -Cleanup`。脚本使用独立目录和随机样本，按归属和摘要核验，完成后仅将这组样本移入对应云端回收站。去掉 `-Cleanup` 可保留样本。
 
-确认两个别名和各自容量。用有备份的小文件写入新目录，看到队列归零后打开网页核对。用目录绑定让另一个新文件落到 B，核对 `info` 的账号、ID 和文件哈希。验证离线固定、保存后重启、只读原盘拒写和回收站恢复。勿用唯一副本。CI 以模拟账号进行读写，不需要 Google 密钥。
-
-更新前先关闭便携 Arke、确认队列清空并 `adp unmount`。保留 profile、缓存和原 ZIP。新版执行安装脚本，已有配置沿用。卸载用 `.\Uninstall.ps1`，保留上述数据及 WinFsp。撤销云端授权请在 Google 账号管理中操作。磁盘空间不足先释放已上传文件，授权失效先为原别名重新授权。诊断命令 `doctor`，日志在用户数据目录中的 daemon.log。
+更新或卸载前检查 `adp.exe doctor` 和 `adp.exe transfer list`。备份服务的 `%ProgramData%\ArkeDrivePool` 或便携版的 `%LOCALAPPDATA%\ArkeDrivePool`、实际缓存和旧安装包。`Uninstall.ps1` 保留个人资料。可在 Google 账号中单独管理应用授权。
 
 ## 使用与开发文档
 
 - [总体架构](docs/architecture.md) · [账号池](docs/account-pool.md) · [整文件分配](docs/allocation-policy.md) · [Windows 盘符](docs/filesystem.md)
 - [缓存与离线](docs/cache-and-offline.md) · [冲突与回收站](docs/conflict-resolution.md) · [OAuth](docs/google-oauth.md) · [Arke 功能入口](docs/arke-integration.md)
-- [IPC v1](docs/ipc-api.md) · [命令行](docs/cli.md) · [项目快照](docs/snapshot.md)
+- [IPC v2](docs/ipc-api.md) · [命令行](docs/cli.md) · [项目快照](docs/snapshot.md)
 - [测试与基准](docs/testing.md) · [恢复](docs/recovery.md) · [部署与自动合并](docs/deployment.md)
 
 [源码及合并流程](https://github.com/Doubi250/Arke) · 基于 [Koimsurai/Arke](https://github.com/Koimsurai/Arke) · AGPL-3.0

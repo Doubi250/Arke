@@ -26,6 +26,28 @@ function Wait-TestVolume([scriptblock]$Check) {
         Start-Sleep -Milliseconds 150
     }
 }
+function Stop-LegacyFixture {
+    # v1 can release session.lock before SQLite finishes closing the WAL.
+    # Wait for the actual process and prove exclusive access to both files.
+    $runtime=Get-Content -LiteralPath "$fixture\runtime.json" -Raw | ConvertFrom-Json
+    $daemon=Get-Process -Id $runtime.pid
+    if (!$runtime.demo -or $runtime.volume -ne $volume) {throw 'Unexpected fixture runtime'}
+    $null=Invoke-TestPool unmount
+    if (!$daemon.WaitForExit(45000)) {throw 'Legacy daemon is still exiting'}
+    Wait-TestVolume {
+        if ((Test-Path -LiteralPath "$fixture\runtime.json") -or [IO.Directory]::Exists($volume)) {return $false}
+        try {
+            foreach ($file in 'session.lock','metadata\pool.db') {
+                $s=[IO.File]::Open("$fixture\$file",'Open','Read','None')
+                $s.Dispose()
+            }
+            $true
+        } catch [IO.IOException] {
+            if (($_.Exception.HResult -band 0xffff) -notin 32,33) {throw}
+            $false
+        }
+    }
+}
 $complete=$false
 try {
     $env:ADP_HOME=$fixture
@@ -48,15 +70,7 @@ try {
     try { $null=& $cli --json prepare-service --lab --from $fixture --drive $Drive 2>$null } catch { $refused=$true }
     if (!$refused -or (Test-Path -LiteralPath $state)) {throw 'Live migration must fail before copying'}
     $env:ADP_HOME=$fixture
-    $null=Invoke-TestPool unmount
-    Wait-TestVolume {
-        try {
-            $s=[IO.File]::Open("$fixture\session.lock",'Open','ReadWrite','None')
-            $s.Dispose()
-            $true
-        } catch [IO.IOException] {$false}
-    }
-    Wait-TestVolume {!(Test-Path -LiteralPath "$fixture\runtime.json") -and ![IO.Directory]::Exists($volume)}
+    Stop-LegacyFixture
     $source=(Get-FileHash -LiteralPath "$fixture\metadata\pool.db").Hash
     $env:ADP_HOME=$state
     $script:exe=$cli
@@ -77,15 +91,7 @@ try {
     if ((Get-FileHash -LiteralPath "$fixture\config.toml").Hash -ne $before) {throw 'Original config changed'}
     $r=Invoke-TestPool mount
     if ($r.pool -ne $old.pool -or [IO.File]::ReadAllText($sample) -cne 'v1 content' -or [IO.File]::ReadAllText($queued) -cne 'queued before upgrade') {throw 'Legacy restore failed'}
-    $null=Invoke-TestPool unmount
-    Wait-TestVolume {
-        try {
-            $s=[IO.File]::Open("$fixture\session.lock",'Open','ReadWrite','None')
-            $s.Dispose()
-            $true
-        } catch [IO.IOException] {$false}
-    }
-    Wait-TestVolume {![IO.Directory]::Exists($volume) -and !(Test-Path -LiteralPath "$fixture\runtime.json")}
+    Stop-LegacyFixture
     Write-Host 'PASS v1 lock, verified clone, pending and pinned files, v2 service update, v1 rollback'
     $complete=$true
 } finally {

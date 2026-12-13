@@ -41,7 +41,13 @@ if ($PSScriptRoot -ne $target) {
     if (Test-Path -LiteralPath $target) {
         if (!(Test-Path -LiteralPath "$target\commit.txt")) {throw "Unrecognized install folder $target"}
         $busy = Get-Process arke,adp,adpd -ErrorAction SilentlyContinue | Where-Object { $_.Path -and (Split-Path $_.Path) -eq $target }
-        if ($busy) {throw "Exit the portable Arke app and run $target\adp.exe unmount before updating"}
+        if ($busy | Where-Object ProcessName -in 'arke','adpd') {throw "Exit this Arke edition, unmount and stop its portable daemon (v2: adp.exe call pool.stop). Keep an installed Windows service running."}
+        if ($busy) {
+            $null=& "$PSScriptRoot\adp.exe" shell --restore
+            foreach ($program in $busy) {
+                if (!$program.WaitForExit(3000)) {throw 'Finish open command-line operations first'}
+            }
+        }
         $was = (Get-Content -Raw -LiteralPath "$target\commit.txt").Trim()
         if ($was -cnotmatch '^[0-9a-f]{40}$') {throw 'Invalid previous version marker'}
         if ($was -ne (Get-Content -Raw -LiteralPath "$PSScriptRoot\commit.txt").Trim()) {
@@ -97,13 +103,8 @@ if (!$NoShortcut) {
     $lnk.Save()
     if ($Login -or $Service) {
         $lnk = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'Arke Drive Pool.lnk'))
-        if ($Service) {
-            $lnk.TargetPath=(Get-Command pwsh.exe).Source
-            $lnk.Arguments="-NoProfile -WindowStyle Hidden -File ""$target\Open.ps1"" -ShellOnly"
-        } else {
-            $lnk.TargetPath=$adp
-            $lnk.Arguments='mount'
-        }
+        $lnk.TargetPath=(Get-Command pwsh.exe).Source
+        $lnk.Arguments="-NoProfile -WindowStyle Hidden -File ""$target\Open.ps1"" -ShellOnly"
         $lnk.WindowStyle = 7
         $lnk.WorkingDirectory = $target
         $lnk.Save()
@@ -113,6 +114,9 @@ if ($Service) {
     (Get-Content -LiteralPath "$globalState\service.json" -Raw|ConvertFrom-Json).pool | Set-Content -LiteralPath "$target\service.link" -Encoding utf8NoBOM
     & "$target\Open.ps1" -ShellOnly
 }
-if (!$NoMount -and !$Service) {& $adp mount}
+if (!$NoMount -and !$Service) {
+    & $adp mount
+    if (!$NoShortcut) {Start-Process -FilePath $adp -WindowStyle Hidden -WorkingDirectory $target -ArgumentList 'shell'}
+}
 Write-Host "Installed $target. See README.md for Google setup."
 Write-Host 'WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos · https://github.com/winfsp/winfsp'

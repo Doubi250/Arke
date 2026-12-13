@@ -20,6 +20,7 @@ pub struct Mount {
     pub(crate) pipe: OnceLock<String>,
     host: Mutex<Option<FileSystemHost<volume::Volume>>>,
     pub(crate) admission: RwLock<()>,
+    pub(crate) drained: parking_lot::Condvar,
     mounted: AtomicBool,
     error: Mutex<String>,
 }
@@ -60,11 +61,20 @@ impl Engine {
         self.mount.error.lock().clear();
         Ok(())
     }
-    fn detach(&self, host: &mut Option<FileSystemHost<volume::Volume>>) -> Result<()> {
-        ensure!(
-            self.handles.lock().is_empty(),
-            "close open pool files first"
+    /// The caller holds the admission gate, so no new opens can slip in.
+    /// The WinFsp Cleanup callback may still be draining the last handle.
+    pub(crate) fn wait_closed(&self) -> Result<()> {
+        let mut open = self.handles.lock();
+        self.mount.drained.wait_while_for(
+            &mut open,
+            |handles| !handles.is_empty(),
+            std::time::Duration::from_millis(750),
         );
+        ensure!(open.is_empty(), "close open pool files first");
+        Ok(())
+    }
+    fn detach(&self, host: &mut Option<FileSystemHost<volume::Volume>>) -> Result<()> {
+        self.wait_closed()?;
         self.flush_all()?;
         host.take();
         self.mount.mounted.store(false, Ordering::Release);
