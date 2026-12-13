@@ -439,6 +439,46 @@ fn a_long_name_stays_on_its_tile(cx: &mut TestAppContext) {
     assert!(!drawn(cx, "favorite-row-1"), "not a row");
 }
 
+/// The list can still be showing the old folder when a network favorite is clicked.
+/// F2 must edit the favorite, even if the old folder still has a selected item.
+#[gpui::test]
+fn f2_while_the_clicked_favorite_is_loading(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let target = Path::new(r"C:\slow");
+    fs.insert_dir(r"C:\w", vec![file("previous.txt", 1)]);
+    fs.insert_dir(target, vec![]);
+    let (ws, cx) =
+        setup_workspace_with(cx, Arc::clone(&fs), Arc::new(FakeShell::default()), r"C:\w");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "the initial folder", loaded(r"C:\w"));
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+    change(cx, move |st| st.favorites = Some(vec![target.to_owned()]));
+    refresh(cx);
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("previous.txt")
+    );
+    let tile = cx.debug_bounds("tile-slot-0").expect("the tile");
+    fs.hang(target);
+    cx.simulate_click(tile.center(), Modifiers::none());
+    cx.run_until_parked();
+    refresh(cx);
+    cx.simulate_keystrokes("f2");
+    cx.run_until_parked();
+    let edited = ws.update(cx, |ws, cx| {
+        ws.sidebar().read(cx).favorite_rename_box(target)
+    });
+    let previous = view.update(cx, |v, _| v.renaming.is_some());
+    fs.release_all();
+    assert!(!previous, "the old selection must not be renamed");
+    assert!(
+        edited.is_some(),
+        "rename the clicked favorite before its listing arrives"
+    );
+}
+
 /// #1045: F2 right after clicking a favorite renames the favorite, as File Explorer renames the
 /// navigation pane's item just clicked; with a file selected in the list, F2 renames the file.
 #[gpui::test]
@@ -465,6 +505,9 @@ fn f2_after_clicking_a_favorite_renames_it(cx: &mut TestAppContext) {
 
     // An item selected in the list: F2 renames it, not the favorite.
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    // If the favorite was still loading at F2, the previous model is also C:\w.
+    // Observe the first navigation before waiting for the return to C:\w.
+    wait_until(cx, &view, "clicked favorite", loaded(r"C:\w\a"));
     view.update(cx, |v, cx| {
         v.navigate(PathBuf::from(r"C:\w"), NavKind::New, cx);
     });

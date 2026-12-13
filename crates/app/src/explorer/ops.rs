@@ -1903,6 +1903,16 @@ impl Explorer {
         if self.search.mode {
             return;
         }
+        // The cursor still belongs to the old listing while a different folder opens.
+        // When revisiting the same folder, the selection is still a valid F2 target.
+        if let Some(nav) = &self.pending
+            && self
+                .current_path()
+                .is_none_or(|here| !super::same_folder(here, &nav.path))
+        {
+            cx.emit(super::ExplorerEvent::RenamePlace(nav.path.clone()));
+            return;
+        }
         let name = self
             .cursor
             .and_then(|ix| self.view()?.get(ix).map(|e| Arc::clone(&e.name)));
