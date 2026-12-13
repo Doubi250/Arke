@@ -206,7 +206,7 @@ impl Engine {
     ) -> Result<Vec<Hit>> {
         let prefix = root
             .map(|path| {
-                self.cfg
+                self.config()
                     .path(path)
                     .map(|p| format!("{}/", lower(p.trim_end_matches('/'))))
             })
@@ -253,6 +253,14 @@ impl Engine {
                 let mut result = stmt.query([row])?;
                 let Some(raw) = result.next()? else { continue };
                 let n: Node = serde_json::from_str(raw.get_ref(0)?.as_str()?)?;
+                if source(&n.path)
+                    && !prefix.as_ref().is_some_and(|p| source(p))
+                    && (f.account.is_empty()
+                        || db::bound(&c, &n.account, &n.remote)?
+                            .is_some_and(|node| node.account == n.account))
+                {
+                    continue;
+                }
                 if prefix
                     .as_ref()
                     .is_some_and(|p| !lower(&n.path).starts_with(p))
@@ -282,7 +290,7 @@ impl Engine {
                         .collect::<rusqlite::Result<_>>()?;
                 }
                 out.push(Hit {
-                    path: self.cfg.windows_path(&n.path),
+                    path: self.config().windows_path(&n.path),
                     id: n.id,
                     directory: n.dir,
                     size: n.size,

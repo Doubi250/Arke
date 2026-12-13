@@ -34,7 +34,7 @@ pub fn init(home: &Path, cfg: &Config) -> Result<()> {
     )
 }
 pub fn identity(a: &Account) -> Value {
-    json!({"alias":a.alias,"email":a.email,"primary":a.primary,"status":a.mode(),"health":a.status,"policy":a.policy,"capacity":a.capacity,"used":a.used,
+    json!({"alias":a.alias,"display_alias":a.label(),"full_scope":a.full_scope,"reserve":a.reserve(),"reserve_bytes":a.reserve_bytes,"reserve_percent":a.reserve_percent,"email":a.email,"primary":a.primary,"status":a.mode(),"health":a.status,"policy":a.policy,"capacity":a.capacity,"used":a.used,
         "reserved":a.reserved,"available":a.available(),"checked":a.checked,"limited_until":a.limited_until,"message":a.message})
 }
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -62,7 +62,8 @@ impl Engine {
         )?;
         let count: i64 = c.query_row("SELECT files FROM stats WHERE id=1", [], |r| r.get(0))?;
         Ok(
-            json!({"volume":format!("{}:\\",self.cfg.letter),"pool":self.cfg.pool,"demo":self.cfg.demo,"online":self.online(),
+            json!({"volume":format!("{}:\\",self.config().letter),"pool":self.config().pool,"demo":self.config().demo,"online":self.online(),
+            "mounted":self.mounted(),"mount_error":self.mount_error(),"service":self.service,"settings": &*self.config(),
             "accounts":rows,"files":count,"pending":pending,"conflicts":conflicts,
             "capacity":accounts.iter().map(|a|a.capacity).sum::<u64>(),
             "available":accounts.iter().filter(|a|a.eligible()).map(Account::available).sum::<u64>(),
@@ -80,7 +81,7 @@ impl Engine {
                     .to_string()
             );
         }
-        v["path"] = json!(self.cfg.windows_path(&n.path));
+        v["path"] = json!(self.config().windows_path(&n.path));
         v["cached"] = json!(if self.dirty(&n.id).exists() {
             n.size
         } else {
@@ -88,6 +89,10 @@ impl Engine {
         });
         if n.state != "clean" {
             use rusqlite::OptionalExtension;
+            let (done,total):(i64,i64)=self.db.lock().query_row("SELECT COALESCE(sum(done),0),count(*) FROM mutations WHERE node=? AND generation=?",rusqlite::params![n.id,n.generation as i64],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            if total > 0 {
+                v["changes"] = json!({"done":done,"total":total});
+            }
             v["sent"] = json!(
                 self.db
                     .lock()
@@ -124,7 +129,7 @@ impl Engine {
             let mut local = Node::new("", false);
             local.size = original.metadata()?.len();
             self.space(local.size)?;
-            let mut temp = tempfile::NamedTempFile::new_in(self.cfg.cache.join("dirty"))?;
+            let mut temp = tempfile::NamedTempFile::new_in(self.config().cache.join("dirty"))?;
             std::io::copy(&mut fs::File::open(&original)?, &mut temp)?;
             temp.as_file().sync_all()?;
             local.mark("dirty");
@@ -162,7 +167,7 @@ impl Engine {
             temp.persist_noclobber(self.dirty(&local.id))?;
             db::save(&tx, &local)?;
             db::record(&tx, &local.id, "conflict-copy", id)?;
-            retained = Some(self.cfg.windows_path(&local.path));
+            retained = Some(self.config().windows_path(&local.path));
         }
         tx.execute("DELETE FROM uploads WHERE node=?", [id])?;
         tx.execute("DELETE FROM tickets WHERE node=?", [id])?;
@@ -189,7 +194,7 @@ impl Engine {
         if retained.is_some() {
             fs::rename(
                 &original,
-                self.cfg
+                self.config()
                     .cache
                     .join("recovery")
                     .join(format!("{}-{}", id, uuid())),
@@ -212,11 +217,20 @@ impl Engine {
             .map(|n| n.id)
             .collect::<Vec<_>>();
         Ok(
-            json!({"integrity":health,"free_cache_bytes":fs2::available_space(&self.cfg.cache)?,
+            json!({"integrity":health,"free_cache_bytes":fs2::available_space(&self.config().cache)?,
             "missing_writes":missing,"winfsp":std::env::var_os("ProgramFiles(x86)").is_some_and(|p|PathBuf::from(p).join("WinFsp/bin/winfsp-x64.dll").exists())}),
         )
     }
     pub fn dispatch(&self, method: &str, args: &Value, cancel: &AtomicBool) -> Result<Value> {
+        let _storage =
+            (!matches!(method, "events.wait" | "cache.relocate")).then(|| self.storage.read());
+        if self.service {
+            self.bridge(method, args, |params| self.invoke(method, params, cancel))
+        } else {
+            self.invoke(method, args, cancel)
+        }
+    }
+    fn invoke(&self, method: &str, args: &Value, cancel: &AtomicBool) -> Result<Value> {
         let by_path = || self.stat(string(args, "path")?);
         let pick = || {
             if let Some(id) = args["id"].as_str() {
@@ -228,16 +242,38 @@ impl Engine {
         let alias = || string(args, "alias");
         let ok = json!({"ok":true});
         let limit = args["limit"].as_u64().unwrap_or(2000).clamp(1, 5000) as i64;
+        if self.service && self.home.join("handoff.pending").exists() {
+            ensure!(
+                matches!(
+                    method,
+                    "pool.status" | "doctor" | "vault.begin" | "vault.receive"
+                ),
+                "finish service migration first"
+            );
+        }
         match method {
+            "vault.begin" | "vault.receive" => self.vault(method, args),
             "events.wait" => Ok(self.events.listen(args, cancel, &self.stop)),
             "pool.status" | "pool.usage" => self.summary(),
+            "settings.get" => Ok(serde_json::to_value(&*self.config())?),
+            "mount.start" | "mount.stop" | "mount.remount" | "settings.preview"
+            | "settings.apply" => self.mount_control(method, args),
             "doctor" => self.doctor(),
+            "cache.stats" => self.cache_stats(),
+            "cache.clean" => self.clean_cache(),
+            "cache.relocate" => {
+                self.relocate_cache(&local_file(args, "path")?, args["revision"].as_u64())
+            }
             "index.backup" => Ok(json!({"path":self.backup_index()?})),
             "pool.export" => self.export_map(&local_file(args, "to")?),
             "pool.reconcile" => {
                 self.reconcile_map(&local_file(args, "from")?, args["apply"] == true)
             }
             "pool.stop" => {
+                ensure!(
+                    !self.service,
+                    "use Windows Service Control Manager to stop this service"
+                );
                 ensure!(
                     self.handles.lock().is_empty(),
                     "close open pool files first"
@@ -256,13 +292,18 @@ impl Engine {
                 Ok(ok)
             }
             "account.list" => Ok(self.summary()?["accounts"].take()),
+            "account.rename" | "account.setPrimary" | "account.reserve" => {
+                self.edit_member(alias()?, method, args)
+            }
+            "account.removePlan" => self.remove_plan(alias()?),
+            "account.remove" => self.remove_member(alias()?, args, cancel),
             "account.check" => {
                 self.check_member(alias()?, string(args, "sub")?)?;
                 Ok(ok)
             }
             "account.add" => {
                 check_alias(alias()?)?;
-                ensure!(!self.cfg.demo, "cannot add Google accounts to a lab");
+                ensure!(!self.config().demo, "cannot add Google accounts to a lab");
                 self.register(alias()?, string(args, "sub")?, args["primary"] == true)?;
                 Ok(ok)
             }
@@ -301,7 +342,7 @@ impl Engine {
                 Ok(ok)
             }
             "directory.states" => {
-                let path = self.cfg.path(string(args, "path")?)?;
+                let path = self.config().path(string(args, "path")?)?;
                 let dirty: Vec<Node> = db::many(
                     &self.db.lock(),
                     "SELECT data FROM nodes WHERE parent=? AND deleted=0 AND state!='clean'",
@@ -359,7 +400,8 @@ impl Engine {
                 let n = pick()?;
                 ensure!(!n.dir, "select a file");
                 self.space(n.size)?;
-                let mut temp = tempfile::NamedTempFile::new_in(self.cfg.cache.join("staging"))?;
+                let mut temp =
+                    tempfile::NamedTempFile::new_in(self.config().cache.join("staging"))?;
                 self.copy_content(&n, temp.as_file_mut())?;
                 temp.as_file().sync_all()?;
                 let new = self.create_with(string(args, "to")?, false, None, Some(temp))?;
@@ -459,7 +501,7 @@ impl Engine {
                 let (node, manifest) =
                     self.snapshot_with(&local_file(args, "source")?, &includes)?;
                 Ok(
-                    json!({"id":node.id,"path":self.cfg.windows_path(&node.path),"files":manifest.files.len(),"dependencies":manifest.dependencies}),
+                    json!({"id":node.id,"path":self.config().windows_path(&node.path),"files":manifest.files.len(),"dependencies":manifest.dependencies}),
                 )
             }
             "snapshot.restore" => Ok(json!(
@@ -481,12 +523,12 @@ impl Engine {
                 )?;
                 self.list_values(&list)
             }
-            "lab.fault" if self.cfg.demo => {
+            "lab.fault" if self.config().demo => {
                 crate::provider::Lab::new(&self.home)?
                     .fault(alias()?, args["message"].as_str().unwrap_or(""))?;
                 Ok(ok)
             }
-            "lab.quota" if self.cfg.demo => {
+            "lab.quota" if self.config().demo => {
                 let bytes = args["capacity"].as_u64().context("capacity required")?;
                 crate::provider::Lab::new(&self.home)?.set_limit(alias()?, bytes)?;
                 self.quota(alias()?)?;

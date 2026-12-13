@@ -53,7 +53,7 @@ pub struct Target {
 impl Target {
     pub fn check(&self, file: &Remote) -> Result<()> {
         ensure!(
-            file.id == self.id && !file.trashed && file.writable(),
+            file.id == self.id && !file.trashed && file.can_write(true),
             "permission denied on destination"
         );
         ensure!(
@@ -65,8 +65,17 @@ impl Target {
 }
 pub type Progress<'a> = dyn Fn(&str, u64) -> Result<()> + Send + Sync + 'a;
 pub trait Drive: Send + Sync {
+    fn auth(&self) -> Option<&crate::auth::Auth> {
+        None
+    }
+    fn full_scope(&self, _alias: &str) -> bool {
+        true
+    }
     fn verify_member(&self, _alias: &str, _subject: &str) -> Result<String> {
         Ok(String::new())
+    }
+    fn personal_root(&self, _alias: &str) -> Result<String> {
+        Ok("root".into())
     }
     fn quota(&self, a: &str) -> Result<Quota>;
     fn generate(&self, a: &str) -> Result<String>;

@@ -27,6 +27,11 @@ pub fn lab(count: usize) -> Result<(tempfile::TempDir, Arc<Lab>, Arc<Engine>)> {
         db::put_account(
             &pool.db.lock(),
             &Account {
+                full_scope: true,
+                personal_root: "root".into(),
+                display_alias: String::new(),
+                reserve_bytes: None,
+                reserve_percent: None,
                 alias: alias.clone(),
                 sub: alias.clone(),
                 root: "root".into(),
@@ -55,13 +60,13 @@ fn disk_write_survives_restart() -> Result<()> {
     pool.write(&f.id, 0, b"abcdef", false, false)?;
     pool.write(&f.id, 2, b"XYZ", false, false)?;
     pool.flush(&f.id)?;
-    let cfg = pool.cfg.clone();
+    let cfg = pool.config().as_ref().clone();
     drop(pool);
     let p = Engine::open(dir.path(), cfg, drive)?;
     assert_eq!(
         p.stat(&format!(
             "{}:\\TEST\\你好.txt",
-            p.cfg.letter.to_ascii_lowercase()
+            p.config().letter.to_ascii_lowercase()
         ))?
         .path,
         "/Test/你好.txt"
@@ -74,11 +79,13 @@ fn disk_write_survives_restart() -> Result<()> {
     assert!(p.create("/@accounts/fake", false).is_err());
     Ok(())
 }
+#[path = "v2_tests.rs"]
+mod v2;
 #[test]
 #[ignore = "requires installed WinFsp and a free W: drive"]
 fn windows_mount() -> Result<()> {
     let (_dir, _drive, pool) = lab(2)?;
-    let root = PathBuf::from(format!("{}:\\", pool.cfg.letter));
+    let root = PathBuf::from(format!("{}:\\", pool.config().letter));
     ensure!(!root.exists(), "test letter already in use");
     let mut host = volume::mount(pool.clone())?;
     let base = root.join("中文 Office");
@@ -167,7 +174,7 @@ fn pool_offline_cache_and_rebuild() -> Result<()> {
     p.sync_account("A", false)?;
     assert_eq!(p.stat("/Renamed/笔记.txt")?.remote, file.remote);
     let db2 = tempfile::tempdir()?;
-    let rebuilt = Engine::open(db2.path(), p.cfg.clone(), p.drive.clone())?;
+    let rebuilt = Engine::open(db2.path(), p.config().as_ref().clone(), p.drive.clone())?;
     rebuilt.register("A", "A", true)?;
     rebuilt.sync_account("A", true)?;
     assert_eq!(rebuilt.stat("/Renamed/笔记.txt")?.id, file.id);
@@ -317,7 +324,7 @@ fn million_names() -> Result<()> {
     let started = Instant::now();
     assert_eq!(p.list("/group-86")?.len(), 10000);
     let listing = started.elapsed();
-    let root = PathBuf::from(format!("{}:\\", p.cfg.letter));
+    let root = PathBuf::from(format!("{}:\\", p.config().letter));
     ensure!(!root.exists(), "test letter busy");
     let mut host = volume::mount(p.clone())?;
     let started = Instant::now();
@@ -391,7 +398,7 @@ fn lost_success_response_after_restart_reuses_the_committed_object() -> Result<(
         .into_iter()
         .find(|o| o.property("node") == n.id)
         .unwrap();
-    let cfg = p.cfg.clone();
+    let cfg = p.config().as_ref().clone();
     drop(p);
     let p = Engine::open(tmp.path(), cfg, d.clone())?;
     p.sync_account("A", false)?;
@@ -622,7 +629,7 @@ fn lost_database_restores_members_roots_preferences_and_content() -> Result<()> 
         db::accounts(&rusqlite::Connection::open(&backup)?)?.len(),
         2
     );
-    let cfg = p.cfg.clone();
+    let cfg = p.config().as_ref().clone();
     p.release(&doc.id)?;
     drop(p);
     let root = tmp.path().join("metadata");
@@ -746,7 +753,7 @@ fn low_space_keeps_dirty_bytes_and_rejects_growth() -> Result<()> {
     let n = p.create("/pending", false)?;
     p.write(&n.id, 0, b"protected", false, false)?;
     p.flush(&n.id)?;
-    let mut cfg = p.cfg.clone();
+    let mut cfg = p.config().as_ref().clone();
     drop(p);
     cfg.min_free = u64::MAX;
     let p = Engine::open(tmp.path(), cfg, d)?;
@@ -809,7 +816,7 @@ fn retained_migration_has_one_writable_path_even_after_rebuild() -> Result<()> {
         p.sync_account(a, true)?;
     }
     check(&p)?;
-    let cfg = p.cfg.clone();
+    let cfg = p.config().as_ref().clone();
     drop(p);
     let dir = tmp.path().join("metadata");
     fs::rename(dir.join("pool.db"), dir.join("original.db"))?;
@@ -875,7 +882,7 @@ fn abrupt_exit_on_either_side_of_sqlite_commit_is_atomic() -> Result<()> {
         let n = p.create("/before", false)?;
         p.write(&n.id, 0, b"saved", false, false)?;
         p.flush(&n.id)?;
-        let cfg = p.cfg.clone();
+        let cfg = p.config().as_ref().clone();
         drop(p);
         let child = std::process::Command::new(std::env::current_exe()?)
             .current_dir(tmp.path())

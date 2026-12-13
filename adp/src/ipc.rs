@@ -24,16 +24,23 @@ const MAX: u32 = 16 * 1024 * 1024;
 
 pub fn call(home: &Path, method: &str, args: &Value) -> Result<Value> {
     let session = arke_adp_client::runtime(home).context("ADP is not running. Use adp mount")?;
-    Ok(arke_adp_client::call(
-        &session,
-        method,
-        args,
-        &AtomicBool::new(false),
-        Duration::from_secs(86400),
-    )?)
+    let request = |params: &Value| -> Result<Value> {
+        Ok(arke_adp_client::call(
+            &session,
+            method,
+            params,
+            &AtomicBool::new(false),
+            Duration::from_secs(86400),
+        )?)
+    };
+    if session["service"] == true {
+        crate::bridge::client(home, method, args, request)
+    } else {
+        request(args)
+    }
 }
-fn create(pipe: &str, first: bool) -> Result<NamedPipeServer> {
-    let mut sd = security::descriptor()?;
+fn create(pipe: &str, first: bool, owner: &str) -> Result<NamedPipeServer> {
+    let mut sd = security::descriptor(owner, &[])?;
     let mut attr = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.as_mut_ptr().cast(),
@@ -56,7 +63,7 @@ async fn handle(mut channel: NamedPipeServer, pool: Arc<Engine>) -> Result<()> {
     channel.read_exact(&mut buf).await?;
     let mut q: Value = serde_json::from_slice(&buf)?;
     let id = q["id"].take();
-    ensure!(q["v"] == 1 && id.is_string(), "invalid protocol");
+    ensure!(q["v"] == 2 && id.is_string(), "invalid protocol");
     let method = q["method"].as_str().context("missing method")?.to_owned();
     let params = q["params"].take();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -68,13 +75,13 @@ async fn handle(mut channel: NamedPipeServer, pool: Arc<Engine>) -> Result<()> {
         _=channel.read(&mut extra)=>{cancel.store(true,Ordering::Relaxed);return Ok(())}
     };
     let response = match result {
-        Ok(v) => json!({"v":1,"id":id,"result":v}),
-        Err(e) => json!({"v":1,"id":id,"error":format!("{e:#}")}),
+        Ok(v) => json!({"v":2,"id":id,"result":v}),
+        Err(e) => json!({"v":2,"id":id,"error":format!("{e:#}")}),
     };
     let mut bytes = serde_json::to_vec(&response)?;
     if bytes.len() > MAX as usize {
         bytes = serde_json::to_vec(
-            &json!({"v":1,"id":id,"error":"reply too large; use a smaller limit"}),
+            &json!({"v":2,"id":id,"error":"reply too large; use a smaller limit"}),
         )?;
     }
     channel
@@ -84,22 +91,34 @@ async fn handle(mut channel: NamedPipeServer, pool: Arc<Engine>) -> Result<()> {
     channel.flush().await?;
     Ok(())
 }
-pub async fn serve(pool: Arc<Engine>, mounted: bool) -> Result<()> {
-    let pipe = format!(r"\\.\pipe\arke-adp-{}", uuid());
-    let mut server = create(&pipe, true)?;
-    let path = pool.home.join("runtime.json");
+pub fn publish(pool: &Engine) -> Result<()> {
+    let Some(pipe) = pool.mount.pipe.get() else {
+        return Ok(());
+    };
+    let config = pool.config();
     persist(
-        &path,
+        &pool.home.join("runtime.json"),
         &serde_json::to_vec(
-            &json!({"v":1,"pipe":pipe,"volume":format!("{}:\\",pool.cfg.letter),"mounted":mounted,"demo":pool.cfg.demo,"pid":std::process::id()}),
+            &json!({"v":2,"pipe":pipe,"volume":format!("{}:\\",config.letter),"mounted":pool.mounted(),"demo":config.demo,"pid":std::process::id(),"service":pool.service,"pool":config.pool,"revision":config.revision}),
         )?,
-    )?;
+    )
+}
+pub async fn serve(pool: Arc<Engine>, ready: impl FnOnce() -> Result<()>) -> Result<()> {
+    let pipe = format!(r"\\.\pipe\arke-adp-{}", uuid());
+    let mut server = create(&pipe, true, &pool.owner)?;
+    let path = pool.home.join("runtime.json");
+    pool.mount
+        .pipe
+        .set(pipe.clone())
+        .expect("one daemon per engine");
+    publish(&pool)?;
+    ready()?;
     let mut peers = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             ready=server.connect()=>{
                 ready?;
-                let next=create(&pipe,false)?;
+                let next=create(&pipe,false,&pool.owner)?;
                 let client=std::mem::replace(&mut server,next);
                 let shared=pool.clone();
                 peers.spawn(async move {handle(client,shared).await});

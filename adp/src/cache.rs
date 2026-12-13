@@ -86,6 +86,7 @@ impl Engine {
                 continue;
             };
             drop(q);
+            let _storage = self.storage.read();
             let open = self.handles.lock().contains_key(&id);
             if self.online()
                 && open
@@ -227,7 +228,7 @@ impl Engine {
     pub(crate) fn drop_cached_content(&self, c: &rusqlite::Connection, n: &Node) -> Result<()> {
         unlink(
             &self
-                .cfg
+                .config()
                 .cache
                 .join("thumbnails")
                 .join(stable(&format!("{}:{}", n.id, n.version))),
@@ -247,11 +248,17 @@ impl Engine {
     pub fn evict(&self, minimum: u64) -> Result<()> {
         let c = self.db.lock();
         let total=c.query_row("SELECT COALESCE(sum(bytes),0) FROM blocks JOIN nodes ON nodes.id=blocks.node WHERE pinned=0 OR deleted=1 OR blocks.version != json_extract(nodes.data,'$.version')",[],|r|r.get::<_,i64>(0))? as u64;
-        let mut need = minimum.max(total.saturating_sub(self.cfg.cache_max));
-        if need == 0 {
+        let config = self.config();
+        let cutoff = match config.cleanup.as_str() {
+            "week" => now() - 7 * 86400000,
+            "month" => now() - 30_i64 * 86400000,
+            _ => 0,
+        };
+        let mut need = minimum.max(total.saturating_sub(config.cache_max));
+        if need == 0 && cutoff == 0 {
             return Ok(());
         }
-        let mut stmt=c.prepare("SELECT node,version,part,bytes FROM blocks JOIN nodes ON nodes.id=blocks.node WHERE pinned=0 OR deleted=1 OR blocks.version != json_extract(nodes.data,'$.version') ORDER BY touched")?;
+        let mut stmt=c.prepare("SELECT node,version,part,bytes,touched FROM blocks JOIN nodes ON nodes.id=blocks.node WHERE nodes.state NOT IN ('dirty','uploading','conflict','blocked','retry') AND (pinned=0 OR deleted=1 OR blocks.version != json_extract(nodes.data,'$.version')) ORDER BY touched")?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -259,10 +266,14 @@ impl Engine {
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, version, part, bytes) in rows {
+        for (id, version, part, bytes, touched) in rows {
+            if need == 0 && touched >= cutoff {
+                break;
+            }
             if self.handles.lock().contains_key(&id) {
                 continue;
             }
@@ -277,9 +288,6 @@ impl Engine {
                 params![n.id, n.version, part],
             )?;
             need = need.saturating_sub(bytes as u64);
-            if need == 0 {
-                break;
-            }
         }
         Ok(())
     }
@@ -319,7 +327,7 @@ impl Engine {
     }
     pub fn thumbnail(&self, n: &Node) -> Result<PathBuf> {
         ensure!(!n.deleted && !n.remote.is_empty(), "no remote thumbnail");
-        let dir = self.cfg.cache.join("thumbnails");
+        let dir = self.config().cache.join("thumbnails");
         let path = dir.join(stable(&format!("{}:{}", n.id, n.version)));
         if path.is_file() {
             return Ok(path);
@@ -334,9 +342,12 @@ impl Engine {
         Ok(path)
     }
     pub fn trim_thumbnails(&self) -> Result<()> {
+        self.trim_to(self.config().thumbnails_max)
+    }
+    pub(crate) fn trim_to(&self, limit: u64) -> Result<()> {
         let mut items = Vec::new();
         let mut total = 0;
-        for entry in fs::read_dir(self.cfg.cache.join("thumbnails"))? {
+        for entry in fs::read_dir(self.config().cache.join("thumbnails"))? {
             let entry = entry?;
             let meta = entry.metadata()?;
             if !meta.is_file() {
@@ -351,7 +362,7 @@ impl Engine {
         }
         items.sort_by_key(|v| v.0);
         for (_, path, len) in items {
-            if total <= self.cfg.thumbnails_max {
+            if total <= limit {
                 break;
             }
             unlink(&path)?;

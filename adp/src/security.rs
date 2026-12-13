@@ -15,6 +15,30 @@ use windows_sys::Win32::{
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
+pub fn restrict(path: &std::path::Path, service: Option<&str>) -> Result<()> {
+    let sid = sid()?;
+    let mut cmd = std::process::Command::new("icacls.exe");
+    cmd.arg(path).args([
+        "/inheritance:r",
+        "/grant:r",
+        &format!("*{sid}:(OI)(CI)F"),
+        "*S-1-5-18:(OI)(CI)F",
+    ]);
+    if let Some(user) = service {
+        ensure!(
+            user.starts_with("S-1-5-80-")
+                && user[2..].chars().all(|c| c.is_ascii_digit() || c == '-'),
+            "invalid virtual identity"
+        );
+        cmd.arg(format!("*{user}:(OI)(CI)F"));
+    }
+    ensure!(
+        cmd.output()?.status.success(),
+        "cannot secure {}",
+        path.display()
+    );
+    Ok(())
+}
 pub fn sid() -> Result<String> {
     let mut handle = null_mut();
     // SAFETY: handle points to an owned token, opened for query only.
@@ -54,11 +78,48 @@ pub fn sid() -> Result<String> {
     unsafe { LocalFree(text.cast()) };
     Ok(value)
 }
-pub fn descriptor() -> Result<Vec<u8>> {
+/// Accept individual Windows / Microsoft Entra account SIDs only. No SDDL aliases.
+pub fn user_sid(sid: &str) -> Result<()> {
+    let parts = sid
+        .strip_prefix("S-1-5-21-")
+        .or_else(|| sid.strip_prefix("S-1-12-1-"));
+    ensure!(
+        parts.is_some_and(|p| p.split('-').count() == 4
+            && p.split('-')
+                .all(|v| v.parse::<u32>().is_ok_and(|n| n.to_string() == v))),
+        "expected an individual user SID"
+    );
+    Ok(())
+}
+pub fn owner(home: &std::path::Path) -> Result<String> {
+    let path = home.join("service.json");
+    if !path.is_file() {
+        return sid();
+    }
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    ensure!(
+        record["service_sid"] == sid()?,
+        "service profile belongs to a different Windows identity"
+    );
+    let owner = record["owner"].as_str().unwrap_or_default();
+    user_sid(owner)?;
+    Ok(owner.to_owned())
+}
+pub fn descriptor(owner: &str, grants: &[crate::model::Access]) -> Result<Vec<u8>> {
     let sid = sid()?;
-    let s: Vec<u16> = format!("O:{sid}G:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)\0")
-        .encode_utf16()
-        .collect();
+    let mut acl = format!("O:{sid}G:{sid}D:P(A;OICI;FA;;;{owner})(A;OICI;FA;;;SY)");
+    if owner != sid {
+        user_sid(owner)?;
+        acl.push_str(&format!("(A;OICI;FA;;;{sid})"));
+    }
+    for grant in grants {
+        user_sid(&grant.sid)?;
+        ensure!(grant.sid != owner, "owner already has full access");
+        let rights = if grant.write { "0x1301bf" } else { "FRFX" };
+        acl.push_str(&format!("(A;OICI;{rights};;;{})", grant.sid));
+    }
+    acl.push('\0');
+    let s: Vec<u16> = acl.encode_utf16().collect();
     let mut ptr = null_mut();
     let mut len = 0;
     // SAFETY: s is a NUL-terminated SDDL. Both outputs are writable.
@@ -120,7 +181,7 @@ mod tests {
     #[test]
     fn user_only() -> Result<()> {
         assert!(sid()?.starts_with("S-1-"));
-        assert!(!descriptor()?.is_empty());
+        assert!(!descriptor(&sid()?, &[])?.is_empty());
         let v = crypt(b"refresh", true)?;
         assert_ne!(v, b"refresh");
         assert_eq!(crypt(&v, false)?, b"refresh");

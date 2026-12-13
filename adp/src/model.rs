@@ -26,9 +26,32 @@ pub fn stable(key: &str) -> String {
     Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes()).to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Access {
+    pub sid: String,
+    #[serde(default)]
+    pub write: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub revision: u64,
+    pub volume_name: String,
+    pub mount_type: String,
+    pub icon: String,
+    pub access: Vec<Access>,
+    pub placement: String,
+    pub write_mode: String,
+    pub cleanup: String,
+    pub auto_mount: bool,
+    pub show_accounts: bool,
+    pub show_starred: bool,
+    pub show_recent: bool,
+    pub show_offline: bool,
+    pub show_transfers: bool,
+    pub show_trash: bool,
     pub letter: char,
     pub cache: PathBuf,
     pub cache_max: u64,
@@ -47,6 +70,21 @@ impl Default for Config {
         }
         Self {
             letter: 'G',
+            revision: 1,
+            volume_name: "Google Drive".into(),
+            mount_type: "disk".into(),
+            icon: "cloud".into(),
+            access: vec![],
+            placement: "primary".into(),
+            write_mode: "local".into(),
+            cleanup: "lru".into(),
+            auto_mount: true,
+            show_accounts: false,
+            show_starred: true,
+            show_recent: true,
+            show_offline: true,
+            show_transfers: true,
+            show_trash: true,
             cache,
             cache_max: 80 * GIB,
             thumbnails_max: 2 * GIB,
@@ -75,6 +113,39 @@ impl Config {
                     .starts_with(&format!("{}:", self.letter)),
             "cache must be outside the mounted volume"
         );
+        ensure!(
+            matches!(self.mount_type.as_str(), "disk" | "network"),
+            "mount_type: disk or network"
+        );
+        ensure!(
+            matches!(self.icon.as_str(), "cloud" | "drive" | "system"),
+            "unknown icon"
+        );
+        ensure!(
+            valid(&self.volume_name)
+                && self.volume_name.encode_utf16().count() <= 32
+                && self.volume_name.trim() == self.volume_name,
+            "invalid volume label (1–32 characters)"
+        );
+        ensure!(
+            matches!(self.placement.as_str(), "primary" | "free" | "balanced"),
+            "unknown placement"
+        );
+        ensure!(
+            matches!(self.write_mode.as_str(), "local" | "cloud"),
+            "unknown write mode"
+        );
+        ensure!(
+            matches!(self.cleanup.as_str(), "lru" | "week" | "month" | "manual"),
+            "unknown cleanup policy"
+        );
+        for (i, grant) in self.access.iter().enumerate() {
+            crate::security::user_sid(&grant.sid)?;
+            ensure!(
+                !self.access[..i].iter().any(|g| g.sid == grant.sid),
+                "duplicate Windows account"
+            );
+        }
         Uuid::parse_str(&self.pool)?;
         ensure!(self.settle_ms >= 0, "invalid settle_ms");
         Ok(())
@@ -150,6 +221,19 @@ pub fn under(path: &str, root: &str) -> bool {
 pub fn source(path: &str) -> bool {
     under(&lower(path), "/@accounts")
 }
+pub fn numbered(name: &str, k: usize) -> String {
+    let (stem, ext) = name
+        .rfind('.')
+        .filter(|&i| i > 0 && name.len() - i <= 32)
+        .map(|i| name.split_at(i))
+        .unwrap_or((name, ""));
+    let tail = format!(" ({k}){ext}");
+    let mut head = stem.to_owned();
+    while head.encode_utf16().count() + tail.encode_utf16().count() > 255 {
+        head.pop();
+    }
+    head + &tail
+}
 pub fn suffix(s: &str, tag: &str) -> String {
     let (stem, ext) = s
         .rfind('.')
@@ -187,8 +271,18 @@ pub fn display(name: &str, id: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Account {
+    #[serde(default)]
+    pub display_alias: String,
+    #[serde(default)]
+    pub full_scope: bool,
+    #[serde(default)]
+    pub personal_root: String,
+    #[serde(default)]
+    pub reserve_bytes: Option<u64>,
+    #[serde(default)]
+    pub reserve_percent: Option<u8>,
     pub alias: String,
     pub sub: String,
     #[serde(default)]
@@ -211,7 +305,20 @@ pub struct Account {
     pub message: String,
 }
 impl Account {
+    pub fn label(&self) -> &str {
+        if self.display_alias.is_empty() {
+            &self.alias
+        } else {
+            &self.display_alias
+        }
+    }
     pub fn reserve(&self) -> u64 {
+        if let Some(bytes) = self.reserve_bytes {
+            return bytes;
+        }
+        if let Some(percent) = self.reserve_percent {
+            return ((self.capacity as u128 * percent as u128) / 100) as u64;
+        }
         (self.capacity / 50).clamp(256 * MIB, 20 * GIB)
     }
     pub fn available(&self) -> u64 {
@@ -259,12 +366,35 @@ impl Account {
     }
 }
 pub fn choose<'a>(accounts: &'a [Account], affinity: &str, bytes: u64) -> Result<&'a Account> {
+    choose_by(accounts, affinity, bytes, "primary")
+}
+pub fn choose_by<'a>(
+    accounts: &'a [Account],
+    affinity: &str,
+    bytes: u64,
+    policy: &str,
+) -> Result<&'a Account> {
     let find = accounts
         .iter()
         .filter(|a| a.eligible() && a.available() >= bytes)
         .max_by(|a, b| {
-            (a.alias == affinity, a.primary, a.available())
-                .cmp(&(b.alias == affinity, b.primary, b.available()))
+            (a.alias == affinity)
+                .cmp(&(b.alias == affinity))
+                .then_with(|| match policy {
+                    "free" => a.available().cmp(&b.available()),
+                    "balanced" => {
+                        let after = |m: &Account| {
+                            m.used.saturating_add(m.reserved).saturating_add(bytes) as u128
+                        };
+                        (after(b) * u128::from(a.capacity))
+                            .cmp(&(after(a) * u128::from(b.capacity)))
+                    }
+                    _ => a
+                        .primary
+                        .cmp(&b.primary)
+                        .then_with(|| a.available().cmp(&b.available())),
+                })
+                .then_with(|| a.primary.cmp(&b.primary))
                 .then_with(|| b.alias.cmp(&a.alias))
         });
     match find {
@@ -436,7 +566,10 @@ impl Remote {
             .unwrap_or_default()
     }
     pub fn writable(&self) -> bool {
-        self.is_app_authorized
+        self.can_write(false)
+    }
+    pub fn can_write(&self, full: bool) -> bool {
+        (full || self.is_app_authorized)
             && self.owned_by_me
             && self.capabilities.can_edit
             && if self.dir() {
@@ -540,6 +673,7 @@ mod tests {
                 checked: now(),
                 cursor: String::new(),
                 message: String::new(),
+                ..Default::default()
             });
         }
         assert_eq!(choose(&a, "B", 1).unwrap().alias, "B");

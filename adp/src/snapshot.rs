@@ -109,7 +109,7 @@ fn add(w: &mut ZipWriter<File>, name: &str, path: &Path, m: &mut Manifest) -> Re
 pub fn pack(dir: &Path, output: &Path) -> Result<Manifest> {
     pack_with(dir, output, &[])
 }
-fn pack_with(dir: &Path, output: &Path, include: &[String]) -> Result<Manifest> {
+pub(crate) fn pack_with(dir: &Path, output: &Path, include: &[String]) -> Result<Manifest> {
     use std::os::windows::fs::MetadataExt;
     let mut list = vec![];
     for rel in include {
@@ -358,7 +358,7 @@ impl Engine {
             !source
                 .to_string_lossy()
                 .to_ascii_uppercase()
-                .starts_with(&format!("{}:", self.cfg.letter)),
+                .starts_with(&format!("{}:", self.config().letter)),
             "select a project on a local volume"
         );
         let name = source
@@ -367,14 +367,23 @@ impl Engine {
             .to_string_lossy();
         let id = uuid();
         let path = self
-            .cfg
+            .config()
             .cache
             .join("staging")
             .join(format!("snap-{id}.zip"));
         let m = pack_with(source, &path, include)?;
+        self.enqueue_snapshot(&name, id, path, m)
+    }
+    pub(crate) fn enqueue_snapshot(
+        &self,
+        name: &str,
+        id: String,
+        path: std::path::PathBuf,
+        m: Manifest,
+    ) -> Result<(Node, Manifest)> {
         let hash = hash_file(&path)?;
         let mut parent = "/".to_owned();
-        for part in ["01-Projects", &name, "Snapshots"] {
+        for part in ["01-Projects", name, "Snapshots"] {
             parent = child(&parent, part);
             if db::lookup(&self.db.lock(), &parent)?.is_none() {
                 self.create(&parent, true)?;
@@ -387,7 +396,7 @@ impl Engine {
         )?;
         Ok((n, m))
     }
-    fn verified_archive(&self, id: &str) -> Result<tempfile::NamedTempFile> {
+    pub(crate) fn verified_archive(&self, id: &str) -> Result<tempfile::NamedTempFile> {
         let (node, hash): (String, String) = self.db.lock().query_row(
             "SELECT node,sha256 FROM snapshots WHERE id=? OR node=?",
             params![id, id],
@@ -395,7 +404,7 @@ impl Engine {
         )?;
         let n = self.get(&node)?;
         self.space(n.size)?;
-        let mut temp = tempfile::NamedTempFile::new_in(self.cfg.cache.join("staging"))?;
+        let mut temp = tempfile::NamedTempFile::new_in(self.config().cache.join("staging"))?;
         self.copy_content(&n, temp.as_file_mut())?;
         ensure!(
             hash_file(temp.path())? == hash,

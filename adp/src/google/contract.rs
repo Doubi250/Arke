@@ -11,7 +11,7 @@ use std::{
     time::Instant,
 };
 
-const GRANT: &str = r#"{"access_token":"unit-A","refresh_token":"test-refresh","expires_in":3600,"scope":"openid email https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file"}"#;
+const GRANT: &str = r#"{"access_token":"unit-A","refresh_token":"test-refresh","expires_in":3600,"scope":"openid email https://www.googleapis.com/auth/drive"}"#;
 const USER: &str = r#"{"sub":"subject-A"}"#;
 const DONE: &str = r#"{"id":"unitID","parents":["parent"],"name":"sample.bin","size":"8388621","version":"7","ownedByMe":true,"isAppAuthorized":true,"capabilities":{"canEdit":true,"canModifyContent":true,"canDownload":true}}"#;
 
@@ -170,7 +170,10 @@ fn desktop_pkce_state_grants_dpapi_and_refresh_identity() -> Result<()> {
         let q = url.query_pairs().into_owned().collect::<HashMap<_, _>>();
         assert_eq!(q["code_challenge_method"], "S256");
         assert_eq!(q["access_type"], "offline");
-        assert!(q["scope"].contains("drive.readonly") && q["scope"].contains("drive.file"));
+        assert_eq!(
+            q["scope"],
+            "openid email https://www.googleapis.com/auth/drive"
+        );
         check = q["code_challenge"].clone();
         let endpoint = q["redirect_uri"].clone();
         assert!(endpoint.starts_with("http://127.0.0.1:"));

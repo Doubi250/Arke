@@ -235,6 +235,19 @@ impl Google {
     }
 }
 impl Drive for Google {
+    fn personal_root(&self, alias: &str) -> Result<String> {
+        let o = self
+            .stat(alias, "root")?
+            .context("personal Drive unavailable")?;
+        ensure!(o.dir() && !o.trashed, "invalid Drive root");
+        Ok(o.id)
+    }
+    fn auth(&self) -> Option<&Auth> {
+        Some(&self.auth)
+    }
+    fn full_scope(&self, alias: &str) -> bool {
+        self.auth.has_full_scope(alias)
+    }
     fn verify_member(&self, alias: &str, subject: &str) -> Result<String> {
         self.auth.verify_member(alias, subject)
     }

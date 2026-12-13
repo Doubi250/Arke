@@ -29,6 +29,8 @@ function Assert-Pool([bool]$Value,[string]$Message) {
 }
 function Stop-PoolTest {
     $null = Invoke-Pool unmount
+    Assert-Pool (!(Invoke-Pool status).mounted) 'unmount stopped the daemon'
+    $null = Invoke-Pool call pool.stop
     Wait-PoolCondition { -not [IO.Directory]::Exists($volume) } 'unmount'
     Wait-PoolCondition {
         try {$s = [IO.File]::Open((Join-Path $env:ADP_HOME 'session.lock'),'Open','ReadWrite','None'); $s.Dispose(); $true}
@@ -207,7 +209,10 @@ try {
     $empty=Invoke-Pool mount
     Assert-Pool (!$empty.demo -and !$empty.accounts.Count -and $empty.capacity -eq 0) 'unexpected new profile'
     $children = @([IO.Directory]::GetFileSystemEntries($volume))
-    Assert-Pool ($children.Count -eq 1 -and [IO.Path]::GetFileName($children[0]) -ceq '@Accounts') 'initial account view missing'
+    Assert-Pool ($children.Count -eq 0) 'initial account view should be hidden'
+    $null=Invoke-Pool call settings.apply '{"patch":{"show_accounts":true}}'
+    Wait-PoolCondition { [IO.Directory]::GetFileSystemEntries($volume).Count -eq 1 } 'explicit account view'
+    $null=Invoke-Pool call settings.apply '{"patch":{"show_accounts":false}}'
     if (Test-Path -LiteralPath $arke) {
         $firstRun = & $arke --drive-pool | ConvertFrom-Json
         Assert-Pool ($LASTEXITCODE -eq 0 -and $firstRun.drive -eq $Drive -and $firstRun.places.Count -eq 1) 'first-run provider not visible in Arke'
@@ -223,7 +228,7 @@ try {
     if (-not $success) {
         Write-Host "Test data at $root"
         if (Test-Path (Join-Path $root 'daemon.log')) {Get-Content (Join-Path $root 'daemon.log') -Tail 8}
-        if (Test-Path (Join-Path $env:ADP_HOME 'runtime.json')) {& $adp unmount}
+        if (Test-Path (Join-Path $env:ADP_HOME 'runtime.json')) {& $adp call pool.stop}
     }
     $env:ADP_HOME=$originalHome
     if ($success -and [IO.Path]::GetDirectoryName($root) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and [IO.Path]::GetFileName($root) -match '^adp-mount-[\da-f-]{36}$') {
