@@ -489,6 +489,46 @@ fn import_can_be_read_pending_and_never_modifies_a_changed_external_source() -> 
     Ok(())
 }
 #[test]
+fn volume_flush_waits_for_upload_snapshot_but_reports_external_sharing_errors() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let (_dir, _, p) = lab(1)?;
+    let file = p.create("/active.bin", false)?;
+    p.write(&file.id, 0, b"snapshot", false, false)?;
+    let path = p.dirty(&file.id);
+    let read_only = || {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+    };
+    let external = read_only()?;
+    let error = p.flush_all().unwrap_err().downcast::<std::io::Error>()?;
+    assert_eq!(error.raw_os_error(), Some(32));
+    drop(external);
+
+    let worker = p.clone();
+    let (ready, wait) = std::sync::mpsc::sync_channel(0);
+    let snapshot = std::thread::spawn(move || -> Result<()> {
+        let _lock = worker.writes[crate::engine::bucket(&file.id)].lock();
+        let _file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(worker.dirty(&file.id))?;
+        ready.send(())?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        Ok(())
+    });
+    wait.recv()?;
+    let result = p.flush_all();
+    snapshot.join().expect("snapshot reader")?;
+    result?;
+    assert_eq!(fs::read(path)?, b"snapshot");
+    Ok(())
+}
+
+#[test]
 fn unmount_drains_a_delayed_cleanup_but_refuses_a_held_handle() -> Result<()> {
     let (_dir, _, p) = lab(1)?;
     p.hold("test");

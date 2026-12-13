@@ -710,7 +710,7 @@ impl Engine {
             return self.commit_staged(id);
         }
         let p = self.dirty(id);
-        if p.exists() {
+        if p.try_exists()? {
             OpenOptions::new().write(true).open(p)?.sync_all()?;
         }
         Ok(())
@@ -720,10 +720,17 @@ impl Engine {
         for id in ids {
             self.close_write(&id)?;
         }
-        for f in fs::read_dir(self.config().cache.join("dirty"))? {
-            let path = f?.path();
-            if path.is_file() {
-                OpenOptions::new().write(true).open(path)?.sync_all()?;
+        for entry in fs::read_dir(self.config().cache.join("dirty"))? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                // The uploader can be copying or retiring this file. Recheck it
+                // under the same per-node lock as snapshot creation and removal.
+                self.flush(
+                    entry
+                        .file_name()
+                        .to_str()
+                        .context("invalid dirty file name")?,
+                )?;
             }
         }
         Ok(())
