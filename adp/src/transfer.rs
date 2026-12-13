@@ -99,7 +99,13 @@ impl Engine {
         }
         let items: Vec<Node> = db::many(
             &self.db.lock(),
-            "SELECT data FROM nodes WHERE state IN ('dirty','delete','rename','mkdir','restore','migrate','import') AND updated<=? ORDER BY updated,length(key) LIMIT 256",
+            "SELECT data FROM nodes n
+             WHERE state IN ('dirty','delete','rename','mkdir','restore','migrate','import') AND updated<=?
+             AND NOT (n.state='delete' AND n.dir=1 AND EXISTS (
+               SELECT 1 FROM nodes child WHERE child.parent=n.key AND child.deleted=1
+               AND child.state IN ('delete','retry')
+             ))
+             ORDER BY updated,length(key) LIMIT 256",
             [now() - self.cfg.settle_ms],
         )?;
         for n in items {
@@ -546,7 +552,7 @@ impl Engine {
                 .stat(&n.account, &n.remote)?
                 .context("conflict: migration source removed")?;
             ensure!(
-                !old.trashed && old.version == n.version && old.size() == n.size,
+                !old.trashed && old.matches_version(&n.version) && old.size() == n.size,
                 "conflict: migration source changed"
             );
             Some(old)
@@ -656,7 +662,7 @@ impl Engine {
             ensure!(
                 self.drive
                     .stat(&n.account, &n.remote)?
-                    .is_some_and(|s| !s.trashed && s.version == n.version),
+                    .is_some_and(|s| !s.trashed && s.matches_version(&n.version)),
                 "conflict: migration source changed before publication"
             );
         }
@@ -665,7 +671,7 @@ impl Engine {
         let same = updated.generation == n.generation;
         updated.account = a.clone();
         updated.remote = obj.id.clone();
-        updated.version = obj.version.clone();
+        updated.version = obj.version_key();
         updated.mime = obj.mime_type.clone();
         updated.link = obj.web_view_link.clone();
         updated.synced = now();
@@ -738,7 +744,7 @@ impl Engine {
                 .drive
                 .stat(&n.account, &n.remote)?
                 .context("source no longer present")?;
-            if source.version == n.version
+            if source.matches_version(&n.version)
                 && source.capabilities.can_trash
                 && db::account(&self.db.lock(), &n.account)?.changes_allowed()
             {
@@ -781,7 +787,7 @@ impl Engine {
             let page = self.drive.files(alias, &token, &query)?;
             if let Some(item) = page.rows.first() {
                 let n = db::bound(&self.db.lock(), alias, &item.id)?;
-                if n.is_some_and(|v| v.deleted && v.state == "delete") {
+                if n.is_some_and(|v| v.deleted && matches!(v.state.as_str(), "delete" | "retry")) {
                     bail!("retry: waiting for child trash operations")
                 }
                 bail!("conflict: remote folder contains unremoved items on {alias}")
@@ -809,7 +815,7 @@ impl Engine {
                 .stat(&a, &id)?
                 .context("conflict: object missing")?;
             if old.trashed == trash {
-                version = old.version;
+                version = old.version_key();
                 continue;
             }
             ensure!(
@@ -821,13 +827,13 @@ impl Engine {
             }
             if !n.dir {
                 ensure!(
-                    old.version == n.version,
+                    old.matches_version(&n.version),
                     "conflict: source changed before trash operation"
                 );
             }
             let o = self.drive.trash(&a, &id, trash)?;
             if n.account == a {
-                version = o.version.clone();
+                version = o.version_key();
             }
             db::put_object(&self.db.lock(), &a, &o, "local")?;
             db::bind(&self.db.lock(), &n.id, &a, &id)?;

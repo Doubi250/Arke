@@ -17,7 +17,7 @@ use url::Url;
 
 const API: &str = "https://www.googleapis.com/drive/v3";
 const MEDIA: &str = "https://www.googleapis.com/upload/drive/v3";
-const FIELDS: &str = "id,name,mimeType,size,version,modifiedTime,createdTime,parents,appProperties,trashed,starred,isAppAuthorized,ownedByMe,webViewLink,sha256Checksum,capabilities(canEdit,canModifyContent,canTrash,canDownload,canAddChildren,canRename,canCopy,canMoveItemWithinDrive)";
+const FIELDS: &str = "id,name,mimeType,size,version,headRevisionId,modifiedTime,createdTime,parents,appProperties,trashed,starred,isAppAuthorized,ownedByMe,webViewLink,sha256Checksum,capabilities(canEdit,canModifyContent,canTrash,canDownload,canAddChildren,canRename,canCopy,canMoveItemWithinDrive)";
 
 pub struct Google {
     pub auth: Auth,

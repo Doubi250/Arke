@@ -524,6 +524,33 @@ fn scoped_queries_and_directory_badges_do_not_hydrate_content() -> Result<()> {
 }
 
 #[test]
+fn parent_delete_waits_for_a_retrying_child_and_checks_the_cloud_again() -> Result<()> {
+    let (_tmp, d, p) = members(2)?;
+    let root = p.create("/batch", true)?;
+    p.process(&root.id)?;
+    let child = p.create("/batch/A", true)?;
+    p.process(&child.id)?;
+    let file = put(&p, "/batch/A/test.bin", b"test")?;
+    p.delete(&file.id)?;
+    p.delete(&child.id)?;
+    p.delete(&root.id)?;
+    d.fault("A", "remote: interrupted")?;
+    assert!(p.process(&file.id).is_err());
+    d.fault("A", "")?;
+    assert_eq!(p.get(&file.id)?.state, "retry");
+    assert!(!p.sync_next()?);
+    assert_eq!(p.get(&child.id)?.state, "delete");
+    assert_eq!(p.get(&root.id)?.state, "delete");
+    p.retry(&file.id)?;
+    for id in [&file.id, &child.id, &root.id] {
+        assert!(p.sync_next()?);
+        assert_eq!(p.get(id)?.state, "trashed");
+    }
+    assert!(p.pending()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn concurrent_cloud_child_prevents_recursive_trash() -> Result<()> {
     use crate::provider::Drive;
     let (_tmp, d, p) = members(2)?;
