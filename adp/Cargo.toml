@@ -19,6 +19,8 @@ arke-core = { path = "../crates/core" }
 arke-adp-client = { path = "../crates/adp-client" }
 anyhow = "1"
 base64 = "0.22"
+bytes = "1"
+http-body = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 fs2 = "0.4"

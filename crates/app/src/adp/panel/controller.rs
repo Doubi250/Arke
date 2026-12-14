@@ -7,7 +7,38 @@ use gpui::{
     Entity, EventEmitter, FocusHandle, ScrollHandle, SharedString, Subscription, Task,
     UniformListScrollHandle,
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+#[derive(Default)]
+struct WaitGuard(Arc<AtomicBool>);
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+// A wait is only a cache invalidation hint. Never merge counters or state
+// from a possibly old generation into the authoritative snapshot.
+fn wait_for_update(args: &Value, cancel: &AtomicBool) -> io::Result<()> {
+    let home = arke_adp_client::home().ok_or(io::ErrorKind::NotFound)?;
+    let session = arke_adp_client::runtime(&home)?;
+    arke_adp_client::call(
+        &session,
+        "events.wait",
+        args,
+        cancel,
+        Duration::from_secs(5),
+    )?;
+    Ok(())
+}
 
 pub(crate) enum CenterEvent {
     Close,
@@ -226,6 +257,16 @@ impl Panel {
         self.reset_list(cx);
     }
     #[cfg(windows)]
+    pub(crate) fn benchmark_io(&self, up: bool) -> (u64, u64) {
+        let lane = &self.data.summary[if up { "manual" } else { "foreground" }];
+        (
+            count(lane, if up { "up_bytes" } else { "down_bytes" }),
+            lane["observed_ms"][up as usize]
+                .as_u64()
+                .unwrap_or_default(),
+        )
+    }
+    #[cfg(windows)]
     pub(crate) fn benchmark_ready(&self, pending: u64, results: Option<u64>) -> bool {
         self.visible
             && !self.fetch.stale
@@ -274,7 +315,7 @@ impl Panel {
         &mut self,
         path: Option<PathBuf>,
         view: View,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.visible = true;
@@ -294,53 +335,61 @@ impl Panel {
             self.back.clear();
             self.replace(recent, cx);
         }
-        self.start_watch(window, cx);
     }
-    pub(crate) fn visibility(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn visibility(&mut self, shown: bool, _window: &mut Window, cx: &mut Context<Self>) {
         self.visible = shown;
         if shown {
             self.fetch.smart = self.pos.path.is_none()
                 && self.inspecting.is_none()
                 && self.pos.query.batch.is_empty();
             self.request(cx);
-            self.start_watch(window, cx);
         } else {
             self.refresh = None;
             self.remember();
         }
     }
-    fn start_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refresh.is_some() || cfg!(test) {
+    fn start_watch(&mut self, cx: &mut Context<Self>) {
+        if cfg!(test) {
             return;
         }
-        self.refresh = Some(cx.spawn_in(window, async move |this, cx| {
-            let mut interval = 500;
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(interval))
-                    .await;
-                if this
-                    .update(cx, |p, cx| {
-                        if p.visible && !p.fetch.loading {
-                            p.read(cx);
-                        }
-                        let s = &p.data.summary;
-                        interval = if p.fetch.stale {
-                            3000
-                        } else if p.activity.is_some()
-                            || count(s, "pending") > 0
-                            || p.pos.view == View::Transfers
-                        {
-                            450
-                        } else {
-                            850
-                        };
-                    })
-                    .is_err()
-                {
-                    break;
+        let s = &self.data.summary;
+        let active =
+            self.activity.is_some() || count(s, "pending") > 0 || self.pos.view == View::Transfers;
+        let events = !self.fetch.stale
+            && self.data.usage["capabilities"]["transfer_events"] == 1
+            && s["epoch"].is_string()
+            && s["cursor"].is_u64();
+        let interval = if self.fetch.stale {
+            3000
+        } else if active {
+            450
+        } else {
+            850
+        };
+        let params = json!({"since":s["cursor"],"epoch":s["epoch"],
+            "timeout_ms": if active {1000} else {2500}});
+        self.refresh = Some(cx.spawn(async move |this, cx| {
+            let delay = if events {
+                let guard = WaitGuard::default();
+                let cancel = guard.0.clone();
+                let (tx, rx) = flume::bounded(1);
+                crate::explorer::spawn_thread("cloud-events", move || {
+                    let _ = tx.send(wait_for_update(&params, &cancel));
+                });
+                let notified = matches!(rx.recv_async().await, Ok(Ok(())));
+                drop(guard);
+                if notified { 16 } else { interval }
+            } else {
+                interval
+            };
+            cx.background_executor()
+                .timer(Duration::from_millis(delay))
+                .await;
+            let _ = this.update(cx, |p, cx| {
+                if p.visible && !p.fetch.loading {
+                    p.read(cx);
                 }
-            }
+            });
         }));
     }
     fn request(&mut self, cx: &mut Context<Self>) {
@@ -405,6 +454,7 @@ impl Panel {
                 self.notice = error.to_string();
                 self.data.summary = Value::Null;
                 self.data.activity = Value::Null;
+                self.start_watch(cx);
                 cx.notify();
                 return;
             }
@@ -454,6 +504,7 @@ impl Panel {
             self.inspecting = None;
         }
         self.data = snapshot;
+        self.start_watch(cx);
         self.remember();
         if changed {
             cx.notify();

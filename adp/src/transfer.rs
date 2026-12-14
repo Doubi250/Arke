@@ -681,19 +681,22 @@ impl Engine {
             bail!("conflict: original file removed")
         }
         let progress = |secret: &str, done: u64| -> Result<()> {
-            self.events.publish(
-                "progress",
-                serde_json::json!({"id":n.id,"account":a,"sent":done,"size":n.size}),
-            );
             let enc = if secret.is_empty() {
                 None
             } else {
                 Some(crypt(secret.as_bytes(), true)?)
             };
-            self.db.lock().execute(
+            if self.db.lock().execute(
                 "UPDATE uploads SET session=?,done=? WHERE node=? AND generation=?",
                 params![enc, done as i64, n.id, n.generation as i64],
-            )?;
+            )? > 0
+            {
+                self.events.publish(
+                    "progress",
+                    serde_json::json!({"id":n.id,"generation":n.generation,"account":a,
+                        "direction":"upload","sent":done,"confirmed":done,"size":n.size}),
+                );
+            }
             if done < n.size {
                 crate::traffic::checkpoint()?;
             }

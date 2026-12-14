@@ -71,7 +71,8 @@ pub struct Engine {
     pub db: Mutex<Connection>,
     pub(crate) names: Mutex<crate::search::Names>,
     pub drive: Arc<dyn Drive>,
-    pub events: crate::events::Events,
+    pub events: Arc<crate::events::Events>,
+    pub(crate) task_cache: crate::center::TaskCache,
     pub(crate) traffic: Arc<crate::traffic::Monitor>,
     pub(crate) pin_wake: parking_lot::Condvar,
     pub(crate) copies: crate::center::Copies,
@@ -124,7 +125,9 @@ impl Engine {
         let c = db::open(&home.join("metadata/pool.db"))?;
         let online = Arc::new(AtomicBool::new(!home.join("handoff.pending").exists()));
         let stop = Arc::new(AtomicBool::new(false));
-        let traffic = crate::traffic::Monitor::load(&c, online.clone(), stop.clone())?;
+        let events = Arc::new(crate::events::Events::default());
+        let traffic =
+            crate::traffic::Monitor::load(&c, online.clone(), stop.clone(), events.clone())?;
         let pool = Self {
             owner: crate::security::owner(home)?,
             service: home.join("service.json").is_file(),
@@ -138,7 +141,8 @@ impl Engine {
             db: Mutex::new(c),
             names: Mutex::default(),
             drive,
-            events: Default::default(),
+            events,
+            task_cache: Default::default(),
             online,
             stop,
             traffic,

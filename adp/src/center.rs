@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
 };
 
 fn arg<'a>(args: &'a Value, k: &str) -> &'a str {
@@ -71,6 +72,12 @@ fn page<'a>(
     json!({"total":len,"items":items,"offset":start,"revision":revision,"reset":reset,
         "next":(end<len).then(||json!({"offset":end,"revision":revision}))})
 }
+
+// A single immutable projection per pool. SQLite's change counter includes
+// rollbacks, so a failed write may evict the projection but cannot resurrect
+// an old row. Live rates are intentionally joined only at query time.
+#[derive(Default)]
+pub(crate) struct TaskCache(parking_lot::Mutex<Option<(u64, Arc<Vec<Task>>)>>);
 
 struct Task {
     id: String,
@@ -177,8 +184,26 @@ fn eta(total: u64, done: u64, rate: u64) -> Option<u64> {
     (rate > 0 && total > done).then(|| (total - done).div_ceil(rate))
 }
 impl Engine {
-    fn tasks(&self) -> Result<Vec<Task>> {
+    fn tasks(&self) -> Result<Arc<Vec<Task>>> {
         let c = self.db.lock();
+        let revision = c.total_changes();
+        if let Some((rev, items)) = &*self.task_cache.0.lock()
+            && *rev == revision
+        {
+            return Ok(items.clone());
+        }
+        let mut items = Self::query_tasks(&c)?;
+        drop(c);
+        items.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        let items = Arc::new(items);
+        let mut slot = self.task_cache.0.lock();
+        if slot.as_ref().is_none_or(|(rev, _)| *rev <= revision) {
+            *slot = Some((revision, items.clone()));
+        }
+        Ok(items)
+    }
+
+    fn query_tasks(c: &rusqlite::Connection) -> Result<Vec<Task>> {
         // The common case scans outstanding rows and pins, never the entire namespace.
         let mut sql=c.prepare_cached(r#"
             SELECT n.id,json_extract(n.data,'$.path'),coalesce(u.account,n.account),json_extract(n.data,'$.generation'),
@@ -235,8 +260,7 @@ impl Engine {
             online: self.online(),
             paused: self.background_paused(),
         };
-        let mut items = self.tasks()?;
-        items.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        let items = self.tasks()?;
         let grouped = arg(args, "view") == "grouped" && arg(args, "batch").is_empty();
         let q = arg(args, "query").trim().replace('\\', "/").to_lowercase();
         // Keep completed siblings as context only while their batch is open.

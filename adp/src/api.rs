@@ -74,7 +74,7 @@ impl Engine {
             json!({"volume":format!("{}:\\",self.config().letter),"pool":self.config().pool,"demo":self.config().demo,"online":self.online(),
             "mounted":self.mounted(),"mount_error":self.mount_error(),"service":self.service,"settings": &*self.config(),
             "arke_search":true,
-            "capabilities":{"transfer_center":1},"transfer_policy":self.traffic.policy(),
+            "capabilities":{"transfer_center":1,"transfer_events":1},"transfer_policy":self.traffic.policy(),
             "validation_root":self.validation.as_ref().map(|t| self.config().windows_path(&t.root)),
             "owner":self.owner,"evacuate":evacuation,"accounts":rows,"files":count,"pending":pending,"conflicts":conflicts,
             "capacity":accounts.iter().map(|a|a.capacity).sum::<u64>(),

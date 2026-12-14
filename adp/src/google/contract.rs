@@ -1,5 +1,6 @@
 //! Loopback protocol tests. These use the real serializer, HTTP adapter, DPAPI and callback.
 use super::*;
+mod slow;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::{
@@ -125,6 +126,7 @@ impl Rig {
         let google = Google {
             auth,
             http,
+            payload: payload::Transport::new()?,
             api: format!("{base}/drive/v3"),
             media: format!("{base}/upload/drive/v3"),
             metadata: Default::default(),

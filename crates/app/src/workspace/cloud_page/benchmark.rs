@@ -17,6 +17,7 @@ enum Step {
     Queue,
     Filter(&'static str, u64),
     Feedback(u64),
+    Progress(bool),
 }
 impl Step {
     fn name(self) -> &'static str {
@@ -26,6 +27,8 @@ impl Step {
             Self::Queue => "queue",
             Self::Filter(..) => "filter",
             Self::Feedback(_) => "feedback",
+            Self::Progress(true) => "upload",
+            Self::Progress(false) => "download",
         }
     }
     fn start(self, i: usize, ws: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>) {
@@ -39,7 +42,7 @@ impl Step {
                         .update(cx, |p, cx| p.benchmark_filter(q, i.is_multiple_of(2), cx));
                 }
             }
-            Self::Feedback(_) => {}
+            Self::Feedback(_) | Self::Progress(_) => {}
         }
     }
     fn ready(self, pending: u64, ws: &Workspace, cx: &App) -> bool {
@@ -66,7 +69,7 @@ impl Step {
     }
 }
 
-fn workload(n: u64) -> io::Result<Vec<(usize, Step)>> {
+fn workload(n: u64, measure_io: bool) -> io::Result<Vec<(usize, Step)>> {
     let mut steps = Vec::new();
     match n {
         882 => {
@@ -82,6 +85,12 @@ fn workload(n: u64) -> io::Result<Vec<(usize, Step)>> {
                 ));
             }
             steps.push((0, Step::Overview));
+            if measure_io {
+                for i in 0..=30 {
+                    steps.push((i, Step::Progress(true)));
+                    steps.push((i, Step::Progress(false)));
+                }
+            }
             for i in 0..=30 {
                 steps.push((i, Step::Feedback(n + i as u64 + 1)));
             }
@@ -121,9 +130,21 @@ pub(crate) fn benchmark_cloud(window: &Window, cx: &App, path: PathBuf) {
                 }
                 let pending = s["pending"].as_u64().unwrap_or_default();
                 let mut out = std::fs::File::create_new(&path)?;
-                for (iteration, step) in workload(pending)? {
+                let measure_io = std::env::var_os("ARKE_BENCH_TRANSFER_IO").is_some()
+                    && s["capabilities"]["transfer_events"] == 1;
+                for (iteration, step) in workload(pending, measure_io)? {
                     let started = Instant::now();
                     let name = step.name();
+                    let mut observed = None;
+                    let mut before = 0;
+                    if let Step::Progress(up) = step {
+                        before = cx.update(|w, cx| w.root::<Workspace>().flatten()
+                            .and_then(|ws| ws.read(cx).pages.cloud.as_ref().map(|p|
+                                p.view.read(cx).benchmark_io(up).0)))
+                            .map_err(io::Error::other)?
+                            .ok_or_else(||io::Error::other("missing cloud page"))?;
+                        writeln!(out, "{}", json!({"io":name,"sample":iteration}))?;
+                    }
                     if let Step::Feedback(target) = step {
                         writeln!(out, "{}", json!({"expect":target}))?;
                     }
@@ -141,7 +162,18 @@ pub(crate) fn benchmark_cloud(window: &Window, cx: &App, path: PathBuf) {
                             .update(|w, cx| {
                                 w.root::<Workspace>()
                                     .flatten()
-                                    .is_some_and(|ws| step.ready(pending, ws.read(cx), cx))
+                                    .is_some_and(|ws| {
+                                        if let Step::Progress(up) = step {
+                                            let Some((bytes, stamp)) = ws.read(cx).pages.cloud.as_ref()
+                                                .map(|p| p.view.read(cx).benchmark_io(up)) else {return false};
+                                            if bytes > before && stamp > 0 {
+                                                observed = Some(stamp);
+                                                return true;
+                                            }
+                                            return false;
+                                        }
+                                        step.ready(pending, ws.read(cx), cx)
+                                    })
                             })
                             .map_err(io::Error::other)?;
                         if ready {
@@ -171,7 +203,7 @@ pub(crate) fn benchmark_cloud(window: &Window, cx: &App, path: PathBuf) {
                     writeln!(
                         out,
                         "{}",
-                        json!({"name":name,"iteration":iteration,"ms":elapsed,"seen":seen})
+                        json!({"name":name,"iteration":iteration,"ms":observed.map_or(elapsed, |at|seen as f64-at as f64),"seen":seen, "observed":observed})
                     )?;
                 }
                 Ok::<(), io::Error>(())

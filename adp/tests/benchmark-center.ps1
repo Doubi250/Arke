@@ -4,6 +4,7 @@
 param(
     [Parameter(Mandatory)][string]$Bin,
     [Parameter(Mandatory)][string]$OutputFolder,
+    [switch]$TransferIO,
     [ValidatePattern('^[P-Z]$')][string]$Drive='W'
 )
 $ErrorActionPreference='Stop'
@@ -27,10 +28,35 @@ function Measure-CloudWindow([int]$Count) {
     if ($Count -eq 882) {
         # Time from *before* each real WinFsp write until the desktop has
         # rendered that count. This includes local save and polling overhead.
-        $job=Start-ThreadJob -ArgumentList $log,$folder -ScriptBlock {
-            param($Log,$Folder)
+        $job=Start-ThreadJob -ArgumentList $log,$folder,$adp,$TransferIO.IsPresent -ScriptBlock {
+            param($Log,$Folder,$Adp,$TransferIO)
             $ErrorActionPreference='Stop'
             $t=[Diagnostics.Stopwatch]::StartNew()
+            if($TransferIO){
+                $PSNativeCommandUseErrorActionPreference=$true
+                $sample=Join-Path $Folder 'progress.bin'
+                $data=[byte[]]::new(65536)
+                $arg=@{path=$sample}|ConvertTo-Json -Compress
+                foreach($num in 0..30) {
+                    foreach($direction in 'upload','download'){
+                        do {
+                            if($t.Elapsed.TotalSeconds -gt 100){throw "I/O timeout on $direction $num"}
+                            Start-Sleep -Milliseconds 8
+                            $last=if(Test-Path -LiteralPath $Log){Get-Content -LiteralPath $Log -Tail 1}
+                        } until ($last -eq ('{"io":"'+$direction+'","sample":'+$num+'}'))
+                        if($direction -eq 'upload'){
+                            [Random]::new(350+$num).NextBytes($data)
+                            [IO.File]::WriteAllBytes($sample,$data)
+                            $status=& $Adp --json call file.sync $arg|ConvertFrom-Json
+                            if($status.state -ne 'clean'){throw 'Upload did not commit'}
+                        } else {
+                            $null=& $Adp --json call file.release $arg
+                            $retrieved=[IO.File]::ReadAllBytes($sample)
+                            if(![Linq.Enumerable]::SequenceEqual[byte]($data,$retrieved)){throw 'Cold read mismatch'}
+                        }
+                    }
+                }
+            }
             foreach($i in 883..913) {
                 do {
                     if($t.Elapsed.TotalSeconds -gt 120){throw "Feedback timeout on $i"}
@@ -72,6 +98,10 @@ try {
     $null=[IO.Directory]::CreateDirectory($folder)
     $null=Invoke-LabCall call file.sync (@{path=$folder}|ConvertTo-Json -Compress)
     $null=Invoke-LabCall call transfer.control (@{pool=$s.pool;revision=$s.transfer_policy.revision;paused=$true}|ConvertTo-Json -Compress)
+    if($TransferIO){
+        if($s.capabilities.transfer_events -ne 1){throw 'Incompatible service'}
+        $env:ARKE_BENCH_TRANSFER_IO='1'
+    }
     $samples=foreach($count in 882,10000) {
         $first=if($count -eq 882){1}else{914}
         foreach($i in $first..$count) {
@@ -81,6 +111,7 @@ try {
         Measure-CloudWindow $count
     }
     $limits=@{overview=300;settings=100;filter=200;feedback=1000}
+    if($TransferIO){$limits.filter=50; $limits.upload=150; $limits.download=150}
     $stats=foreach ($name in $limits.Keys) {
         $ms=@($samples|Where-Object name -EQ $name|ForEach-Object {[double]$_.ms}|Sort-Object)
         if ($ms.Count -ne 30 -or $ms[0] -lt 0){throw "Incomplete $name measurement"}
@@ -94,6 +125,7 @@ try {
         $null=Invoke-LabCall unmount
         $null=Invoke-LabCall call pool.stop
     }
+    if($TransferIO){$env:ARKE_BENCH_TRANSFER_IO=$null}
     $env:ARKE_BENCH_CLOUD=$null
     $env:ADP_HOME=$null
     $timer=[Diagnostics.Stopwatch]::StartNew()

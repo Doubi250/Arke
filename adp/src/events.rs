@@ -90,6 +90,37 @@ impl Events {
 mod tests {
     use super::*;
     #[test]
+    fn replay_across_page_boundary_and_service_restart() {
+        let feed = Events::default();
+        let flag = AtomicBool::new(false);
+        let (epoch, start) = feed.cursor();
+        let read = |events: &Events, since: u64| {
+            events.listen(
+                &json!({"since":since,"epoch":epoch,"timeout_ms":0}),
+                &flag,
+                &flag,
+            )
+        };
+        for i in 1..=129 {
+            feed.publish("transfer.io", json!({"bytes":i}));
+        }
+        for _ in 0..2 {
+            let page = read(&feed, start);
+            assert_eq!(page["events"].as_array().unwrap().len(), 128);
+            let last = read(&feed, page["cursor"].as_u64().unwrap());
+            assert_eq!(last["events"][0]["data"]["bytes"], 129);
+            assert_eq!(last["cursor"], 129);
+        }
+        for _ in 0..=CAPACITY {
+            feed.publish("change", Value::Null);
+        }
+        let gap = read(&feed, 129);
+        assert_eq!(gap["reset"], true);
+        assert_eq!(gap["cursor"], 129 + CAPACITY + 1);
+        assert_eq!(read(&Events::default(), 0)["reset"], true);
+    }
+
+    #[test]
     fn subscribers_resume_independently_and_detect_gaps() {
         let feed = Events::default();
         let flag = AtomicBool::new(false);
