@@ -31,6 +31,7 @@ pub(super) struct ClosedTab {
 /// A page a closed tab was showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClosedPage {
+    Cloud,
     Home,
     Settings,
     Recycle,
@@ -376,6 +377,7 @@ impl Workspace {
         let page = match self.tab_page(ix) {
             Some(crate::settings::SessionPage::Settings) => Some(ClosedPage::Settings),
             Some(crate::settings::SessionPage::Recycle) => Some(ClosedPage::Recycle),
+            None if self.cloud_tab(ix) => Some(ClosedPage::Cloud),
             None => self.tab_has_home(ix).then_some(ClosedPage::Home),
         };
         if self.closed.len() >= CLOSED_TABS_MAX {
@@ -406,6 +408,7 @@ impl Workspace {
         // Settings and the Recycle Bin exist once: when one is open in another tab, that tab
         // comes forward instead of a second copy.
         let existing = match closed.page {
+            Some(ClosedPage::Cloud) => self.pages.cloud.as_ref().map(|p| p.owner.clone()),
             Some(ClosedPage::Settings) => self.pages.settings.as_ref().map(|p| p.owner.clone()),
             Some(ClosedPage::Recycle) => self.pages.recycle.as_ref().map(|p| p.owner.clone()),
             _ => None,
@@ -436,6 +439,9 @@ impl Workspace {
         // A page tab comes back as that page (#660), in its place.
         self.active = at;
         match closed.page {
+            Some(ClosedPage::Cloud) => {
+                self.show_cloud(None, crate::adp::panel::View::Files, window, cx);
+            }
             Some(ClosedPage::Home) => self.open_home_fresh(false, false, window, cx),
             Some(ClosedPage::Settings) => self.show_settings(window, cx),
             Some(ClosedPage::Recycle) => {

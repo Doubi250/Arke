@@ -36,6 +36,7 @@ const FLASH_HOLD: f32 = 0.35;
 /// A settings row as the pages built it: what the search matches and where it goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Row {
+    cloud_key: Option<&'static str>,
     /// Index of the page (category) it is on.
     pub(super) page: usize,
     pub(super) title: SharedString,
@@ -50,6 +51,7 @@ pub(super) struct Row {
 /// The row a hit went to, lit while it is drawn.
 #[derive(Clone, Debug)]
 struct Flash {
+    cloud_key: Option<&'static str>,
     page: usize,
     title: SharedString,
     /// Counts the jumps, so going to the same row again lights it again.
@@ -71,6 +73,16 @@ pub(super) struct Search {
 }
 
 impl Search {
+    pub(super) fn cloud_target(&mut self, key: &'static str) {
+        self.jumps += 1;
+        self.flash = Some(Flash {
+            page: super::registry::PageId::Cloud.ix(),
+            cloud_key: Some(key),
+            title: SharedString::default(),
+            serial: self.jumps,
+        });
+        REVEAL.set(false);
+    }
     /// An empty box, Tab stops at it.
     pub(super) fn new(window: &mut Window, cx: &mut Context<SettingsPanel>) -> Self {
         let input =
@@ -133,6 +145,7 @@ impl Search {
             .iter()
             .enumerate()
             .map(|(page, (title, _))| Row {
+                cloud_key: None,
                 page,
                 title: title.clone(),
                 desc: None,
@@ -156,6 +169,7 @@ thread_local! {
     /// Rows noted while the pages are built this frame (see the module docs).
     static BUILD: RefCell<Build> = const {
         RefCell::new(Build {
+            cloud_key:None,
             page: 0,
             keywords: &[],
             rows: None,
@@ -173,6 +187,7 @@ type EnglishOf = HashMap<String, Vec<String>>;
 
 /// What the pages note while they are built (see [`note`]).
 struct Build {
+    cloud_key: Option<&'static str>,
     /// The page being built.
     page: usize,
     /// The extra words of the row being built.
@@ -192,6 +207,9 @@ pub(super) fn page(ix: usize) {
 pub(super) fn keywords(words: &'static [&'static str]) {
     BUILD.with_borrow_mut(|b| b.keywords = words);
 }
+pub(super) fn cloud_key(key: Option<&'static str>) {
+    BUILD.with_borrow_mut(|b| b.cloud_key = key);
+}
 
 /// A row was made (title and second line). Returns the serial to light it with when it is the row
 /// a hit went to.
@@ -201,6 +219,7 @@ pub(super) fn note(title: &str, desc: Option<&str>) -> Option<usize> {
         let keywords = b.keywords;
         if let Some(rows) = &mut b.rows {
             rows.push(Row {
+                cloud_key: b.cloud_key,
                 page,
                 title: SharedString::from(title.to_owned()),
                 desc: desc.map(|d| SharedString::from(d.to_owned())),
@@ -208,10 +227,14 @@ pub(super) fn note(title: &str, desc: Option<&str>) -> Option<usize> {
                 whole_page: false,
             });
         }
-        let hit = b
-            .target
-            .as_ref()
-            .is_some_and(|t| t.page == page && t.title.as_ref() == title);
+        let hit = b.target.as_ref().is_some_and(|t| {
+            t.page == page
+                && if t.cloud_key.is_some() {
+                    t.cloud_key == b.cloud_key
+                } else {
+                    t.title.as_ref() == title
+                }
+        });
         if hit {
             b.target.take().map(|t| t.serial)
         } else {
@@ -652,11 +675,13 @@ impl SettingsPanel {
         };
         self.category = hit.page;
         self.watch_index(cx);
+        self.watch_cloud(cx);
         self.dropdown = None;
         crate::components::Switch::settle();
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.search.jumps += 1;
         self.search.flash = (!hit.whole_page).then(|| Flash {
+            cloud_key: hit.cloud_key,
             page: hit.page,
             title: hit.title.clone(),
             serial: self.search.jumps,
@@ -687,6 +712,7 @@ mod tests {
 
     fn row(page: usize, title: &str, desc: Option<&str>) -> Row {
         Row {
+            cloud_key: None,
             page,
             title: SharedString::from(title.to_owned()),
             desc: desc.map(|d| SharedString::from(d.to_owned())),

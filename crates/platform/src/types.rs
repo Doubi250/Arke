@@ -783,9 +783,41 @@ pub struct OpProgress {
     pub log: crate::op_summary::OpLog,
     /// When [`Self::request_cancel`] was first called: the log says how long stopping took.
     cancelled_at: std::sync::OnceLock<std::time::Instant>,
+    /// Installed only for a copy whose caller needs the final Windows names.
+    #[cfg(windows)]
+    destinations: std::sync::OnceLock<parking_lot::Mutex<Option<std::sync::mpsc::Sender<PathBuf>>>>,
 }
 
 impl OpProgress {
+    /// Stream only successfully copied files. The receiver is closed even if
+    /// the platform copy engine unwinds.
+    #[cfg(windows)]
+    pub fn with_destinations<T>(
+        &self,
+        tx: std::sync::mpsc::Sender<PathBuf>,
+        copy: impl FnOnce() -> T,
+    ) -> T {
+        struct Finish<'a>(&'a parking_lot::Mutex<Option<std::sync::mpsc::Sender<PathBuf>>>);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                self.0.lock().take();
+            }
+        }
+        let slot = self.destinations.get_or_init(Default::default);
+        *slot.lock() = Some(tx);
+        let _end = Finish(slot);
+        copy()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn copied_to(&self, path: &Path) {
+        if let Some(slot) = self.destinations.get()
+            && let Some(tx) = slot.lock().as_ref()
+        {
+            let _ = tx.send(path.to_owned());
+        }
+    }
+
     /// When the operation was cancelled through [`Self::request_cancel`], if it was.
     pub fn cancelled_at(&self) -> Option<std::time::Instant> {
         self.cancelled_at.get().copied()

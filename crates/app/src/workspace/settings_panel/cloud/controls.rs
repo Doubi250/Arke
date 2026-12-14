@@ -1,7 +1,19 @@
 use super::*;
 
+pub(super) fn sub_row(title: Label, control: AnyElement) -> AnyElement {
+    card(None, title.into_owned(), None, control)
+}
+
 pub(super) fn field(input: &Entity<TextInput>, p: &Page<'_>, cx: &App) -> AnyElement {
-    command_field((input, input.focus_handle(cx).is_focused(p.window)))
+    editor(input, p, cx, 212.)
+}
+
+pub(super) fn editor(input: &Entity<TextInput>, p: &Page<'_>, cx: &App, width: f32) -> AnyElement {
+    crate::components::field_frame(input.focus_handle(cx).is_focused(p.window))
+        .w(theme::scaled_px(width))
+        .max_w_full()
+        .child(input.clone())
+        .into_any_element()
 }
 
 pub(super) fn button(

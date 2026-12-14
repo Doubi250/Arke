@@ -135,6 +135,7 @@ pub(super) enum SettingsEvent {
     Browse(Browse),
     /// What's New, from About or an update's notes.
     WhatsNew(super::whats_new_page::Mode),
+    CloudCenter,
     /// Export the settings to the active tab's Downloads folder.
     Export,
     /// A "Report a problem" button: copying and saving use the active tab's shell and folders.
@@ -564,6 +565,22 @@ impl Workspace {
         }
     }
 
+    pub(super) fn cloud_settings_at(
+        &mut self,
+        key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_cloud_settings(&OpenCloudSettings, window, cx);
+        if let Some(page) = &self.pages.settings {
+            page.panel.update(cx, |panel, cx| {
+                panel.drive.jump(key);
+                panel.search.cloud_target(key);
+                cx.notify();
+            });
+        }
+    }
+
     pub(super) fn open_settings(
         &mut self,
         _: &OpenSettings,
@@ -614,6 +631,9 @@ impl Workspace {
             SettingsEvent::Reveal(path) => self.reveal_in_tab(path, window, cx),
             SettingsEvent::Browse(what) => self.browse(*what, window, cx),
             SettingsEvent::WhatsNew(mode) => self.open_whats_new(mode.clone(), window, cx),
+            SettingsEvent::CloudCenter => {
+                self.open_cloud(None, crate::adp::panel::View::Files, window, cx);
+            }
             SettingsEvent::Export => self.export_settings(cx),
             SettingsEvent::Report(action) => self.report(*action, cx),
             SettingsEvent::EditLayout => {
@@ -1529,6 +1549,9 @@ impl Render for SettingsPanel {
         }
         crate::keynav::set_view(Some(self.scroll.clone()));
         let nav = self.render_nav(compact, window, cx);
+        let quick_cloud = (self.category == registry::PageId::Cloud.ix()
+            && self.search.query(cx).is_empty())
+        .then(|| self.cloud_shortcuts(cx));
         let content = self.render_content(&s, window, cx);
         let body = div()
             .id("settings-scroll")
@@ -1599,6 +1622,7 @@ impl Render for SettingsPanel {
                                 .flex()
                                 .flex_col()
                                 .children(search_row)
+                                .children(quick_cloud)
                                 .child(div().flex_1().min_h_0().child(body)),
                         ),
                     )

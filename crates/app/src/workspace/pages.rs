@@ -35,6 +35,8 @@ impl Owner {
 /// was opened from, are this module's.
 #[derive(Default)]
 pub(super) struct Pages {
+    pub(super) cloud: Option<super::cloud_page::CloudPage>,
+    pub(super) cloud_memory: crate::adp::panel::Memory,
     /// Open Settings page (holds focus).
     pub(super) settings: Option<super::settings_panel::SettingsPage>,
     /// Open Recycle Bin page.
@@ -61,6 +63,7 @@ pub(super) struct Pages {
 /// Which page a list view shows.
 #[derive(Clone, Copy)]
 pub(super) enum PageKind {
+    Cloud,
     Settings,
     Recycle,
     Home,
@@ -71,6 +74,7 @@ pub(super) enum PageKind {
 impl PageKind {
     fn title(self) -> String {
         let title = match self {
+            Self::Cloud => rust_i18n::t!("adp.center"),
             Self::Settings => rust_i18n::t!("settings.title"),
             Self::Recycle => rust_i18n::t!("recycle.title"),
             Self::Home => rust_i18n::t!("home.title"),
@@ -82,6 +86,7 @@ impl PageKind {
 
     const fn icon(self) -> Icon {
         match self {
+            Self::Cloud => Icon::Cloud,
             Self::Settings => Icon::Settings,
             Self::Recycle => Icon::Trash,
             Self::Home => Icon::KfHome,
@@ -95,6 +100,9 @@ impl Pages {
     /// The page the list view `view` shows, if one is open there.
     fn kind_of(&self, view: EntityId) -> Option<PageKind> {
         let owns = |owner: &Owner| owner.view == view;
+        if self.cloud.as_ref().is_some_and(|p| owns(&p.owner)) {
+            return Some(PageKind::Cloud);
+        }
         if self.settings.as_ref().is_some_and(|p| owns(&p.owner)) {
             return Some(PageKind::Settings);
         }
@@ -120,6 +128,9 @@ impl Pages {
 
     /// Closes every page the list view `view` owns.
     fn close_owned_by(&mut self, view: EntityId) {
+        if self.cloud.as_ref().is_some_and(|p| p.owner.view == view) {
+            self.cloud = None;
+        }
         if self.settings.as_ref().is_some_and(|p| p.owner.view == view) {
             self.settings = None;
         }
@@ -144,6 +155,7 @@ impl Pages {
     fn keep_over(&mut self, view: EntityId, path: &std::path::Path) -> bool {
         let homes = self.homes.iter_mut().map(|p| &mut p.owner);
         let owners = [
+            self.cloud.as_mut().map(|p| &mut p.owner),
             self.settings.as_mut().map(|p| &mut p.owner),
             self.recycle.as_mut().map(|p| &mut p.owner),
             self.whats_new.as_mut().map(|p| &mut p.owner),
@@ -209,6 +221,7 @@ impl Workspace {
         cx: &'a App,
     ) -> Option<&'a dyn crate::page_filter::FilterPage> {
         self.recycle_filter_page(cx)
+            .or_else(|| self.cloud_filter_page(cx))
             .or_else(|| self.home_filter_page(cx))
     }
 
@@ -328,6 +341,8 @@ impl Workspace {
             self.take_home_here().map(|p| p.owner)
         } else if self.settings_open() {
             self.pages.settings.take().map(|p| p.owner)
+        } else if self.cloud_open() {
+            self.pages.cloud.take().map(|p| p.owner)
         } else if self.recycle_open() {
             self.pages.recycle.take().map(|p| p.owner)
         } else if self.whats_new_open() {
@@ -342,6 +357,7 @@ impl Workspace {
     /// Whether a page covers the active tab.
     pub(super) fn page_shown(&self) -> bool {
         self.home_open()
+            || self.cloud_open()
             || self.settings_open()
             || self.recycle_open()
             || self.whats_new_open()
@@ -378,6 +394,9 @@ impl Workspace {
 
     /// Focus handle of the page the active tab shows, if one covers its list.
     pub(super) fn page_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
+        if self.cloud_open() {
+            return self.pages.cloud.as_ref().map(|p| p.focus.clone());
+        }
         if self.settings_open() {
             return self.pages.settings.as_ref().map(|p| p.focus.clone());
         }
@@ -443,6 +462,9 @@ impl Workspace {
     ) {
         if activate {
             match kind {
+                PageKind::Cloud => {
+                    self.open_cloud(None, crate::adp::panel::View::Files, window, cx);
+                }
                 PageKind::Home => self.open_home_fresh(true, true, window, cx),
                 PageKind::Settings => self.open_settings(&super::OpenSettings, window, cx),
                 PageKind::Recycle => self.open_recycle(true, window, cx),
@@ -451,6 +473,7 @@ impl Workspace {
             return;
         }
         let existing = match kind {
+            PageKind::Cloud => self.pages.cloud.as_ref().map(|p| &p.owner),
             PageKind::Settings => self.pages.settings.as_ref().map(|p| &p.owner),
             PageKind::Recycle => self.pages.recycle.as_ref().map(|p| &p.owner),
             PageKind::Home | PageKind::WhatsNew | PageKind::Welcome => None,
@@ -463,6 +486,7 @@ impl Workspace {
             return;
         };
         match kind {
+            PageKind::Cloud => self.open_cloud(None, crate::adp::panel::View::Files, window, cx),
             PageKind::Home => self.open_home_fresh(true, true, window, cx),
             PageKind::Settings => self.open_settings(&super::OpenSettings, window, cx),
             PageKind::Recycle => self.open_recycle(true, window, cx),
@@ -534,6 +558,7 @@ impl Workspace {
             .page_title(view.entity_id())
             .filter(|_| {
                 self.home_open()
+                    || self.cloud_open()
                     || self.settings_open()
                     || self.recycle_open()
                     || self.whats_new_open()

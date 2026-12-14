@@ -1282,6 +1282,7 @@ impl Plan {
         let left = file.size.saturating_sub(chunks.sent.get());
         match copied {
             Ok(()) => {
+                state.progress.copied_to(&dst);
                 state.progress.bytes.fetch_add(left, Ordering::Relaxed);
                 state.finished(ITEM_WORK + left);
                 if file.folder.is_none() {

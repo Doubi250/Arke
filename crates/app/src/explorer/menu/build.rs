@@ -291,6 +291,17 @@ impl Explorer {
                         |e| matches!(e,MenuEntry::Item(i) if i.command==MenuCommand::CopyPath),
                     )
                     .unwrap_or(entries.len());
+                if crate::adp::contains(path) && path.parent().is_none() {
+                    let mut settings = item(
+                        t!("adp.settings").into_owned(),
+                        None,
+                        MenuCommand::DriveSettings,
+                    );
+                    if let MenuEntry::Item(row) = &mut settings {
+                        row.glyph = glyph_for(MenuCommand::DriveSettings);
+                    }
+                    entries.insert(at, settings);
+                }
                 entries.insert(at, command);
             }
         }
@@ -1342,6 +1353,7 @@ const fn local_only(command: &MenuCommand) -> bool {
             | C::OpenWithType(_)
             | C::Shell(_)
             | C::DrivePool
+            | C::DriveSettings
             | C::KeepOnDevice
             | C::FreeUpSpace
             | C::ChooseApp

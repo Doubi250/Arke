@@ -212,6 +212,14 @@ impl SearchBox {
         cx.notify();
     }
 
+    /// Restore the query together with an already-filtered page state.
+    pub(crate) fn restore_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        if self.query(cx) != query {
+            self.input.update(cx, |input, cx| input.set_text(query, cx));
+            cx.notify();
+        }
+    }
+
     fn on_input(
         &mut self,
         _: &Entity<TextInput>,

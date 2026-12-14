@@ -97,7 +97,12 @@ impl Workspace {
                 home: self.tab_has_home(ix),
                 page: self.tab_page(ix),
                 panes,
-                other: serde_json::Map::new(),
+                // Preserve older clients' enum contract on rollback.
+                other: if self.cloud_tab(ix) {
+                    serde_json::Map::from_iter([("adp_center".into(), true.into())])
+                } else {
+                    serde_json::Map::new()
+                },
             });
         }
         let workspace =
@@ -153,6 +158,7 @@ impl Workspace {
                 tab.synced && panes > 1,
                 self.tab_has_home(ix),
                 self.tab_page(ix),
+                self.cloud_tab(ix),
             );
             let have = (
                 saved_tab.active_pane,
@@ -161,6 +167,11 @@ impl Workspace {
                 saved_tab.synced,
                 saved_tab.home,
                 saved_tab.page,
+                saved_tab
+                    .other
+                    .get("adp_center")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true),
             );
             let own_name = tab.name.as_deref().filter(|_| tab.pinned);
             if saved_tab.panes.len() != panes
