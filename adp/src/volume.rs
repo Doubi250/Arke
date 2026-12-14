@@ -14,6 +14,7 @@ pub struct Volume {
 }
 pub struct Handle {
     id: String,
+    writer: Option<u32>,
     cleaned: std::sync::atomic::AtomicBool,
     dirs: DirBuffer,
     last_read: std::sync::atomic::AtomicU64,
@@ -39,16 +40,16 @@ fn time(millis: i64) -> u64 {
 fn unix(value: u64) -> i64 {
     (value.saturating_sub(EPOCH) / 10000) as i64
 }
-fn info(n: &Node) -> FileInfo {
-    let mut flags = n.attr | if n.dir { 16 } else { 32 };
+fn info(n: &Node, ready: bool) -> FileInfo {
+    let mut flags = (n.attr & !(0x80000 | 0x1000)) | if n.dir { 16 } else { 32 };
     if n.readonly {
         flags |= 1
     }
-    if n.pinned {
+    if ready {
         flags |= 0x80000;
     }
     // Keep the ordinary Explorer from automatically reading online-only files.
-    if !n.dir && !n.pinned && !n.virtual_doc() && n.state == "clean" && !n.remote.is_empty() {
+    if !n.dir && !ready && !n.virtual_doc() && n.state == "clean" && !n.remote.is_empty() {
         flags |= 0x1000
     }
     let id = uuid::Uuid::parse_str(&n.id).map_or(0, |v| v.as_u128() as u64);
@@ -72,25 +73,43 @@ fn name(p: &U16CStr) -> Result<String> {
     p.to_string().map_err(|_| FspError::WIN32(123))
 }
 impl Volume {
-    fn handle(&self, n: &Node, opt: u32, access: u32, out: &mut OpenFileInfo) -> Handle {
+    fn file_info(&self, n: &Node) -> Result<FileInfo> {
+        let ready = if n.pinned {
+            let (count, total) = db::offline_counts(&self.engine.db.lock(), n).map_err(status)?;
+            count == total
+        } else {
+            false
+        };
+        Ok(info(n, ready))
+    }
+    fn handle(&self, n: &Node, opt: u32, access: u32, out: &mut OpenFileInfo) -> Result<Handle> {
         // Writer handles already have a durable, file-backed staging area.
         // Avoid the kernel's second dirty copy and its paging/EOF callbacks.
         // Read-only opens still benefit from the Windows Cache Manager.
+        let mut writer = None;
         if !n.dir && access & (2 | 4) != 0 {
             // SAFETY: only called from successful synchronous Open/Create
             // callbacks. The dispatcher owns this thread's Create.Opened union.
             unsafe {
                 self.with_operation_response(|r| r.Rsp.Create.Opened.set_DisableCache(1));
+                // WinFsp fsctl.h FSP_FSCTL_TRANSACT_REQ_TOKEN_PID. The
+                // Create union is valid only in synchronous Open/Create.
+                if self.engine.copies.active() {
+                    writer = self
+                        .with_operation_request(|r| (r.Req.Create.AccessToken >> 32) as u32)
+                        .filter(|pid| self.engine.copies.tracking(*pid));
+                }
             }
         }
-        *out.as_mut() = info(n);
+        *out.as_mut() = self.file_info(n)?;
         let s: Vec<_> = n.path.replace('/', "\\").encode_utf16().collect();
         if s.len() * 2 <= out.normalized_name_size() as usize {
             out.set_normalized_name(&s, None);
         }
         self.engine.hold(&n.id);
-        Handle {
+        Ok(Handle {
             id: n.id.clone(),
+            writer,
             cleaned: false.into(),
             last_read: std::sync::atomic::AtomicU64::new(0),
             prefetched: std::sync::atomic::AtomicU64::new(0),
@@ -104,7 +123,7 @@ impl Volume {
             reads: crate::cache::OpenReads::new(
                 opt & FILE_SEQUENTIAL_ONLY != 0 && opt & FILE_RANDOM_ACCESS == 0,
             ),
-        }
+        })
     }
     fn sd(&self, out: Option<&mut [c_void]>) -> Result<u64> {
         if let Some(dest) = out {
@@ -159,7 +178,7 @@ impl FileSystemContext for Volume {
         Ok(FileSecurity {
             reparse: false,
             sz_security_descriptor: self.sd(d)?,
-            attributes: info(&n).file_attributes,
+            attributes: self.file_info(&n)?.file_attributes,
         })
     }
     fn get_security(&self, _: &Handle, d: Option<&mut [c_void]>) -> Result<u64> {
@@ -196,7 +215,7 @@ impl FileSystemContext for Volume {
         if n.readonly && !n.dir && access & (2 | 4 | 0x10000) != 0 {
             return Err(FspError::WIN32(5));
         }
-        Ok(self.handle(&n, opt, access, out))
+        self.handle(&n, opt, access, out)
     }
     fn create(
         &self,
@@ -224,7 +243,7 @@ impl FileSystemContext for Volume {
             .create(&name(p)?, opt & 1 != 0)
             .map_err(status)?;
         let n = self.engine.basic(&n.id, attr, 0, 0).map_err(status)?;
-        Ok(self.handle(&n, opt, access, out))
+        self.handle(&n, opt, access, out)
     }
     fn close(&self, h: Handle) {
         if !h.cleaned.load(std::sync::atomic::Ordering::Acquire) {
@@ -235,7 +254,7 @@ impl FileSystemContext for Volume {
         if h.cleaned.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return;
         }
-        if let Err(e) = self.engine.close_write(&h.id) {
+        if let Err(e) = self.engine.close_writer(&h.id, h.writer) {
             let _ = db::set_error(
                 &self.engine.db.lock(),
                 &h.id,
@@ -252,7 +271,7 @@ impl FileSystemContext for Volume {
         }
     }
     fn get_file_info(&self, h: &Handle, out: &mut FileInfo) -> Result<()> {
-        *out = info(&self.stat(h)?);
+        *out = self.file_info(&self.stat(h)?)?;
         Ok(())
     }
     fn get_dir_info_by_name(&self, h: &Handle, p: &U16CStr, out: &mut DirInfo) -> Result<()> {
@@ -262,7 +281,7 @@ impl FileSystemContext for Volume {
             .stat(&child(&par.path, &name(p)?))
             .map_err(status)?;
         out.set_name(n.name())?;
-        *out.file_info_mut() = info(&n);
+        *out.file_info_mut() = self.file_info(&n)?;
         Ok(())
     }
     fn read_directory(
@@ -277,7 +296,7 @@ impl FileSystemContext for Volume {
             let add = |s: &str, n: &Node| -> Result<()> {
                 let mut entry = DirInfo::<260>::new();
                 entry.set_name(s)?;
-                *entry.file_info_mut() = info(n);
+                *entry.file_info_mut() = self.file_info(n)?;
                 lock.write(&mut entry)
             };
             if dir.id != ROOT {
@@ -333,13 +352,13 @@ impl FileSystemContext for Volume {
         if count > 0 {
             self.engine.traffic.local(&h.id, true);
         }
-        *out = info(&n);
+        *out = self.file_info(&n)?;
         Ok(count as u32)
     }
     fn flush(&self, h: Option<&Handle>, out: &mut FileInfo) -> Result<()> {
         if let Some(h) = h {
             self.engine.flush_windows(&h.id).map_err(status)?;
-            *out = info(&self.stat(h)?);
+            *out = self.file_info(&self.stat(h)?)?;
         } else {
             self.engine.flush_all().map_err(status)?;
         }
@@ -355,12 +374,12 @@ impl FileSystemContext for Volume {
         out: &mut FileInfo,
     ) -> Result<()> {
         let n = self.engine.resize_open(&h.id, 0).map_err(status)?;
-        *out = info(
+        *out = self.file_info(
             &self
                 .engine
                 .basic(&h.id, if replace { attr } else { attr | n.attr }, 0, 0)
                 .map_err(status)?,
-        );
+        )?;
         Ok(())
     }
     fn set_file_size(
@@ -373,12 +392,12 @@ impl FileSystemContext for Volume {
         if allocation {
             let n = self.stat(h)?;
             if value >= n.size {
-                *out = info(&n);
+                *out = self.file_info(&n)?;
                 out.allocation_size = value.next_multiple_of(4096);
                 return Ok(());
             }
         }
-        *out = info(&self.engine.resize_open(&h.id, value).map_err(status)?);
+        *out = self.file_info(&self.engine.resize_open(&h.id, value).map_err(status)?)?;
         Ok(())
     }
     fn set_basic_info(
@@ -391,12 +410,12 @@ impl FileSystemContext for Volume {
         _change: u64,
         out: &mut FileInfo,
     ) -> Result<()> {
-        *out = info(
+        *out = self.file_info(
             &self
                 .engine
                 .basic(&h.id, attr, unix(created), unix(modified))
                 .map_err(status)?,
-        );
+        )?;
         Ok(())
     }
     fn rename(&self, h: &Handle, _old: &U16CStr, new: &U16CStr, replace: bool) -> Result<()> {

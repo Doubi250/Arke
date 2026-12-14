@@ -91,7 +91,6 @@ pub fn open(file: &Path) -> Result<Connection> {
           BEGIN DELETE FROM transfer_seen WHERE subject=OLD.node AND kind='pin'; END;
         CREATE TRIGGER IF NOT EXISTS finish_seen_pin AFTER UPDATE OF state ON transfer_members WHEN NEW.kind='pin' AND NEW.state='done'
           BEGIN DELETE FROM transfer_seen WHERE subject=NEW.node AND kind='pin'; END;
-        UPDATE transfer_members SET state='queued' WHERE kind='pin' AND state='running';
         CREATE TRIGGER IF NOT EXISTS finish_transfer AFTER UPDATE ON nodes
           WHEN EXISTS(SELECT 1 FROM transfer_members WHERE node=NEW.id)
           BEGIN
@@ -269,6 +268,33 @@ pub fn list(c: &Connection, p: &str) -> Result<Vec<Node>> {
         "SELECT data FROM nodes WHERE parent=? AND deleted=0 ORDER BY name",
         [lower(p)],
     )
+}
+/// Pin intent survives a failed or interrupted download. Only current-version
+/// blocks and durable local writes count as offline files.
+pub(crate) fn offline_counts(c: &Connection, n: &Node) -> Result<(u64, u64)> {
+    if !n.dir {
+        if !n.pinned || n.virtual_doc() || n.deleted {
+            return Ok((0, 1));
+        }
+        let ready = match n.state.as_str() {
+            "dirty" | "uploading" => true,
+            "clean" => {
+                c.prepare_cached(
+                    "SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=? AND version=?",
+                )?
+                .query_row(params![n.id, n.version], |r| r.get::<_, i64>(0))? as u64
+                    == n.size
+            }
+            _ => false,
+        };
+        return Ok((u64::from(ready), 1));
+    }
+    Ok(c.prepare_cached("SELECT count(*) FILTER (WHERE pinned=1
+           AND json_extract(data,'$.mime') NOT LIKE 'application/vnd.google-apps.%'
+           AND (state IN ('dirty','uploading') OR (state='clean' AND size=(
+              SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=nodes.id AND version=json_extract(nodes.data,'$.version'))))),
+           count(*) FROM nodes WHERE key>=?1||'/' AND key<?1||'0' AND dir=0 AND deleted=0")?
+        .query_row([lower(&n.path).trim_end_matches('/')], |row| Ok((row.get::<_,i64>(0)? as u64,row.get::<_,i64>(1)? as u64)))?)
 }
 pub fn descendants(c: &Connection, p: &str) -> Result<Vec<Node>> {
     let key = lower(p);

@@ -25,7 +25,7 @@ fn remember(c: &Connection, id: &str, result: &Value) -> Result<()> {
     c.execute("DELETE FROM transfer_receipts WHERE rowid IN (SELECT rowid FROM transfer_receipts ORDER BY rowid DESC LIMIT -1 OFFSET 256)",[])?;
     Ok(())
 }
-fn operation(args: &Value) -> Result<&str> {
+pub(super) fn operation(args: &Value) -> Result<&str> {
     let id = args["operation"]
         .as_str()
         .context("operation id required")?;
@@ -42,6 +42,12 @@ impl Engine {
         let config = self.config();
         ensure!(args["pool"] == config.pool, "pool changed");
         let pin = method == "pin.enqueue";
+        let registered = args["batch"].as_str().filter(|_| !pin);
+        let batch = registered.unwrap_or(op);
+        ensure!(
+            pin || registered.is_some() || config.demo,
+            "copy registration required"
+        );
         let kind = if pin { "pin" } else { "upload" };
         let paths = args["paths"].as_array().context("expected paths")?;
         ensure!(!paths.is_empty(), "empty selection");
@@ -52,6 +58,9 @@ impl Engine {
             let c = self.db.lock();
             if let Some(done) = receipt(&c, op)? {
                 return Ok(done);
+            }
+            if let Some(id) = registered {
+                title = self.copies.title(id)?;
             }
             for path in paths {
                 let key = config.path(path.as_str().context("invalid path")?)?;
@@ -116,6 +125,7 @@ impl Engine {
                     continue;
                 }
             } else if n.dir
+                || registered.is_some_and(|b| !self.copies.confirm(b, &n))
                 || args["targets"]
                     .get(&n.path)
                     .is_some_and(|t| t["id"] != n.id || t["generation"] != n.generation)
@@ -137,11 +147,11 @@ impl Engine {
             let count=tx.execute("INSERT INTO transfer_members(batch,title,node,kind,generation,version,state,created)
                 VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(node,kind) DO UPDATE SET
                 state='queued',error='' WHERE transfer_members.state='failed' AND excluded.kind='pin'",
-                params![op,title,id,kind,n.generation as i64,n.version,state,created])?;
+                params![batch,title,id,kind,n.generation as i64,n.version,state,created])?;
             accepted += count;
             skipped += 1 - count;
         }
-        let result = json!({"batch":op,"accepted":accepted,"skipped":skipped});
+        let result = json!({"batch":batch,"accepted":accepted,"skipped":skipped});
         remember(&tx, op, &result)?;
         tx.commit()?;
         drop(c);
@@ -152,9 +162,9 @@ impl Engine {
     pub fn prune_batches(&self) -> Result<()> {
         self.db.lock().execute(
             "DELETE FROM transfer_members WHERE batch IN (
-            SELECT batch FROM transfer_members GROUP BY batch HAVING sum(state!='done')=0
+            SELECT batch FROM transfer_members WHERE batch NOT IN (SELECT value FROM json_each(?)) GROUP BY batch HAVING sum(state!='done')=0
         )",
-            [],
+            [serde_json::to_string(&self.copies.open_batches())?],
         )?;
         Ok(())
     }

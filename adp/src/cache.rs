@@ -201,6 +201,7 @@ impl Engine {
             Err(e) if e.kind() == ErrorKind::NotFound => false,
             Err(e) => return Err(e.into()),
         };
+        let mut pin_commit = None;
         if !hit {
             ensure!(self.online(), std::io::Error::from_raw_os_error(1231));
             let account = db::account(&self.db.lock(), &n.account)?;
@@ -233,7 +234,17 @@ impl Engine {
                     .run(crate::traffic::Lane::Foreground, n, fetch)?
             };
             ensure!(data.len() as u64 == count, "short remote read");
-            let current = self.get(&n.id)?;
+            let current = if n.pinned && out.is_empty() {
+                let db = self.db.lock();
+                let current = db::node(&db, &n.id)?;
+                if !current.pinned || current.state != "clean" {
+                    return Ok(());
+                }
+                pin_commit = Some(db);
+                current
+            } else {
+                self.get(&n.id)?
+            };
             ensure!(
                 !current.deleted && current.version == n.version && current.remote == n.remote,
                 "file changed during read, refresh the folder"
@@ -242,8 +253,8 @@ impl Engine {
             out.copy_from_slice(&data[skip as usize..skip as usize + out.len()]);
         }
         // Bound LRU write amplification on the hot path.
-        self.db
-            .lock()
+        pin_commit
+            .unwrap_or_else(|| self.db.lock())
             .prepare_cached(
                 "INSERT INTO blocks VALUES(?,?,?,?,?)
           ON CONFLICT(node,version,part) DO UPDATE SET touched=excluded.touched,bytes=excluded.bytes
@@ -312,6 +323,34 @@ impl Engine {
             let len = (out.len() - copied).min((BLOCK - skip) as usize);
             self.read_block(n, pos / BLOCK, skip, &mut out[copied..copied + len], reads)?;
             copied += len;
+        }
+        Ok(())
+    }
+    pub(crate) fn recover_pins(&self, c: &rusqlite::Connection) -> Result<()> {
+        let mut q=c.prepare("SELECT n.data,b.part,b.bytes FROM nodes n INDEXED BY pins JOIN blocks b ON b.node=n.id AND b.version=json_extract(n.data,'$.version')
+            WHERE n.pinned=1 AND n.dir=0 AND n.deleted=0 AND n.state='clean'")?;
+        let mut rows = q.query([])?;
+        let mut invalid = Vec::new();
+        while let Some(r) = rows.next()? {
+            let n: Node = serde_json::from_str(r.get_ref(0)?.as_str()?)?;
+            let part: i64 = r.get(1)?;
+            let expected = r.get::<_, i64>(2)? as u64;
+            match self.cache_file(&n, part as u64).metadata() {
+                Ok(meta) if meta.len() == expected => continue,
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                _ => invalid.push((n.id, n.version, part)),
+            }
+        }
+        if !invalid.is_empty() {
+            let tx = c.unchecked_transaction()?;
+            for (id, version, part) in invalid {
+                tx.execute(
+                    "DELETE FROM blocks WHERE node=? AND version=? AND part=?",
+                    params![id, version, part],
+                )?;
+                tx.execute("UPDATE transfer_members SET state='queued' WHERE node=? AND version=? AND kind='pin' AND state='done'",params![id,version])?;
+            }
+            tx.commit()?;
         }
         Ok(())
     }

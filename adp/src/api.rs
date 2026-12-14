@@ -94,6 +94,12 @@ impl Engine {
             );
         }
         v["path"] = json!(self.config().windows_path(&n.path));
+        if n.pinned {
+            let (ready, total) = db::offline_counts(&self.db.lock(), n)?;
+            v["offline_ready"] = json!(ready == total);
+            v["offline_files"] = json!(ready);
+            v["offline_total"] = json!(total);
+        }
         v["cached"] = json!(if self.dirty(&n.id).exists() {
             n.size
         } else {
@@ -303,8 +309,12 @@ impl Engine {
             "transfer.issues" => self.transfer_issues(args),
             "transfer.seen" => self.seen_issues(args),
             "pin.enqueue" | "transfer.attach" => self.attach_batch(method, args),
+            "transfer.begin" | "transfer.finish" => self.copy_operation(method, args),
             "transfer.retryItems" => self.retry_items(args),
-            "transfer.result" => self.transfer_result(string(args, "operation")?),
+            "transfer.result" => {
+                ensure!(args["pool"] == self.config().pool, "pool changed");
+                self.transfer_result(string(args, "operation")?)
+            }
             "mount.start" | "mount.stop" | "mount.remount" | "settings.preview"
             | "settings.apply" => self.mount_control(method, args),
             "doctor" => self.doctor(),
@@ -333,10 +343,10 @@ impl Engine {
                 Ok(ok)
             }
             "pool.online" => {
-                self.online.store(
-                    args["online"].as_bool().context("online must be boolean")?,
-                    Ordering::Relaxed,
-                );
+                let online = args["online"].as_bool().context("online must be boolean")?;
+                if self.online.swap(online, Ordering::Relaxed) != online {
+                    self.traffic.reset_rates(false, [true, true]);
+                }
                 self.traffic.wake();
                 self.pin_wake.notify_all();
                 self.events

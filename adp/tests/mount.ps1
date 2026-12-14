@@ -40,6 +40,51 @@ function Stop-PoolTest {
 function Wait-PoolClean {
     Wait-PoolCondition { (Invoke-Pool status).pending -eq 0 } 'cloud queue'
 }
+function Test-TransferCenter([string]$Dir, [string]$Cold) {
+    $s=Invoke-Pool status
+    Assert-Pool ($s.demo -and $s.capabilities.transfer_center -eq 1) 'Expected isolated transfer lab'
+    $pause=@{pool=$s.pool;revision=$s.transfer_policy.revision;paused=$true}
+    $reply=Invoke-Pool call transfer.control ($pause | ConvertTo-Json -Compress)
+    $limits=@{pool=$s.pool;revision=$reply.policy.revision;transfer=@{up_bps=65536;down_bps=65536}}
+    $null=Invoke-Pool call settings.apply ($limits | ConvertTo-Json -Compress)
+    $copy=@{pool=$s.pool;pid=$PID;operation='copy-120';root=$Dir}
+    $null=Invoke-Pool call transfer.begin ($copy | ConvertTo-Json -Compress)
+    $outside=Join-Path $Dir 'unrelated.txt'
+    $other=Start-Job -ScriptBlock {param($p) [IO.File]::WriteAllText($p,'other writer')} -ArgumentList $outside
+    try {
+        $paths=foreach ($i in 1..120) {
+            $path=Join-Path $Dir "part ($i).txt"
+            [IO.File]::WriteAllText($path,"part $i")
+            $path
+        }
+        $null=Receive-Job -Job $other -Wait -ErrorAction Stop
+    } finally {Remove-Job -Job $other -Force}
+    $attach=@{pool=$s.pool;operation='attach-1';batch=$copy.operation;paths=($paths+@($outside,$Cold))}
+    $reply=Invoke-Pool call transfer.attach ($attach | ConvertTo-Json -Compress)
+    Assert-Pool ($reply.accepted -eq 120 -and $reply.skipped -eq 2) "Other writer or previous file joined copy: $($reply|ConvertTo-Json -Compress)"
+    $null=Invoke-Pool call transfer.finish ($copy | ConvertTo-Json -Compress)
+    $grouped=Invoke-Pool call transfer.page '{"view":"grouped"}'
+    Assert-Pool ($grouped.total -eq 2 -and ($grouped.items | Where-Object group).total -eq 120) 'Wrong group membership'
+    $flat=Invoke-Pool call transfer.page '{"view":"flat"}'
+    Assert-Pool ($flat.total -eq 121 -and $flat.items.Count -eq 100) 'Incomplete transfer list'
+    $null=Invoke-Pool release $Cold
+    $request=@{pool=$s.pool;operation='offline-while-paused';paths=@($Cold)}
+    $null=Invoke-Pool call pin.enqueue ($request | ConvertTo-Json -Compress)
+    Wait-PoolCondition {(Invoke-Pool info $Cold).cached -eq (Get-Item -LiteralPath $Cold).Length} 'manual pin bypassing 64 KiB/s'
+    Assert-Pool ((Invoke-Pool status).pending -eq 121 -and [IO.File]::ReadAllText($outside) -ceq 'other writer') 'Background pause affected local writes'
+    Stop-PoolTest
+    $s=Invoke-Pool mount
+    Assert-Pool ($s.transfer_policy.paused -and $s.transfer_policy.up_bps -eq 65536 -and $s.pending -eq 121) 'Policy or pending writes lost on restart'
+    $limits.revision=$s.transfer_policy.revision
+    $limits.transfer=@{up_bps=0;down_bps=0}
+    $reply=Invoke-Pool call settings.apply ($limits | ConvertTo-Json -Compress)
+    $pause.revision=$reply.policy.revision
+    $pause.paused=$false
+    $null=Invoke-Pool call transfer.control ($pause | ConvertTo-Json -Compress)
+    Wait-PoolClean
+    Assert-Pool ([IO.File]::ReadAllText($paths[-1]) -ceq 'part 120') 'Restart lost a file'
+    Write-Host 'PASS 120 real WinFsp destinations, separate external writer, full-speed pin, hot limits, persistent pause and replay'
+}
 function Test-Office([string]$Dir) {
     $word = New-Object -ComObject Word.Application
     $word.Visible=$false
@@ -198,6 +243,7 @@ try {
     $null=Invoke-Pool trash restore $deleted.id
     Wait-PoolClean
     Assert-Pool ([IO.File]::Exists($big)) 'trash restore failed'
+    Test-TransferCenter $dir $big
     if ($Office) {Test-Office $dir}
     Wait-PoolClean
     $latencies=@(foreach ($i in 1..25) {

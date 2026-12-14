@@ -1,6 +1,8 @@
 //! Read models for the native transfer center. Existing upload checkpoints
 //! and versioned cache blocks are the only sources of confirmed bytes.
 mod batches;
+mod copies;
+pub(crate) use copies::Copies;
 mod issues;
 use crate::{db, engine::Engine, traffic::Lane};
 use anyhow::Result;
@@ -237,14 +239,26 @@ impl Engine {
         items.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         let grouped = arg(args, "view") == "grouped" && arg(args, "batch").is_empty();
         let q = arg(args, "query").trim().replace('\\', "/").to_lowercase();
+        // Keep completed siblings as context only while their batch is open.
+        // The UI must not depend on the timing of the housekeeping worker.
+        let mut batches = HashMap::<&str, (usize, bool)>::new();
+        for t in items.iter().filter(|t| !t.batch.is_empty()) {
+            let (size, pending) = batches.entry(&t.batch).or_default();
+            *size += 1;
+            *pending |= t.state != "done";
+        }
         let mut groups = HashMap::<&str, Group>::new();
         let mut rows = Vec::new();
         let mut matches = 0;
         for (i, t) in items.iter().enumerate() {
+            let batch = batches.get(t.batch.as_str());
+            if batch.is_some_and(|(_, pending)| !*pending) {
+                continue;
+            }
             let flow = rates.active(t);
             let selected = t.matches(args, &q, flow.is_some());
             matches += selected as usize;
-            if !grouped || t.batch.is_empty() {
+            if !grouped || batch.is_none_or(|(size, _)| *size < 2) {
                 if selected {
                     rows.push((t.key.as_str(), i, false));
                 }

@@ -101,6 +101,27 @@ struct Record {
     generation: u64,
     start: u64,
 }
+impl Record {
+    fn restart_estimate(&mut self, tick: u64) {
+        self.bytes.samples.clear();
+        self.start = tick;
+    }
+    fn estimate(&self, t: u64) -> u64 {
+        let span = t.saturating_sub(self.start) + 1;
+        if span < 12 || self.bytes.samples.len() < 3 {
+            return 0;
+        }
+        let direction = self.writing as usize;
+        let recent = self.bytes.rate(t, 12)[direction];
+        let average = self.bytes.rate(t, span.min(40))[direction];
+        // An interrupted flow or a step change needs fresh samples. Never
+        // extrapolate the pre-interruption speed into a new estimate.
+        if recent == 0 || recent > average.saturating_mul(2) || average > recent.saturating_mul(2) {
+            return 0;
+        }
+        average
+    }
+}
 #[derive(Default)]
 struct Stats {
     files: HashMap<(Lane, String), Record>,
@@ -182,6 +203,26 @@ impl Monitor {
     pub fn wake(&self) {
         self.changed.notify_all();
     }
+    pub(crate) fn reset_rates(&self, background_only: bool, directions: [bool; 2]) {
+        let t = self.tick();
+        let mut stats = self.stats.lock();
+        for ((lane, _), r) in &mut stats.files {
+            if (!background_only || *lane == Lane::Background) && directions[r.writing as usize] {
+                r.restart_estimate(t);
+            }
+        }
+        for (index, window) in stats.totals.iter_mut().enumerate() {
+            if !background_only || index == Lane::Background as usize {
+                for (_, rates) in &mut window.samples {
+                    for i in 0..2 {
+                        if directions[i] {
+                            rates[i] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
     fn tick(&self) -> u64 {
         (self.start.elapsed().as_millis() / 250) as u64
     }
@@ -222,7 +263,11 @@ impl Monitor {
                 *r = Record::default();
             }
             if r.open == 0 {
-                r.start = t;
+                if lane != Lane::Foreground {
+                    r.restart_estimate(t);
+                } else {
+                    r.start = t;
+                }
             }
             r.last = t;
             r.open += 1;
@@ -263,22 +308,7 @@ impl Monitor {
             })
             .map(|((_, id), r)| {
                 let mut data = r.bytes.json(t);
-                let [down, up] = r.bytes.rate(t, 40.min(t.saturating_sub(r.start) + 1));
-                data["avg_bps"] = json!(if t.saturating_sub(r.start) >= 12
-                    && r.bytes.rate(t, 12) != [0, 0]
-                    && r.bytes
-                        .samples
-                        .iter()
-                        .rev()
-                        .take_while(|s| s.0 >= r.start)
-                        .take(3)
-                        .count()
-                        == 3
-                {
-                    if r.writing { up } else { down }
-                } else {
-                    0
-                });
+                data["avg_bps"] = json!(r.estimate(t));
                 data["write"] = json!(r.writing);
                 data["age_ms"] = json!(t.saturating_sub(r.last) * 250);
                 data["generation"] = json!(r.generation);
@@ -546,11 +576,62 @@ impl Engine {
                         guard.budgets[i] = Budget::default();
                     }
                 }
+                let pause_changed = guard.policy.paused != next.paused;
+                let reset = [
+                    pause_changed || guard.policy.down_bps != next.down_bps,
+                    pause_changed || guard.policy.up_bps != next.up_bps,
+                ];
                 guard.policy = next;
+                drop(guard);
+                self.traffic.reset_rates(true, reset);
                 self.traffic.wake();
                 self.events.publish("transfer.policy", json!(next));
             }
         }
         Ok(json!({"policy":next,"remount":false}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stable_eta_then_speed_change_gap_and_recovery() {
+        for up in [false, true] {
+            let mut flow = Record {
+                writing: up,
+                ..Default::default()
+            };
+            for t in 0..40 {
+                flow.bytes.add(t, up, 25000);
+                if t < 11 {
+                    assert_eq!(flow.estimate(t), 0);
+                }
+            }
+            // 5 MB remaining at 100 kB/s. Repeat over 30 sliding windows.
+            for t in 40..70 {
+                flow.bytes.add(t, up, 25000);
+                let seconds = 5_000_000.0 / flow.estimate(t) as f64;
+                assert!((seconds / 50. - 1.).abs() <= 0.15);
+            }
+            for t in 70..82 {
+                flow.bytes.add(t, up, 2500);
+            }
+            assert_eq!(flow.estimate(81), 0);
+            for t in 82..110 {
+                flow.bytes.add(t, up, 2500);
+            }
+            assert_eq!(flow.estimate(109), 10_000);
+            assert_eq!(flow.estimate(121), 0);
+            let bytes = flow.bytes.total;
+            flow.restart_estimate(122);
+            assert_eq!(flow.bytes.total, bytes);
+            for t in 122..133 {
+                flow.bytes.add(t, up, 1000);
+            }
+            assert_eq!(flow.estimate(132), 0);
+            flow.bytes.add(133, up, 1000);
+            assert_eq!(flow.estimate(133), 4000);
+        }
     }
 }

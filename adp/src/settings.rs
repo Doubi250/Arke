@@ -91,6 +91,13 @@ impl Engine {
         }
         match method {
             "settings.apply" | "settings.preview" => {
+                ensure!(
+                    !self
+                        .validation
+                        .as_ref()
+                        .is_some_and(|t| t.test_letter.is_some()),
+                    "mount settings are locked during installed-service acceptance"
+                );
                 let mut value = serde_json::to_value(&*old)?;
                 let patch = args["patch"]
                     .as_object()

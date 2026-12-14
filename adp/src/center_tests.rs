@@ -170,6 +170,10 @@ fn grouped_120_retries_only_failed_members_and_keeps_external_separate() -> Resu
         }
         tx.commit()?;
     }
+    assert_eq!(
+        call(&p, "transfer.page", json!({"view":"grouped"}))?["total"],
+        2
+    );
     p.prune_batches()?;
     let rows = call(&p, "transfer.page", json!({"view":"grouped"}))?;
     assert_eq!(rows["total"], 2);
@@ -238,6 +242,14 @@ fn manual_pin_survives_pause_disconnect_restart_failed_item_and_cancel() -> Resu
         json!({"operation":"photos","paths":["/Photos",&a.path]}),
     )?;
     assert_eq!(ack["accepted"], 2);
+    let folder = p.info(&p.get(&parent.id)?)?;
+    assert_eq!(folder["offline_ready"], false);
+    assert_eq!(folder["offline_files"], 0);
+    assert_eq!(folder["offline_total"], 2);
+    assert!(
+        p.search("offline:", 100, &AtomicBool::new(false))?
+            .is_empty()
+    );
     assert!(!p.pin_next()?);
     assert_eq!(p.transfer_summary()?["pins"], 2);
     let cfg = (*p.config()).clone();
@@ -258,10 +270,16 @@ fn manual_pin_survives_pause_disconnect_restart_failed_item_and_cancel() -> Resu
         json!({"operation":"photos-retry","batch":"photos"}),
     )?;
     assert!(p.pin_next()?);
+    assert_eq!(
+        call(&p, "transfer.page", json!({"view":"grouped"}))?["total"],
+        0
+    );
     p.prune_batches()?;
     let summary = p.transfer_summary()?;
     assert_eq!(summary["pending"], 0);
     assert_eq!(summary["manual"]["down_bytes"], 11);
+    assert_eq!(p.info(&p.get(&parent.id)?)?["offline_ready"], true);
+    assert_eq!(p.search("offline:", 100, &AtomicBool::new(false))?.len(), 3);
     assert_eq!(p.cache_bytes(&a)?, a.size);
     assert_eq!(p.cache_bytes(&b)?, b.size);
     p.release(&parent.id)?;
@@ -273,6 +291,65 @@ fn manual_pin_survives_pause_disconnect_restart_failed_item_and_cancel() -> Resu
     p.pin(&parent.id, false)?;
     assert!(!p.pin_next()?);
     assert_eq!(p.transfer_summary()?["pending"], 0);
+    Ok(())
+}
+
+#[test]
+fn explicit_import_tracks_one_task_without_a_redundant_group() -> Result<()> {
+    let (tmp, _d, p) = lab(2)?;
+    let path = tmp.path().join("source.txt");
+    std::fs::write(&path, b"import from disk")?;
+    let n = p.import(&path, "/file.txt")?;
+    let row = call(&p, "transfer.page", json!({"view":"grouped"}))?;
+    assert_eq!(row["total"], 1);
+    let item = &row["items"][0];
+    assert_eq!(item["id"], n.id);
+    assert!(item["batch"].as_str().is_some_and(|b| !b.is_empty()));
+    p.process(&n.id)?;
+    assert_eq!(call(&p, "transfer.page", json!({}))?["total"], 0);
+    Ok(())
+}
+
+#[test]
+fn lost_pin_block_reopens_only_missing_bytes_and_does_not_advertise_ready() -> Result<()> {
+    let (dir, d, p) = members(2)?;
+    let n = put(&p, "/recover.bin", b"cached")?;
+    p.pin(&n.id, true)?;
+    let cfg = (*p.config()).clone();
+    let block = p.cache_file(&p.get(&n.id)?, 0);
+    drop(p);
+    fs::remove_file(block)?;
+    let p = Engine::open(dir.path(), cfg, d)?;
+    let n = p.get(&n.id)?;
+    assert_eq!(p.info(&n)?["offline_ready"], false);
+    assert_eq!(p.transfer_summary()?["refill"], 1);
+    p.refresh_pins(&n.account)?;
+    assert_eq!(p.info(&n)?["offline_ready"], true);
+    Ok(())
+}
+
+#[test]
+fn copy_registration_rejects_unrelated_overwritten_and_late_destinations() -> Result<()> {
+    let (_dir, _d, p) = members(2)?;
+    let begin = json!({"operation":"shell","pid":123,"root":"/"});
+    call(&p, "transfer.begin", begin.clone())?;
+    let mut paths = vec![];
+    for (i, pid) in [(0, 123), (1, 123), (2, 400)] {
+        let n = p.create(&format!("/report ({i}).txt"), false)?;
+        p.close_writer(&n.id, Some(pid))?;
+        if i == 1 {
+            p.write(&n.id, 0, b"new data", false, false)?;
+        }
+        paths.push(n.path);
+    }
+    let mut request = json!({"batch":"shell","operation":"shell-1","paths":paths});
+    let reply = call(&p, "transfer.attach", request.clone())?;
+    assert_eq!(reply["accepted"], 1);
+    assert_eq!(reply["skipped"], 2);
+    call(&p, "transfer.finish", begin)?;
+    assert_eq!(call(&p, "transfer.attach", request.clone())?, reply);
+    request["operation"] = json!("shell-2");
+    assert!(call(&p, "transfer.attach", request).is_err());
     Ok(())
 }
 
@@ -396,6 +473,86 @@ fn queue_10000_benchmark() -> Result<()> {
 
 // Independent TCP endpoints count actual payload. Commands and receipts are
 // deliberately not part of either counter. All streams use the real limiter.
+#[test]
+#[ignore = "30 paired TCP transfers for each exempt lane"]
+fn loopback_exempt_traffic() -> Result<()> {
+    use crate::traffic::{self, Lane};
+    use std::{
+        io::Read,
+        net::{TcpListener, TcpStream},
+    };
+    // The peer's clock, independent of the pool, supplies a 32 MiB/s link.
+    fn receive(p: &Engine, lane: Lane) -> Result<f64> {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(server.local_addr()?)?;
+        let (mut peer, _) = server.accept()?;
+        let n = Node::new("/cold", false);
+        let data = [9u8; 65536];
+        let sending = thread::spawn(move || -> Result<()> {
+            let mut start = [0];
+            peer.read_exact(&mut start)?;
+            let now = Instant::now();
+            for i in 1..=64 {
+                thread::sleep(Duration::from_micros(1953 * i).saturating_sub(now.elapsed()));
+                peer.write_all(&data)?;
+            }
+            Ok(())
+        });
+        let before = p.traffic.summary()[lane.name()]["down_bytes"]
+            .as_u64()
+            .unwrap();
+        let began = Instant::now();
+        let result = p.traffic.run(lane, &n, || {
+            client.write_all(&[1])?;
+            let mut reader = traffic::measured(&mut client, false);
+            traffic::ranges(0, 4 * 1024 * 1024, |_, len| {
+                let mut buf = vec![0; len as usize];
+                reader.read_exact(&mut buf)?;
+                Ok(buf)
+            })
+        })?;
+        let seconds = began.elapsed().as_secs_f64();
+        sending.join().unwrap()?;
+        assert!(result.iter().all(|&v| v == 9));
+        assert_eq!(
+            p.traffic.summary()[lane.name()]["down_bytes"],
+            before + result.len() as u64
+        );
+        Ok(seconds)
+    }
+    let (_dir, _provider, p) = lab(4)?;
+    for lane in [Lane::Foreground, Lane::Manual] {
+        let mut ratios = Vec::new();
+        for i in 0..=30 {
+            let mut seconds = [0.; 2];
+            for limited in [i % 2 == 0, i % 2 != 0] {
+                let rate = if limited { 65536 } else { 0 };
+                limit(&p, rate, rate)?;
+                pause(&p, limited)?;
+                seconds[limited as usize] = receive(&p, lane)?;
+            }
+            if i > 0 {
+                ratios.push(seconds[0] / seconds[1]);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        let median = (ratios[14] + ratios[15]) / 2.;
+        println!(
+            "{} paired throughput, n=30, median {:.2}%, min {:.2}%, max {:.2}%",
+            lane.name(),
+            median * 100.,
+            ratios[0] * 100.,
+            ratios[29] * 100.
+        );
+        ensure!(
+            median >= 0.9,
+            "exempt transfer affected by background policy"
+        );
+    }
+    assert_eq!(p.traffic.summary()["background"]["down_bytes"], 0);
+    Ok(())
+}
+
 #[test]
 #[ignore = "four simultaneous 60-second TCP bandwidth measurements"]
 fn loopback_rate_accuracy() -> Result<()> {
