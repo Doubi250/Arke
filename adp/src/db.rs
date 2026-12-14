@@ -159,6 +159,17 @@ pub fn open(file: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS evacuate(account TEXT,source TEXT, target TEXT, completed INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(account,source));
         CREATE INDEX IF NOT EXISTS by_mirror ON nodes(account,remote) WHERE deleted=0 AND key GLOB '/@accounts/*';
+        CREATE TABLE IF NOT EXISTS app_roots(id TEXT PRIMARY KEY,owner TEXT NOT NULL,mode TEXT NOT NULL,
+            node TEXT NOT NULL UNIQUE,local_key TEXT NOT NULL UNIQUE,revision INTEGER NOT NULL,
+            paused INTEGER NOT NULL,summary TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS app_jobs(node TEXT PRIMARY KEY,binding TEXT NOT NULL,op TEXT NOT NULL,generation INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS app_job_binding ON app_jobs(binding);
+        CREATE TRIGGER IF NOT EXISTS app_job_complete AFTER UPDATE ON nodes WHEN NEW.state IN ('clean','removed','trashed','replaced') BEGIN
+           DELETE FROM app_jobs WHERE node=NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS app_job_detach AFTER DELETE ON app_roots BEGIN
+           DELETE FROM app_jobs WHERE binding=OLD.id;
+        END;
         PRAGMA user_version=3;
         COMMIT;
     "#)?;
@@ -206,6 +217,17 @@ pub fn account(c: &Connection, alias: &str) -> Result<Account> {
         .into_iter()
         .find(|a| a.alias.eq_ignore_ascii_case(alias))
         .context("account not registered")
+}
+/// Bulk imports, legacy clients and filesystem calls share this boundary.
+/// Only the version broker may add new members under an active archive.
+pub(crate) fn ordinary(c: &Connection, path: &str) -> Result<()> {
+    let mut q=c.prepare_cached("SELECT EXISTS(SELECT 1 FROM app_roots r JOIN nodes n ON n.id=r.node
+        WHERE r.mode='hana' AND n.deleted=0 AND (?1=n.key OR substr(?1,1,length(n.key)+1)=n.key||'/'))")?;
+    ensure!(
+        !q.query_row([lower(path)], |r| r.get::<_, bool>(0))?,
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+    );
+    Ok(())
 }
 /// A paused or read-only owner remains protected while cached data is offline.
 pub fn writable(c: &Connection, n: &Node) -> Result<()> {

@@ -45,6 +45,13 @@ struct Snapshot {
     sha256: String,
 }
 #[derive(Serialize, Deserialize)]
+struct Application {
+    id: String,
+    mode: String,
+    cloud: String,
+    revision: i64,
+}
+#[derive(Serialize, Deserialize)]
 struct Topology {
     format: u32,
     pool: String,
@@ -57,6 +64,8 @@ struct Topology {
     directories: Vec<Directory>,
     snapshots: Vec<Snapshot>,
     managed_files: i64,
+    #[serde(default)]
+    applications: Vec<Application>,
 }
 fn managed(c: &Connection) -> Result<i64> {
     Ok(c.query_row(
@@ -183,6 +192,9 @@ impl Engine {
         let snapshots=c.prepare("SELECT snapshots.id,node,created,sha256 FROM snapshots JOIN nodes ON node=nodes.id WHERE deleted=0 AND state='clean'")?
              .query_map([],|row|Ok(Snapshot{id:row.get(0)?, node:row.get(1)?,created:row.get(2)?,sha256:row.get(3)?}))?
              .collect::<rusqlite::Result<_>>()?;
+        let applications=c.prepare("SELECT r.id,r.mode,json_extract(n.data,'$.path'),r.revision FROM app_roots r JOIN nodes n ON n.id=r.node WHERE n.deleted=0")?
+            .query_map([],|r|Ok(Application{id:r.get(0)?,mode:r.get(1)?,cloud:r.get(2)?,revision:r.get(3)?}))?
+            .collect::<rusqlite::Result<_>>()?;
         let m = Topology {
             format: 1,
             pool: self.config().pool.clone(),
@@ -195,6 +207,7 @@ impl Engine {
             directories,
             snapshots,
             managed_files: managed(&c)?,
+            applications,
         };
         drop(c);
         let mut temp = tempfile::NamedTempFile::new_in(to.parent().context("missing parent")?)?;
@@ -267,7 +280,8 @@ impl Engine {
         tx.commit()?;
         Ok(
             json!({"applied":apply,"directories":matched,"skipped":skipped,"snapshots":snapshots,
-            "expected_snapshots":map.snapshots.len(),"files":files,"expected_files":map.managed_files}),
+            "expected_snapshots":map.snapshots.len(),"files":files,"expected_files":map.managed_files,
+            "choose_local_folders":map.applications}),
         )
     }
 }

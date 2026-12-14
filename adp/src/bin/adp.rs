@@ -516,7 +516,14 @@ fn run(cmd: Cmd) -> Result<Value> {
             }
         },
         Cmd::RebuildIndex => simple("pool.rebuild"),
-        Cmd::BackupIndex => simple("index.backup"),
+        Cmd::BackupIndex => {
+            let mut result = simple("index.backup")?;
+            if adp::bindings::has_journal(&home)? {
+                result["application_backup"] =
+                    adp::bindings::command(&home, "binding.backup", &json!({}))?;
+            }
+            Ok(result)
+        }
         Cmd::Client {
             action: Client::Import { file },
         } => {
@@ -691,6 +698,22 @@ fn run(cmd: Cmd) -> Result<Value> {
             ),
             Snapshot::List => simple("snapshot.list"),
         },
+        Cmd::Call { method, params } if method.starts_with("binding.") => {
+            let mut value: Value = if params == "-" {
+                serde_json::from_reader(std::io::stdin().lock())?
+            } else {
+                serde_json::from_str(&params)?
+            };
+            ensure!(
+                params == "-" || value.get("passphrase").is_none(),
+                "send recovery credentials only using stdin"
+            );
+            let result = adp::bindings::command(&home, &method, &value);
+            if let Some(Value::String(secret)) = value.get_mut("passphrase") {
+                zeroize::Zeroize::zeroize(secret);
+            }
+            result
+        }
         Cmd::Call { method, params } => rpc(&method, serde_json::from_str(&params)?),
     }
 }

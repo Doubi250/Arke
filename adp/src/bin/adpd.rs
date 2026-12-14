@@ -186,6 +186,9 @@ fn run(home: std::path::PathBuf, headless: bool, service: bool) -> Result<()> {
         ctrlc::set_handler(move || signal.stop.store(true, Ordering::Relaxed))?;
     }
     pool.attach(!headless && (!service || (pool.config().auto_mount && pool.online())))?;
+    let _applications = (!service)
+        .then(|| adp::bindings::watch(&home))
+        .transpose()?;
     let mut jobs = vec![];
     for _ in 0..3 {
         let p = pool.clone();

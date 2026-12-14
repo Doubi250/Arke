@@ -123,6 +123,7 @@ impl Engine {
         for k in ["dirty", "clean", "staging", "thumbnails", "recovery"] {
             fs::create_dir_all(cfg.cache.join(k))?;
         }
+        fs::create_dir_all(home.join("bridge"))?;
         let c = db::open(&home.join("metadata/pool.db"))?;
         crate::directory::watch(&c)?;
         let online = Arc::new(AtomicBool::new(!home.join("handoff.pending").exists()));
@@ -318,6 +319,16 @@ impl Engine {
         import: Option<(&Path, u64, &str)>,
         staged: Option<tempfile::NamedTempFile>,
     ) -> Result<Node> {
+        self.create_input(input, dir, import, staged, None)
+    }
+    pub(crate) fn create_input(
+        &self,
+        input: &str,
+        dir: bool,
+        import: Option<(&Path, u64, &str)>,
+        staged: Option<tempfile::NamedTempFile>,
+        archive: Option<&str>,
+    ) -> Result<Node> {
         let path = self.config().path(input)?;
         self.permit_write(&path)?;
         ensure!(
@@ -331,13 +342,21 @@ impl Engine {
             io(ErrorKind::AlreadyExists)
         );
         let par = db::resolve(&tx, parent(&path))?;
+        if let Some(id) = archive {
+            ensure!(par.id == id, "archive root changed before delivery");
+        } else {
+            db::ordinary(&tx, &path)?;
+        }
         ensure!(par.dir, io(ErrorKind::NotADirectory));
         ensure!(!par.readonly, io(ErrorKind::PermissionDenied));
         let mut n = Node::new(&child(&par.path, leaf(&path)), dir);
         let accounts = db::accounts(&tx)?;
         let policy = &self.config().placement;
         let preferred = crate::accounts::preference(&tx, &par, policy)?;
-        let estimate = import.map_or(0, |(_, size, _)| size);
+        let estimate = match staged.as_ref() {
+            Some(file) => file.as_file().metadata()?.len(),
+            None => import.map_or(0, |(_, size, _)| size),
+        };
         n.account = choose_by(&accounts, &preferred, estimate, policy)
             .or_else(|e| {
                 // Offline staging is allowed while awaiting a fresh quota. Final
@@ -392,6 +411,7 @@ impl Engine {
         let c = self.db.lock();
         let n = db::node(&c, id)?;
         self.permit_write(&n.path)?;
+        db::ordinary(&c, &n.path)?;
         db::writable(&c, &n)?;
         ensure!(
             !n.dir || db::list(&c, &n.path)?.is_empty(),
@@ -404,12 +424,16 @@ impl Engine {
         Ok(())
     }
     pub fn delete(&self, id: &str) -> Result<()> {
+        self.delete_if_current(id, None)
+    }
+    pub(crate) fn delete_if_current(&self, id: &str, expected: Option<&Node>) -> Result<()> {
         let _guard = self.writes[bucket(id)].lock();
         self.commit_staged(id)?;
         self.confirm_delete(id)?;
         let c = self.db.lock();
         let tx = c.unchecked_transaction()?;
         let mut n = db::node(&tx, id)?;
+        Self::check_expected(&n, expected)?;
         ensure!(
             !n.dir || db::list(&tx, &n.path)?.is_empty(),
             std::io::Error::from_raw_os_error(145)
@@ -427,7 +451,31 @@ impl Engine {
         self.notify(&n.path);
         Ok(())
     }
+    fn check_expected(n: &Node, expected: Option<&Node>) -> Result<()> {
+        if let Some(old) = expected {
+            ensure!(
+                n.generation == old.generation
+                    && n.version == old.version
+                    && n.path == old.path
+                    && n.remote == old.remote
+                    && n.account == old.account
+                    && n.state == "clean"
+                    && !n.deleted,
+                "cloud target changed"
+            );
+        }
+        Ok(())
+    }
     pub fn rename(&self, id: &str, input: &str, replace: bool) -> Result<Node> {
+        self.rename_if_current(id, input, replace, None)
+    }
+    pub(crate) fn rename_if_current(
+        &self,
+        id: &str,
+        input: &str,
+        replace: bool,
+        expected: Option<&Node>,
+    ) -> Result<Node> {
         let _guard = self.writes[bucket(id)].lock();
         self.commit_staged(id)?;
         let path = self.config().path(input)?;
@@ -439,7 +487,10 @@ impl Engine {
         let c = self.db.lock();
         let tx = c.unchecked_transaction()?;
         let mut n = db::node(&tx, id)?;
+        Self::check_expected(&n, expected)?;
         self.permit_write(&n.path)?;
+        db::ordinary(&tx, &n.path)?;
+        db::ordinary(&tx, &path)?;
         db::writable(&tx, &n)?;
         let par = db::resolve(&tx, parent(&path))?;
         ensure!(par.dir && !par.readonly, io(ErrorKind::PermissionDenied));
@@ -512,6 +563,7 @@ impl Engine {
         let c = self.db.lock();
         let mut n = db::node(&c, id)?;
         self.permit_write(&n.path)?;
+        db::ordinary(&c, &n.path)?;
         db::writable(&c, &n)?;
         // Overwrite truncates before applying attributes. WinFsp uses this
         // returned EOF to decide whether the next cached write needs to extend.
@@ -587,7 +639,11 @@ impl Engine {
     fn stage(&self, n: &Node, truncate: bool) -> Result<File> {
         ensure!(!n.dir, io(ErrorKind::IsADirectory));
         self.permit_write(&n.path)?;
-        db::writable(&self.db.lock(), n)?;
+        {
+            let c = self.db.lock();
+            db::ordinary(&c, &n.path)?;
+            db::writable(&c, n)?;
+        }
         let path = self.dirty(&n.id);
         if !path.exists() || matches!(n.state.as_str(), "clean" | "rename") {
             let mut temp = tempfile::NamedTempFile::new_in(self.config().cache.join("dirty"))?;

@@ -2,6 +2,7 @@
 mod accounts;
 pub mod api;
 pub mod auth;
+pub mod bindings;
 mod bridge;
 pub mod cache;
 pub mod cache_move;
@@ -24,6 +25,8 @@ mod metrics;
 pub mod migration;
 pub mod model;
 mod mutation;
+#[cfg_attr(not(test), allow(dead_code))] // Reserved provider contract, not a shipped integration.
+mod protection;
 pub mod provider;
 pub mod recovery;
 pub mod search;

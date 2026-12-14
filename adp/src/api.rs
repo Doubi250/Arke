@@ -74,7 +74,7 @@ impl Engine {
             json!({"volume":format!("{}:\\",self.config().letter),"pool":self.config().pool,"demo":self.config().demo,"online":self.online(),
             "mounted":self.mounted(),"mount_error":self.mount_error(),"service":self.service,"settings": &*self.config(),
             "arke_search":true,
-            "capabilities":{"transfer_center":1,"transfer_events":1},"transfer_policy":self.traffic.policy(),
+            "capabilities":{"transfer_center":1,"transfer_events":1,"bindings_v1":1,"directory_mapping_v1":1,"version_sync_v1":1},"transfer_policy":self.traffic.policy(),
             "validation_root":self.validation.as_ref().map(|t| self.config().windows_path(&t.root)),
             "owner":self.owner,"evacuate":evacuation,"accounts":rows,"files":count,"pending":pending,"conflicts":conflicts,
             "capacity":accounts.iter().map(|a|a.capacity).sum::<u64>(),
@@ -249,7 +249,22 @@ impl Engine {
             .get("transfer")
             .is_none_or(|_| !matches!(method, "settings.apply" | "settings.preview")))
         .then(|| self.storage.read());
-        if self.service {
+        crate::protection::check_request(args)?;
+        if self.service && self.home.join("handoff.pending").exists() {
+            ensure!(
+                matches!(
+                    method,
+                    "pool.status" | "doctor" | "vault.begin" | "vault.receive"
+                ),
+                "finish service migration first"
+            );
+        }
+        if self.service
+            || matches!(
+                method,
+                "binding.put" | "binding.fetch" | "binding.verifyKit"
+            )
+        {
             self.bridge(method, args, |params| self.invoke(method, params, cancel))
         } else {
             self.invoke(method, args, cancel)
@@ -267,15 +282,7 @@ impl Engine {
         let alias = || string(args, "alias");
         let ok = json!({"ok":true});
         let limit = args["limit"].as_u64().unwrap_or(2000).clamp(1, 5000) as i64;
-        if self.service && self.home.join("handoff.pending").exists() {
-            ensure!(
-                matches!(
-                    method,
-                    "pool.status" | "doctor" | "vault.begin" | "vault.receive"
-                ),
-                "finish service migration first"
-            );
-        }
+
         if self.validation.is_some() {
             ensure!(
                 !matches!(
@@ -300,6 +307,7 @@ impl Engine {
             "vault.begin" | "vault.receive" => self.vault(method, args),
             "events.wait" => Ok(self.events.listen(args, cancel, &self.stop)),
             "pool.status" | "pool.usage" => self.summary(),
+            method if method.starts_with("binding.") => self.application(method, args),
             "settings.get" => Ok(serde_json::to_value(&*self.config())?),
             "settings.preview" | "settings.apply" if args.get("transfer").is_some() => {
                 self.change_policy(method, args)

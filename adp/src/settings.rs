@@ -89,6 +89,12 @@ impl Engine {
         if let Some(rev) = args.get("revision") {
             ensure!(*rev == old.revision, "settings changed; refresh and retry")
         }
+        let mapped = || -> Result<Vec<String>> {
+            let c = self.db.lock();
+            let mut q = c.prepare("SELECT id FROM app_roots WHERE mode='mapping' ORDER BY id")?;
+            Ok(q.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
         match method {
             "settings.apply" | "settings.preview" => {
                 ensure!(
@@ -129,11 +135,24 @@ impl Engine {
                         "drive letter already in use"
                     );
                 }
+                let mappings = if remount || next.mount_type != old.mount_type {
+                    mapped()?
+                } else {
+                    vec![]
+                };
                 if method == "settings.preview" {
                     return Ok(
-                        json!({"settings":next,"remount":remount,"open":self.handles.lock().len()}),
+                        json!({"settings":next,"remount":remount,"open":self.handles.lock().len(),"mappings":mappings}),
                     );
                 }
+                ensure!(
+                    mappings.is_empty() || next.mount_type == "disk",
+                    "restore mapped folders before switching to a network mount"
+                );
+                ensure!(
+                    mappings.is_empty() || args["mappings"] == json!(mappings),
+                    "mapped applications will be disconnected, review before remounting"
+                );
                 let bytes = toml::to_string_pretty(&next)?;
                 let _gate = remount.then(|| self.mount.admission.write());
                 if remount {
@@ -163,6 +182,11 @@ impl Engine {
             "mount.start" | "mount.stop" | "mount.remount" => {
                 let _gate = self.mount.admission.write();
                 if method != "mount.start" && host.is_some() {
+                    let ids = mapped()?;
+                    ensure!(
+                        ids.is_empty() || args["mappings"] == json!(ids),
+                        "mapped applications will be disconnected, review before unmounting"
+                    );
                     self.detach(&mut host)?
                 }
                 if method != "mount.stop"

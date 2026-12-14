@@ -119,6 +119,7 @@ impl Engine {
             AND json_extract(n.data,'$.mime') NOT LIKE 'application/vnd.google-apps.%'
             AND n.size>(SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=n.id AND version=json_extract(n.data,'$.version'))",[],|r|r.get(0))?;
         let conflicts = issues.iter().filter(|i| i.state == "conflict").count();
+        data["bindings"] = json!(crate::bindings::summaries(self, &c)?);
         data["epoch"] = json!(epoch);
         data["cursor"] = json!(cursor);
         data["pool"] = json!(self.config().pool);

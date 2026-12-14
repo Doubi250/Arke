@@ -87,6 +87,7 @@ fn watch_tasks(c: &rusqlite::Connection) -> Result<()> {
         ("uploads", "node"),
         ("blocks", "node"),
         ("transfer_members", "node"),
+        ("app_jobs", "node"),
     ] {
         for (action, source) in [("INSERT", "NEW"), ("DELETE", "OLD"), ("UPDATE", "NEW")] {
             c.execute_batch(&format!("CREATE TEMP TRIGGER IF NOT EXISTS watch_{table}_{action}
@@ -105,6 +106,7 @@ struct Task {
     generation: u64,
     kind: String,
     batch: String,
+    binding: String,
     title: String,
     state: String,
     message: String,
@@ -129,6 +131,7 @@ impl Task {
     fn matches(&self, args: &Value, q: &str, active: bool) -> bool {
         for (k, val) in [
             ("batch", &self.batch),
+            ("binding_id", &self.binding),
             ("account", &self.account),
             ("kind", &self.kind),
         ] {
@@ -255,22 +258,25 @@ impl Engine {
         };
         let mut sql=c.prepare_cached(&format!(r#"{start}
             SELECT n.id,json_extract(n.data,'$.path'),coalesce(u.account,n.account),json_extract(n.data,'$.generation'),
-             'upload',coalesce(m.batch,''),coalesce(m.title,''),n.state,json_extract(n.data,'$.message'),
-             n.dir,n.size,coalesce(u.done,0)
+             'upload',coalesce(m.batch,j.binding,''),coalesce(m.title,json_extract(folder.data,'$.path'),''),n.state,json_extract(n.data,'$.message'),
+             n.dir,n.size,coalesce(u.done,0),coalesce(j.binding,'')
             FROM {outstanding}
             LEFT JOIN uploads u ON u.node=n.id AND u.generation=json_extract(n.data,'$.generation')
             LEFT JOIN transfer_members m ON m.node=n.id AND m.kind='upload'
+            LEFT JOIN app_jobs j ON j.node=n.id AND j.generation=json_extract(n.data,'$.generation')
+            LEFT JOIN app_roots a ON a.id=j.binding
+            LEFT JOIN nodes folder ON folder.id=a.node
             WHERE n.state NOT IN ('clean','trashed','removed','replaced')
             UNION ALL
             SELECT n.id,json_extract(n.data,'$.path'),n.account,m.generation,m.kind,m.batch,m.title,m.state,m.error,
              n.dir,n.size,CASE WHEN m.state='done' THEN n.size ELSE
-               (SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=n.id AND version=m.version) END
+               (SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=n.id AND version=m.version) END,''
             FROM {members}
             WHERE (m.kind='pin' AND n.state='clean') OR (m.kind='upload' AND m.state='done' AND n.state='clean')
             UNION ALL
             SELECT n.id,json_extract(n.data,'$.path'),n.account,json_extract(n.data,'$.generation'),
              'refill','','','queued','',0,n.size,
-             (SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=n.id AND version=json_extract(n.data,'$.version')) cached
+             (SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=n.id AND version=json_extract(n.data,'$.version')) cached,''
             FROM {pins} WHERE n.pinned=1 AND n.dir=0 AND n.deleted=0 AND n.state='clean'
              AND NOT EXISTS(SELECT 1 FROM transfer_members WHERE node=n.id AND kind='pin')
              AND json_extract(n.data,'$.mime') NOT LIKE 'application/vnd.google-apps.%' AND n.size>cached
@@ -290,6 +296,7 @@ impl Engine {
                 path: r.get(1)?,
                 account: r.get(2)?,
                 batch: r.get(5)?,
+                binding: r.get(12)?,
                 title: r.get(6)?,
                 state: r.get(7)?,
                 message: r.get(8)?,
@@ -370,7 +377,7 @@ impl Engine {
                 } else {
                     eta(g.size, g.done, g.avg)
                 };
-                return json!({"key":key,"batch":key,"title":first.title,"kind":first.kind,"group":true,
+                return json!({"key":key,"batch":key,"binding_id":first.binding,"title":first.title,"kind":first.kind,"group":true,
                     "total":g.total,"matched":g.matched,"completed":g.completed,"failed":g.failed,"conflicts":g.conflicts,
                     "active":g.active>0,"size":g.size,"sent":g.done,"up_bps":g.up,"down_bps":g.down,
                     "eta":eta,"direction":first.direction(),"known":!g.unknown});
@@ -378,7 +385,7 @@ impl Engine {
             let flow = rates.active(t);
             let speed = flow.unwrap_or(&Value::Null);
             let known = t.direction() != "metadata";
-            json!({"key":key,"batch":t.batch,"id":t.id,"generation":t.generation,"kind":t.kind,
+            json!({"key":key,"batch":t.batch,"binding_id":t.binding,"id":t.id,"generation":t.generation,"kind":t.kind,
                 "path":config.windows_path(&t.path),"account":t.account,"state":t.state,"message":t.message,
                 "size":t.size,"sent":t.done.min(t.size),"active":flow.is_some(),"direction":t.direction(),"known":known,
                 "failed":t.failed(),"up_bps":speed["up_bps"],"down_bps":speed["down_bps"],

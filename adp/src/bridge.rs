@@ -16,7 +16,8 @@ fn argument(args: &Value, key: &str) -> Result<PathBuf> {
 }
 fn direction(method: &str) -> Option<bool> {
     match method {
-        "snapshot.create" | "pool.reconcile" | "file.import" => Some(true),
+        "snapshot.create" | "pool.reconcile" | "file.import" | "binding.put" => Some(true),
+        "binding.fetch" | "binding.verifyKit" => Some(false),
         "snapshot.restore" | "pool.export" | "snapshot.export" | "file.download"
         | "file.revision" | "file.export" => Some(false),
         _ => None,
@@ -105,6 +106,9 @@ impl Engine {
         let path = self.home.join("bridge").join(id.to_string());
         let mut params = args.clone();
         if !input {
+            if matches!(method, "binding.fetch" | "binding.verifyKit") {
+                return self.application_output(method, args, &path);
+            }
             if method == "snapshot.restore" {
                 let src =
                     self.verified_archive(args["id"].as_str().context("missing snapshot")?)?;
@@ -131,6 +135,7 @@ impl Engine {
         std::io::copy(&mut src, temp.as_file_mut())?;
         temp.as_file().sync_all()?;
         match method {
+            "binding.put" => self.application_input(args, temp),
             "snapshot.create" => {
                 let name = args["project"]
                     .as_str()
