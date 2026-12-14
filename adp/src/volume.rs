@@ -12,9 +12,63 @@ pub struct Volume {
     engine: Arc<Engine>,
     sd: Vec<u8>,
 }
+// WinFsp may retain cached file objects past Cleanup. Track them through
+// Close separately so they do not hold up ordinary uploads and unmounts.
+#[derive(Default)]
+pub(crate) struct CachedReaders {
+    open: parking_lot::Mutex<std::collections::HashMap<String, usize>>,
+    released: parking_lot::Condvar,
+}
+impl CachedReaders {
+    fn acquire(&self, engine: &Engine, n: &Node) -> anyhow::Result<bool> {
+        // Register before releasing the same DB lock that installs a binding.
+        let c = engine.db.lock();
+        let mut q = c.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM app_roots r JOIN nodes n ON n.id=r.node
+             WHERE r.mode IN ('sync','mapping') AND n.deleted=0
+             AND substr(?1,1,length(n.key)+1)=n.key||'/')",
+        )?;
+        if q.query_row([lower(&n.path)], |r| r.get::<_, bool>(0))? {
+            return Ok(false);
+        }
+        *self.open.lock().entry(n.id.clone()).or_default() += 1;
+        Ok(true)
+    }
+    fn release(&self, id: &str) {
+        let mut readers = self.open.lock();
+        let count = readers.get_mut(id).expect("cached file was opened");
+        *count -= 1;
+        if *count == 0 {
+            readers.remove(id);
+            self.released.notify_all();
+        }
+    }
+    // Only readers predating a binding can remain. Never wait while holding
+    // the DB or node write lock. An open file can retry on the next sync.
+    pub(crate) fn wait_released(&self, id: &str) -> anyhow::Result<()> {
+        let mut readers = self.open.lock();
+        self.released.wait_while_for(
+            &mut readers,
+            |open| open.contains_key(id),
+            std::time::Duration::from_secs(5),
+        );
+        anyhow::ensure!(!readers.contains_key(id), "changed or in use");
+        Ok(())
+    }
+}
+impl Drop for Volume {
+    fn drop(&mut self) {
+        // Dismount can discard outstanding Close callbacks.
+        let cache = &self.engine.mount.cached;
+        cache.open.lock().clear();
+        cache.released.notify_all();
+    }
+}
+
 pub struct Handle {
     id: String,
     writer: Option<u32>,
+    cached: bool,
     cleaned: std::sync::atomic::AtomicBool,
     dirs: DirBuffer,
     last_read: std::sync::atomic::AtomicU64,
@@ -83,25 +137,35 @@ impl Volume {
         Ok(info(n, ready))
     }
     fn handle(&self, n: &Node, opt: u32, access: u32, out: &mut OpenFileInfo) -> Result<Handle> {
-        // Writer handles already have a durable, file-backed staging area.
-        // Avoid the kernel's second dirty copy and its paging/EOF callbacks.
-        // Read-only opens still benefit from the Windows Cache Manager.
+        // Background delivery replaces a file without a WinFsp write handle.
+        // Windows can otherwise reuse the previous bytes or EOF on a reopen
+        // before the asynchronous change notification. Keep the kernel read
+        // cache for ordinary files and immutable archive objects.
+        *out.as_mut() = self.file_info(n)?;
         let mut writer = None;
-        if !n.dir && access & (2 | 4) != 0 {
+        let writing = access & (2 | 4) != 0;
+        let cached = !n.dir
+            && !writing
+            && self
+                .engine
+                .mount
+                .cached
+                .acquire(&self.engine, n)
+                .map_err(status)?;
+        if !n.dir && !cached {
             // SAFETY: only called from successful synchronous Open/Create
             // callbacks. The dispatcher owns this thread's Create.Opened union.
             unsafe {
                 self.with_operation_response(|r| r.Rsp.Create.Opened.set_DisableCache(1));
                 // WinFsp fsctl.h FSP_FSCTL_TRANSACT_REQ_TOKEN_PID. The
                 // Create union is valid only in synchronous Open/Create.
-                if self.engine.copies.active() {
+                if writing && self.engine.copies.active() {
                     writer = self
                         .with_operation_request(|r| (r.Req.Create.AccessToken >> 32) as u32)
                         .filter(|pid| self.engine.copies.tracking(*pid));
                 }
             }
         }
-        *out.as_mut() = self.file_info(n)?;
         let s: Vec<_> = n.path.replace('/', "\\").encode_utf16().collect();
         if s.len() * 2 <= out.normalized_name_size() as usize {
             out.set_normalized_name(&s, None);
@@ -110,6 +174,7 @@ impl Volume {
         Ok(Handle {
             id: n.id.clone(),
             writer,
+            cached,
             cleaned: false.into(),
             last_read: std::sync::atomic::AtomicU64::new(0),
             prefetched: std::sync::atomic::AtomicU64::new(0),
@@ -248,6 +313,9 @@ impl FileSystemContext for Volume {
     fn close(&self, h: Handle) {
         if !h.cleaned.load(std::sync::atomic::Ordering::Acquire) {
             self.cleanup(&h, None, 0);
+        }
+        if h.cached {
+            self.engine.mount.cached.release(&h.id);
         }
     }
     fn cleanup(&self, h: &Handle, _p: Option<&U16CStr>, flags: u32) {

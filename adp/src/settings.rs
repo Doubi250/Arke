@@ -21,6 +21,7 @@ pub struct Mount {
     host: Mutex<Option<FileSystemHost<volume::Volume>>>,
     pub(crate) admission: RwLock<()>,
     pub(crate) drained: parking_lot::Condvar,
+    pub(crate) cached: volume::CachedReaders,
     mounted: AtomicBool,
     error: Mutex<String>,
 }

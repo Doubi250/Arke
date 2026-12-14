@@ -381,6 +381,7 @@ impl Engine {
             )?
         } else {
             let old = self.checked_application_node(&path, args)?;
+            self.mount.cached.wait_released(&old.id)?;
             let _guard = self.writes[bucket(&old.id)].lock();
             let c = self.db.lock();
             let mut n = db::node(&c, &old.id)?;
