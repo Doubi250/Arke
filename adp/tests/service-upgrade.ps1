@@ -84,6 +84,18 @@ try {
     & "$bin\Install-Service.ps1" -Lab -Update
     $d=Invoke-TestPool doctor
     if ($d.integrity -ne 'ok' -or $d.missing_writes.Count -or [IO.File]::ReadAllText($sample) -cne 'v1 content') {throw 'Service update lost mount or storage'}
+    $savedHash=(Get-FileHash -LiteralPath "$state\config.toml").Hash
+    $letter=@('W','X','Y','Z' | Where-Object {$_ -ne $Drive -and !(Test-Path -LiteralPath ($_+':\'))})[0]
+    if (!$letter) {throw 'No free test volume for an installed-service trial'}
+    & "$bin\Install-Service.ps1" -Lab -Update -Validation -Drive $letter
+    $trial=Invoke-TestPool status
+    if (!$trial.validation_root -or $trial.pool -ne $old.pool -or $trial.volume -ne ($letter+':\') -or (Test-Path -LiteralPath $volume)) {throw 'Test mount mismatch'}
+    & "$PSScriptRoot\acceptance.ps1" -Bin $bin -Drive $letter -Phase functional
+    & "$PSScriptRoot\acceptance.ps1" -Bin $bin -Drive $letter -Phase cleanup
+    & "$bin\Install-Service.ps1" -Lab -Update -Activate
+    $s=Invoke-TestPool status
+    if ($s.validation_root -or $s.volume -ne $volume -or $s.pool -ne $old.pool -or (Get-FileHash -LiteralPath "$state\config.toml").Hash -ne $savedHash -or [IO.File]::ReadAllText($queued) -cne 'queued before upgrade') {throw 'Trial changed the permanent mount or previous data'}
+    Write-Host 'PASS installed-service acceptance uses a temporary drive and restores the original configuration'
     & "$bin\Remove-Service.ps1" -Lab
     $env:ADP_HOME=$fixture
     $script:exe=$legacy

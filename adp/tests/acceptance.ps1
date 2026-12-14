@@ -79,6 +79,51 @@ function Initialize-AcceptSeed {
     Wait-AcceptIndex { [IO.File]::Exists("$root\Merged\同名 (2).txt") -and [IO.File]::Exists("$root\Web\member-$Member.txt") } 'seed'
     Invoke-AcceptRpc accept.seed
 }
+function Test-AcceptLanes([string]$Second) {
+    $policy=(Invoke-AcceptRpc pool.status).transfer_policy
+    Assert-Accept (!$policy.paused) 'start with a running validation queue'
+    $folder="$root\Merged"
+    $cold="$root\Web\member-$Member.txt"
+    $reply=Invoke-AcceptRpc transfer.control @{pool=$status.pool;revision=$policy.revision;paused=$true}
+    try {
+        $reply=Invoke-AcceptRpc settings.apply @{pool=$status.pool;revision=$reply.policy.revision;transfer=@{up_bps=65536;down_bps=65536}}
+        Assert-Accept ($reply.policy.paused -and $reply.policy.down_bps -eq 65536 -and $reply.policy.up_bps -eq 65536) 'both background limits active'
+        $info=Read-AcceptInfo $cold
+        Assert-Accept ($info.cached -eq 0) 'cold validation fixture'
+        $start=Invoke-AcceptRpc transfer.summary
+        Assert-Accept ([IO.File]::ReadAllText($cold) -ceq "Drive fixture $Member") 'cold foreground read'
+        $read=Invoke-AcceptRpc transfer.summary
+        Assert-Accept ([IO.File]::ReadAllText($cold) -ceq "Drive fixture $Member") 'hot foreground read'
+        $hit=Invoke-AcceptRpc transfer.summary
+        Assert-Accept ($read.foreground.down_bytes-$start.foreground.down_bytes -eq $info.size -and $hit.foreground.down_bytes -eq $read.foreground.down_bytes) 'only the cold foreground bytes counted'
+        $null=Invoke-AcceptRpc file.release @{path=$folder}
+        $batch=Invoke-AcceptRpc pin.enqueue @{pool=$status.pool;operation=[guid]::NewGuid().ToString('N');paths=@($folder)}
+        Assert-Accept ($batch.accepted -eq 2) 'both members queued in one offline batch'
+        $deadline=[datetime]::UtcNow.AddMinutes(2)
+        do {
+            $progress=Read-AcceptInfo $folder
+            if ($progress.offline_ready) {break}
+            Assert-Accept ([datetime]::UtcNow -lt $deadline) 'offline batch completion during pause'
+            Start-Sleep -Milliseconds 150
+        } while ($true)
+        $finish=Invoke-AcceptRpc transfer.summary
+        Assert-Accept ($progress.offline_files -eq 2 -and $finish.manual.down_bytes -gt $start.manual.down_bytes -and $finish.background.down_bytes -eq $start.background.down_bytes) 'manual bytes bypass background pause'
+        $null=Invoke-AcceptRpc file.pin @{path=$folder;enabled=$false}
+        [IO.File]::WriteAllText($Second,'overwrite through the numbered Windows path')
+        $saved=Read-AcceptInfo $Second
+        $pending=Invoke-AcceptRpc pool.status
+        Assert-Accept ($pending.mounted -and $pending.online -and $pending.transfer_policy.paused -and $pending.pending -eq 1 -and $saved.state -ne 'clean' -and
+            [IO.File]::ReadAllText($Second) -ceq 'overwrite through the numbered Windows path') 'local close queued exactly once during pause'
+    } finally {
+        try {
+            $reply=Invoke-AcceptRpc settings.apply @{pool=$status.pool;revision=$reply.policy.revision;transfer=@{up_bps=$policy.up_bps;down_bps=$policy.down_bps}}
+        } finally {
+            $null=Invoke-AcceptRpc transfer.control @{pool=$status.pool;revision=$reply.policy.revision;paused=$false}
+        }
+    }
+    $null=Wait-AcceptInfo $saved.id
+    Write-Host 'PASS foreground cold read, cache hit, whole-folder manual download, queued local save and background resume'
+}
 function Test-AcceptFusion {
     $seed=Initialize-AcceptSeed
     Assert-Accept ($seed.root -ceq $root -and $seed.members -eq 2 -and $seed.registered -eq 10) 'native My Drive fixtures'
@@ -92,7 +137,7 @@ function Test-AcceptFusion {
         Assert-Accept ([IO.File]::ReadAllText($n.path) -ceq ('Drive fixture '+$n.account)) 'direct fixture content'
     }
     $before=(Read-AcceptOrigin $second).origins[0]
-    [IO.File]::WriteAllText($second,'overwrite through the numbered Windows path')
+    Test-AcceptLanes $second
     $edited=Complete-AcceptWrite $second
     $after=(Read-AcceptOrigin $second).origins[0]
     Assert-Accept ($after.id -ceq $before.id -and $after.alias -ceq $b.account -and $after.parent -ceq $before.parent -and
