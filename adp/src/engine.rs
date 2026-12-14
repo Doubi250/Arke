@@ -88,6 +88,7 @@ pub struct Engine {
     pub db: crate::database::Database,
     pub(crate) directory: crate::directory::Directory,
     pub(crate) names: Mutex<crate::search::Names>,
+    recent_reads: Mutex<Vec<(String, i64)>>,
     pub drive: Arc<dyn Drive>,
     pub events: Arc<crate::events::Events>,
     pub(crate) task_cache: crate::center::TaskCache,
@@ -162,6 +163,7 @@ impl Engine {
             db: crate::database::Database::new(c),
             directory: Default::default(),
             names: Mutex::default(),
+            recent_reads: Mutex::default(),
             drive,
             events,
             task_cache: Default::default(),
@@ -870,10 +872,42 @@ impl Engine {
                 )?;
             }
         }
+        self.flush_recents()
+    }
+
+    // A thumbnail grid opens hundreds of files in a fraction of a second.
+    // Batch only access history. File contents, versions and queue changes
+    // keep their existing durability and never depend on this buffer.
+    fn note_read(&self, id: &str) -> Result<()> {
+        let mut pending = self.recent_reads.lock();
+        if pending.len() == 128 {
+            self.persist_recents(&mut pending)?;
+        }
+        pending.push((id.to_owned(), now()));
         Ok(())
     }
-    fn note_read(&self, id: &str) -> Result<()> {
-        self.db.lock().prepare_cached("INSERT INTO recents VALUES(?,?) ON CONFLICT(node) DO UPDATE SET touched=excluded.touched WHERE touched<excluded.touched-30000")?.execute(params![id,now()])?;
+
+    pub fn flush_recents(&self) -> Result<()> {
+        self.persist_recents(&mut self.recent_reads.lock())
+    }
+
+    fn persist_recents(&self, pending: &mut Vec<(String, i64)>) -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut c = self.db.at("recents");
+        let tx = c.transaction()?;
+        {
+            let mut touch = tx.prepare_cached(
+                "INSERT INTO recents VALUES(?,?) ON CONFLICT(node) DO UPDATE
+                 SET touched=excluded.touched WHERE touched<excluded.touched-30000",
+            )?;
+            for (id, time) in pending.iter() {
+                touch.execute(params![id, time])?;
+            }
+        }
+        tx.commit()?;
+        pending.clear();
         Ok(())
     }
     pub fn read(&self, id: &str, offset: u64, out: &mut [u8]) -> Result<usize> {
@@ -972,6 +1006,52 @@ impl Engine {
         );
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn read_history_rolls_back_a_failed_batch_and_drains_on_shutdown() -> Result<()> {
+    let (dir, drive, pool) = crate::lab_tests::lab(1)?;
+    let a = pool.create("/a.png", false)?.id;
+    let b = pool.create("/b.png", false)?.id;
+    let c = pool.create("/c.png", false)?.id;
+    let count = || {
+        pool.db
+            .lock()
+            .query_row("SELECT count(*) FROM recents", [], |r| r.get::<_, i64>(0))
+    };
+    for _ in 0..127 {
+        pool.note_read(&a)?;
+    }
+    pool.note_read(&b)?;
+    assert_eq!(count()?, 0);
+
+    // Fail after the first row has been inserted, as a failed commit would
+    // otherwise lose all the earlier opens in this batch.
+    pool.db.lock().execute_batch(
+        "CREATE TEMP TRIGGER fail_recent BEFORE INSERT ON recents
+         WHEN EXISTS(SELECT 1 FROM recents WHERE node<>NEW.node)
+         BEGIN SELECT RAISE(ABORT,'history full'); END;",
+    )?;
+    assert!(
+        pool.note_read(&c)
+            .unwrap_err()
+            .to_string()
+            .contains("history full")
+    );
+    assert_eq!(count()?, 0);
+    pool.db.lock().execute_batch("DROP TRIGGER fail_recent")?;
+    pool.note_read(&c)?;
+    assert_eq!(count()?, 2);
+
+    pool.flush_all()?;
+    let cfg = pool.config().as_ref().clone();
+    drop(pool);
+    let reopened = Engine::open(dir.path(), cfg, drive)?;
+    let hits = reopened.search("recent:", 10, &AtomicBool::new(false))?;
+    let ids: HashSet<_> = hits.into_iter().map(|hit| hit.id).collect();
+    assert_eq!(ids, HashSet::from([a, b, c]));
+    Ok(())
 }
 
 #[cfg(test)]

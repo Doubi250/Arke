@@ -357,6 +357,7 @@ impl Engine {
         let mut names = self.names.lock();
         let recent;
         let rows = if f.recent {
+            self.flush_recents()?;
             let c = self.db.lock();
             recent=c.prepare_cached("SELECT nodes.rowid,name FROM recents JOIN nodes ON recents.node=nodes.id WHERE deleted=0 ORDER BY touched DESC LIMIT 5000")?
               .query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
