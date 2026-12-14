@@ -1,0 +1,15 @@
+name: Arke · 一键补同步上游
+run-name: "Arke · 检查上游 RC 和正式版"
+on:
+  workflow_dispatch:
+
+permissions: {}
+jobs:
+  sync:
+    if: github.repository == 'Doubi250/Arke' && github.ref == 'refs/heads/adp/stable'
+    uses: ./.github/workflows/adp.yml
+    permissions:
+      contents: write
+      actions: read
+    with:
+      catch_up: true

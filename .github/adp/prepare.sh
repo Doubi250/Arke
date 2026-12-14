@@ -63,7 +63,24 @@ else
     git merge-base --is-ancestor "$anchor^1" "$base"
     merge_into_candidate "$port" "chore(sync): reuse verified RC2 port for $src" no
   fi
+  # The pooled-drive Home and search fixes are based on upstream RC3. Keep
+  # both the preview and the eventual stable version on the same implementation.
+  rc3=b7254b96c246b9927871c9611f3a24505cf2d61f
+  search_fix=c0887f47fc080546e0d46c266ee98aca0c053f24
+  if git cat-file -e "$rc3^{commit}" 2>/dev/null && git merge-base --is-ancestor "$rc3" "$head"; then
+    merge_into_candidate "$search_fix" "fix(adp): carry pooled-drive Home and search into $src" no
+  fi
   merge_into_candidate "$head" "chore(sync): integrate $src at ${head:0:12}" yes
+  # The daemon now uses the same two local crates as the desktop. Mirror
+  # upstream's workspace version bump without unlocking registry dependencies.
+  if git merge-base --is-ancestor "$search_fix" HEAD 2>/dev/null; then
+    workspace=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml | head -1)
+    [[ "$workspace" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 6
+    sed -i -E '/^name = "arke-(core|formats)"$/{n;s/^version = "[0-9.]+"$/version = "'"$workspace"'"/;}' adp/Cargo.lock
+    if ! git diff --quiet -- adp/Cargo.lock; then
+      git -c core.hooksPath=/dev/null commit -q -m "chore(adp): align local crates with $workspace" -- adp/Cargo.lock
+    fi
+  fi
 fi
 merge=$(git rev-parse HEAD)
 git merge-base --is-ancestor "$base" "$merge"

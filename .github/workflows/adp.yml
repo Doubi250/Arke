@@ -1,6 +1,11 @@
 name: ADP verified merge and release
 run-name: "ADP · ${{ github.event_name }} · ${{ inputs.mode || 'sync' }} · ${{ inputs.source || 'published releases' }}"
 on:
+  workflow_call:
+    inputs:
+      catch_up:
+        type: boolean
+        required: true
   schedule:
     - cron: '13,43 * * * *'
   workflow_dispatch:
@@ -49,6 +54,7 @@ jobs:
         id: pick
         env:
           GH_TOKEN: ${{ github.token }}
+          CATCH_UP: ${{ inputs.catch_up }}
           MODE: ${{ inputs.mode }}
           SOURCE: ${{ inputs.source }}
           EXPECTED: ${{ inputs.expected }}

@@ -1,4 +1,7 @@
 """Tests for the exact discovery entry point, with no network or credentials."""
+import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -56,6 +59,32 @@ class Discovery(unittest.TestCase):
         api.side_effect = [upstream, {"sha": sha}]
         with self.assertRaises(ValueError):
             track.resolve("latest", "verify", "", "b" * 40, False)
+
+    @patch("track.api")
+    def test_zero_input_dispatch_follows_the_schedule(self, api):
+        rows = [release("v0.13.0-rc.3"), release("v0.12.4")]
+        fork = [packaged("v0.13.0-rc.2"), packaged("v0.12.3", 3)]
+        with tempfile.TemporaryDirectory() as root:
+            def fire(event, catch_up, copies):
+                api.side_effect = [rows, copies, {"sha": "b" * 40}]
+                output = Path(root) / (event + ".txt")
+                output.write_text("")
+                env = dict(GITHUB_EVENT_NAME=event, CATCH_UP=catch_up,
+                           GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(Path(root) / "summary"))
+                with patch.dict(os.environ, env, clear=True):
+                    track.main()
+                return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+            for expected in ("v0.12.4", "v0.13.0-rc.3", None):
+                task = fire("workflow_dispatch", "true", fork)
+                self.assertEqual(task, fire("schedule", "", fork))
+                if expected:
+                    self.assertEqual(task["source"], expected)
+                    self.assertEqual(task["mode"], "sync")
+                    self.assertEqual(task["tag"], f"adp-ci-{expected}-0")
+                    fork.append(packaged(expected))
+                else:
+                    self.assertEqual(task, {"active": "false"})
 
     @patch("track.api")
     def test_refuse_unpublished_or_mixed_modes(self, api):
