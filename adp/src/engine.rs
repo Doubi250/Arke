@@ -72,9 +72,10 @@ pub struct Engine {
     pub(crate) names: Mutex<crate::search::Names>,
     pub drive: Arc<dyn Drive>,
     pub events: crate::events::Events,
-    pub(crate) uploads: crate::limits::Uploads,
-    pub online: AtomicBool,
-    pub stop: AtomicBool,
+    pub(crate) traffic: Arc<crate::traffic::Monitor>,
+    pub(crate) pin_wake: parking_lot::Condvar,
+    pub online: Arc<AtomicBool>,
+    pub stop: Arc<AtomicBool>,
     pub last_view: AtomicI64,
     pub(crate) handles: Mutex<HashMap<String, u32>>,
     space_budget: Mutex<Option<(std::time::Instant, PathBuf, u64, u64)>>,
@@ -83,7 +84,7 @@ pub struct Engine {
     pub(crate) synchronizing: Mutex<HashSet<String>>,
     pub(crate) dirs: Mutex<()>,
     pub(crate) registration: Mutex<()>,
-    pub(crate) blocks: Vec<Mutex<()>>,
+    pub(crate) blocks: Mutex<crate::cache::BlockLocks>,
     pub(crate) prefetch: Mutex<std::collections::VecDeque<(String, u64)>>,
     pub(crate) readers: parking_lot::Condvar,
     pub(crate) writes: Vec<Mutex<()>>,
@@ -113,6 +114,9 @@ impl Engine {
             fs::create_dir_all(cfg.cache.join(k))?;
         }
         let c = db::open(&home.join("metadata/pool.db"))?;
+        let online = Arc::new(AtomicBool::new(!home.join("handoff.pending").exists()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let traffic = crate::traffic::Monitor::load(&c, online.clone(), stop.clone())?;
         let pool = Self {
             owner: crate::security::owner(home)?,
             service: home.join("service.json").is_file(),
@@ -127,9 +131,10 @@ impl Engine {
             names: Mutex::default(),
             drive,
             events: Default::default(),
-            uploads: Default::default(),
-            online: AtomicBool::new(!home.join("handoff.pending").exists()),
-            stop: AtomicBool::new(false),
+            online,
+            stop,
+            traffic,
+            pin_wake: Default::default(),
             last_view: AtomicI64::new(0),
             handles: Mutex::default(),
             space_budget: Mutex::default(),
@@ -138,7 +143,7 @@ impl Engine {
             synchronizing: Mutex::default(),
             dirs: Mutex::default(),
             registration: Mutex::default(),
-            blocks: (0..127).map(|_| Mutex::new(())).collect(),
+            blocks: Mutex::default(),
             prefetch: Mutex::default(),
             readers: parking_lot::Condvar::new(),
             writes: (0..127).map(|_| Mutex::new(())).collect(),
@@ -521,8 +526,9 @@ impl Engine {
                     "account paused or needs sign-in"
                 );
                 let _stat = self.metrics.download(n.size);
-                self.drive
-                    .download_full(&n.account, &o, temp.as_file_mut())?;
+                self.traffic.run(crate::traffic::Lane::Foreground, n, || {
+                    self.drive.download_full(&n.account, &o, temp.as_file_mut())
+                })?;
                 ensure!(
                     temp.as_file().metadata()?.len() == n.size
                         && crate::provider::hash_file(temp.path())?

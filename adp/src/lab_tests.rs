@@ -79,6 +79,8 @@ fn disk_write_survives_restart() -> Result<()> {
     assert!(p.create("/@accounts/fake", false).is_err());
     Ok(())
 }
+#[path = "center_tests.rs"]
+mod center;
 #[path = "v2_tests.rs"]
 mod v2;
 #[test]

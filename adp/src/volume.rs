@@ -303,6 +303,9 @@ impl FileSystemContext for Volume {
             return Err(FspError::NTSTATUS(0xc0000011u32 as i32));
         }
         let end = offset + count as u64;
+        if count > 0 {
+            self.engine.traffic.local(&h.id, false);
+        }
         let last = h.last_read.swap(end, std::sync::atomic::Ordering::Relaxed);
         if offset == last
             && end >= 256 * 1024
@@ -327,6 +330,9 @@ impl FileSystemContext for Volume {
             .engine
             .write_open(&h.id, offset, buf, eof, limit)
             .map_err(status)?;
+        if count > 0 {
+            self.engine.traffic.local(&h.id, true);
+        }
         *out = info(&n);
         Ok(count as u32)
     }

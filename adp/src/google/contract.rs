@@ -129,6 +129,7 @@ impl Rig {
             media: format!("{base}/upload/drive/v3"),
             metadata: Default::default(),
             downloads: Default::default(),
+            uploads: Default::default(),
             thumbnails: Default::default(),
         };
         Ok(Self {

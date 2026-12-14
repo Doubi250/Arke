@@ -63,6 +63,47 @@ pub fn open(file: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS recents(node TEXT PRIMARY KEY, touched INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS last_used ON recents(touched);
         CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY,node TEXT NOT NULL,created INTEGER,sha256 TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS transfer_policy(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, paused INTEGER NOT NULL, up_bps INTEGER NOT NULL, down_bps INTEGER NOT NULL);
+        INSERT OR IGNORE INTO transfer_policy VALUES(1,0,0,0,0);
+        CREATE TABLE IF NOT EXISTS transfer_members(
+            batch TEXT NOT NULL, title TEXT NOT NULL, node TEXT NOT NULL, kind TEXT NOT NULL,
+            generation INTEGER NOT NULL, version TEXT NOT NULL, state TEXT NOT NULL,
+            error TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, PRIMARY KEY(node,kind));
+        CREATE INDEX IF NOT EXISTS member_tasks ON transfer_members(kind,state,created);
+        CREATE INDEX IF NOT EXISTS member_groups ON transfer_members(batch,state);
+        CREATE TABLE IF NOT EXISTS transfer_receipts(id TEXT PRIMARY KEY, result TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS transfer_format(version INTEGER PRIMARY KEY);
+        INSERT OR IGNORE INTO transfer_format VALUES(1);
+        CREATE TABLE IF NOT EXISTS transfer_seen(id TEXT PRIMARY KEY, subject TEXT NOT NULL, kind TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS seen_subject ON transfer_seen(subject,kind);
+        CREATE TRIGGER IF NOT EXISTS clear_seen_task AFTER UPDATE ON nodes
+          WHEN OLD.state!='clean' AND (NEW.state IN ('clean','trashed','removed','replaced')
+              OR json_extract(OLD.data,'$.generation')!=json_extract(NEW.data,'$.generation'))
+          BEGIN
+            DELETE FROM transfer_seen WHERE subject=OLD.id AND kind='upload';
+          END;
+        CREATE TRIGGER IF NOT EXISTS clear_seen_account AFTER UPDATE ON accounts
+          WHEN json_extract(NEW.data,'$.status')!=json_extract(OLD.data,'$.status')
+          BEGIN
+            DELETE FROM transfer_seen WHERE subject=OLD.alias AND kind='account';
+          END;
+        CREATE TRIGGER IF NOT EXISTS clear_seen_pin AFTER DELETE ON transfer_members WHEN OLD.kind='pin'
+          BEGIN DELETE FROM transfer_seen WHERE subject=OLD.node AND kind='pin'; END;
+        CREATE TRIGGER IF NOT EXISTS finish_seen_pin AFTER UPDATE OF state ON transfer_members WHEN NEW.kind='pin' AND NEW.state='done'
+          BEGIN DELETE FROM transfer_seen WHERE subject=NEW.node AND kind='pin'; END;
+        UPDATE transfer_members SET state='queued' WHERE kind='pin' AND state='running';
+        CREATE TRIGGER IF NOT EXISTS finish_transfer AFTER UPDATE ON nodes
+          WHEN EXISTS(SELECT 1 FROM transfer_members WHERE node=NEW.id)
+          BEGIN
+            DELETE FROM transfer_members WHERE node=NEW.id AND
+               (NEW.deleted OR NEW.state IN ('replaced','removed','trashed')
+                OR (kind='upload' AND generation!=json_extract(NEW.data,'$.generation'))
+                OR (kind='pin' AND (NOT NEW.pinned OR version!=json_extract(NEW.data,'$.version'))));
+            UPDATE transfer_members SET state='done' WHERE node=NEW.id AND kind='upload' AND NEW.state='clean';
+          END;
+        CREATE TRIGGER IF NOT EXISTS discard_transfer AFTER DELETE ON nodes BEGIN
+            DELETE FROM transfer_members WHERE node=OLD.id;
+        END;
     "#)?;
     if previous < 2 {
         c.execute_batch(

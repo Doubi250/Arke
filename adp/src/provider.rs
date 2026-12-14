@@ -332,10 +332,13 @@ impl Drive for Lab {
     fn range(&self, a: &str, id: &str, offset: u64, size: u64) -> Result<Vec<u8>> {
         let o = self.stat(a, id)?.ok_or_else(crate::db::missing)?;
         let mut f = File::open(self.base.join(stable(&format!("{a}:{id}:{}", o.version))))?;
-        f.seek(SeekFrom::Start(offset))?;
-        let mut out = vec![0; size as usize];
-        f.read_exact(&mut out)?;
-        Ok(out)
+        crate::traffic::ranges(offset, size, |offset, size| {
+            f.seek(SeekFrom::Start(offset))?;
+            let mut out = vec![0; size as usize];
+            f.read_exact(&mut out)?;
+            crate::traffic::record(false, size);
+            Ok(out)
+        })
     }
     fn put(
         &self,
@@ -380,6 +383,15 @@ impl Drive for Lab {
         o.app_properties = fields(t);
         o.name = t.name.clone();
         o.parents = vec![t.parent.clone()];
+        if let Some(path) = body {
+            let mut left = path.metadata()?.len();
+            while left > 0 {
+                let bytes = left.min(64 * 1024);
+                crate::traffic::charge(true, bytes)?;
+                crate::traffic::record(true, bytes);
+                left -= bytes;
+            }
+        }
         let v = self.store(&t.alias, o, body)?;
         if self.db.lock().execute(
             "DELETE FROM faults WHERE a=? AND msg='after-commit'",

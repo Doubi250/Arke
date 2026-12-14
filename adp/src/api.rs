@@ -74,6 +74,7 @@ impl Engine {
             json!({"volume":format!("{}:\\",self.config().letter),"pool":self.config().pool,"demo":self.config().demo,"online":self.online(),
             "mounted":self.mounted(),"mount_error":self.mount_error(),"service":self.service,"settings": &*self.config(),
             "arke_search":true,
+            "capabilities":{"transfer_center":1},"transfer_policy":self.traffic.policy(),
             "validation_root":self.validation.as_ref().map(|t| self.config().windows_path(&t.root)),
             "owner":self.owner,"evacuate":evacuation,"accounts":rows,"files":count,"pending":pending,"conflicts":conflicts,
             "capacity":accounts.iter().map(|a|a.capacity).sum::<u64>(),
@@ -233,8 +234,13 @@ impl Engine {
         )
     }
     pub fn dispatch(&self, method: &str, args: &Value, cancel: &AtomicBool) -> Result<Value> {
-        let _storage =
-            (!matches!(method, "events.wait" | "cache.relocate")).then(|| self.storage.read());
+        let _storage = (!matches!(
+            method,
+            "events.wait" | "cache.relocate" | "transfer.control"
+        ) && args
+            .get("transfer")
+            .is_none_or(|_| !matches!(method, "settings.apply" | "settings.preview")))
+        .then(|| self.storage.read());
         if self.service {
             self.bridge(method, args, |params| self.invoke(method, params, cancel))
         } else {
@@ -287,6 +293,18 @@ impl Engine {
             "events.wait" => Ok(self.events.listen(args, cancel, &self.stop)),
             "pool.status" | "pool.usage" => self.summary(),
             "settings.get" => Ok(serde_json::to_value(&*self.config())?),
+            "settings.preview" | "settings.apply" if args.get("transfer").is_some() => {
+                self.change_policy(method, args)
+            }
+            "transfer.control" => self.change_policy(method, args),
+            "transfer.summary" => self.transfer_summary(),
+            "activity.page" => self.activity_page(args),
+            "transfer.page" => self.transfer_page(args),
+            "transfer.issues" => self.transfer_issues(args),
+            "transfer.seen" => self.seen_issues(args),
+            "pin.enqueue" | "transfer.attach" => self.attach_batch(method, args),
+            "transfer.retryItems" => self.retry_items(args),
+            "transfer.result" => self.transfer_result(string(args, "operation")?),
             "mount.start" | "mount.stop" | "mount.remount" | "settings.preview"
             | "settings.apply" => self.mount_control(method, args),
             "doctor" => self.doctor(),
@@ -319,6 +337,8 @@ impl Engine {
                     args["online"].as_bool().context("online must be boolean")?,
                     Ordering::Relaxed,
                 );
+                self.traffic.wake();
+                self.pin_wake.notify_all();
                 self.events
                     .publish("network", json!({"online":self.online()}));
                 Ok(ok)

@@ -34,8 +34,12 @@ impl<const N: usize> Gate<N> {
         Some(StreamSlot(self.clone()))
     }
     pub fn enter(&self) -> Permit<'_, N> {
+        self.enter_reserving(0)
+    }
+    fn enter_reserving(&self, reserved: usize) -> Permit<'_, N> {
         let mut used = self.used.lock();
-        self.ready.wait_while(&mut used, |count| *count >= N);
+        self.ready
+            .wait_while(&mut used, |count| *count >= N - reserved);
         *used += 1;
         Permit(self)
     }
@@ -43,7 +47,7 @@ impl<const N: usize> Gate<N> {
 impl<const N: usize> Drop for Permit<'_, N> {
     fn drop(&mut self) {
         *self.0.used.lock() -= 1;
-        self.0.ready.notify_one();
+        self.0.ready.notify_all();
     }
 }
 #[derive(Default)]
@@ -59,8 +63,9 @@ impl Uploads {
             .entry(alias.to_owned())
             .or_default()
             .clone();
-        let _local = account.enter();
-        let _global = self.global.enter();
+        let reserved = usize::from(crate::traffic::background() && crate::traffic::limit(true) > 0);
+        let _local = account.enter_reserving(reserved);
+        let _global = self.global.enter_reserving(reserved);
         job()
     }
 }

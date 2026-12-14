@@ -31,6 +31,9 @@ impl Default for Events {
     }
 }
 impl Events {
+    pub(crate) fn cursor(&self) -> (&str, u64) {
+        (&self.epoch, self.state.lock().head)
+    }
     pub fn publish(&self, kind: &str, data: Value) {
         let mut state = self.state.lock();
         state.head += 1;
