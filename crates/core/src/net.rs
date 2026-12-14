@@ -612,13 +612,10 @@ mod tests {
 
     #[test]
     fn reserved_invalid_suffix_stops_before_the_resolver() {
-        fn here(_: &str) -> io::Result<Vec<IpAddr>> {
-            Ok(vec![IpAddr::from([127, 0, 0, 2])])
-        }
         let probe = |name| {
             tcp_reach_with(
                 name,
-                here,
+                |_| Ok(vec![IpAddr::from([127, 0, 0, 2])]),
                 Duration::from_secs(1),
                 Duration::from_millis(10),
             )
