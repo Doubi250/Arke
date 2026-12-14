@@ -706,9 +706,24 @@ impl Explorer {
         let stop = Stop(Arc::new(AtomicBool::new(false)));
         let flag = Arc::clone(&stop.0);
         let (tx, rx) = flume::bounded(1);
+        let opened = self.similar_opened();
         super::spawn_thread("pool-search", move || {
-            let result =
-                crate::adp::search(&query, MAX_COMPUTER_HITS, root.as_deref(), hidden, &flag);
+            let pass = |names| {
+                crate::adp::search(
+                    &query,
+                    MAX_COMPUTER_HITS,
+                    root.as_deref(),
+                    hidden,
+                    names,
+                    &flag,
+                )
+            };
+            let result = pass(iq::NameMatch::Exact).and_then(|exact| {
+                let similar = (opened || exact.is_empty())
+                    .then(|| pass(iq::NameMatch::Similar))
+                    .transpose()?;
+                Ok(Found { exact, similar })
+            });
             let _ = tx.send(result);
         });
         self.pc_query.task = Some(cx.spawn(async move |this, cx| {
@@ -720,19 +735,13 @@ impl Explorer {
                 if serial != this.pc_query.serial || !this.search.mode {
                     return;
                 }
-                let exact = result.unwrap_or_else(|e| {
+                let found = result.unwrap_or_else(|e| {
                     let _ = this.events_tx.send(super::AppEvent::Notice(Err(format!(
                         "Arke Drive Pool · {e}"
                     ))));
-                    Vec::new()
+                    Found::default()
                 });
-                let results = to_results(
-                    Found {
-                        exact,
-                        similar: None,
-                    },
-                    this.search.service.current_gen(),
-                );
+                let results = to_results(found, this.search.service.current_gen());
                 let results = this.without_gone(results);
                 let results = this.arrange_results(results);
                 this.show_search_results(results);

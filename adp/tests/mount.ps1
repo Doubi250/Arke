@@ -167,11 +167,24 @@ try {
         $report = & $arke --drive-pool 'account:B ext:bin' | ConvertFrom-Json
         Assert-Pool ($LASTEXITCODE -eq 0 -and $report.drive -eq $Drive -and $report.places.Count -eq 1 -and $report.labels[0] -eq "Google Drive (${Drive}:)") 'Expected a single Google Drive by default'
         Assert-Pool ($report.hits[0].account -eq 'B') 'Missing search account label'
+        Assert-Pool ($report.home_drives.Count -eq 1 -and $report.home_drives[0].path -eq "${Drive}:\" -and $report.home_drives[0].space[1] -gt 0) 'Home must show pool volume and capacity'
         $null=Invoke-Pool call settings.apply '{"patch":{"show_accounts":true}}'
         $separate = & $arke --drive-pool | ConvertFrom-Json
         Assert-Pool ($separate.places.Count -eq 3) 'Arke did not expose the account views on request'
+        Assert-Pool ($separate.home_drives.Count -eq 1) 'Account shortcuts must not duplicate the drive on Home'
         $null=Invoke-Pool call settings.apply '{"patch":{"show_accounts":false}}'
         Assert-Pool ($report.hits.Count -eq 1 -and $report.hits[0].path -eq $big -and $report.hits[0].attributes -ne 0) 'Arke lost the provider hit or recalled its data'
+        $chinese = Join-Path $dir '项目报告.txt'
+        [IO.File]::WriteAllText($chinese,'online only')
+        Wait-PoolClean
+        $null = Invoke-Pool release $chinese
+        foreach ($query in '项目报告','xmbg','xiangmubaogao','pool:xmbg ext:txt') {
+            $found = & $arke --drive-pool $query | ConvertFrom-Json
+            Assert-Pool ($chinese -in $found.hits.path) "Missing provider match for $query"
+        }
+        Assert-Pool ((Invoke-Pool info $chinese).cached -eq 0) 'Pinyin search recalled online content'
+        [IO.File]::Delete($chinese)
+        Wait-PoolClean
         Write-Host 'PASS Arke provider discovery, sidebar places and online-only search'
     }
     Assert-Pool ((Invoke-Pool info $big).cached -eq 0) 'name search downloaded content'

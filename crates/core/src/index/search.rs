@@ -845,7 +845,7 @@ pub(crate) fn split_query(query: &str) -> (Option<&str>, &str) {
 
 /// Matches paths against the name part (and folder part, `docs\report`) of a query the way the
 /// index does. Built once per query and reused: a matcher is too costly to create per path.
-pub(crate) struct PathMatcher {
+pub struct PathMatcher {
     name: Pattern,
     dir: Option<Pattern>,
     /// Left out ([`NameMatch::Similar`]).
@@ -857,7 +857,7 @@ pub(crate) struct PathMatcher {
 
 impl PathMatcher {
     /// `None` when the query has no name part.
-    pub(crate) fn new(query: &Query) -> Option<Self> {
+    pub fn new(query: &Query) -> Option<Self> {
         let (dir_part, name_part) = split_query(query.text.trim());
         if name_part.is_empty() {
             return None;
@@ -873,7 +873,7 @@ impl PathMatcher {
     }
 
     /// The score and the highlighted byte ranges in the name; `None` when it doesn't match.
-    pub(crate) fn matches(&mut self, path: &Path) -> Option<(u32, Vec<std::ops::Range<usize>>)> {
+    pub fn matches(&mut self, path: &Path) -> Option<(u32, Vec<std::ops::Range<usize>>)> {
         let name = path.file_name()?.to_string_lossy();
         self.indices.clear();
         let score = crate::pinyin::name_indices(

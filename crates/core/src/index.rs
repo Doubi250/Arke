@@ -48,8 +48,8 @@ use tree::Children;
 
 pub use merge::Merged;
 pub use persist::{IndexHeader, Readahead};
-pub(crate) use search::{PathMatcher, split_query};
-pub use search::{Search, SearchResult};
+pub(crate) use search::split_query;
+pub use search::{PathMatcher, Search, SearchResult};
 pub use sizes::IndexedDirSize;
 
 mod build;
