@@ -542,6 +542,39 @@ fn the_drag_default_setting_is_found(cx: &mut TestAppContext) {
 
 #[cfg(windows)]
 #[gpui::test]
+fn cloud_jump_waits_for_the_first_account_layout(cx: &mut TestAppContext) {
+    let (ws, cx) = settings_window(cx);
+    let panel = ws.update(cx, |w, _| w.settings_panel_for_test().unwrap());
+    search(cx, &t!("adp.down_limit"));
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    panel.update(cx, |p, _| p.set_drive_loading_for_test(true));
+    let target = cx.debug_bounds("jump-adp.background").unwrap();
+    cx.simulate_click(target.center(), gpui::Modifiers::none());
+    settle(cx);
+
+    // An older daemon can still be collecting cache stats when the first
+    // frame is drawn. The account cards above the shortcut appear later.
+    panel.update(cx, |p, cx| {
+        p.set_drive_loading_for_test(false);
+        p.apply_drive_snapshot(serde_json::json!({
+            "pool":"test","demo":true,"mounted":true,
+            "accounts":[{"alias":"A","primary":true},{"alias":"B"}],
+            "settings":{"revision":1,"letter":"W","volume_name":"Google Drive","mount_type":"disk"},
+            "capabilities":{"transfer_center":1}
+        }), cx);
+    });
+    settle(cx);
+    let row = cx.debug_bounds("setting-adp.background").unwrap();
+    let bar = cx.debug_bounds("cloud-shortcuts").unwrap();
+    assert!(
+        row.top() >= bar.bottom() - gpui::px(2.) && row.top() <= bar.bottom() + gpui::px(16.),
+        "first loaded background group {row:?}, shortcuts {bar:?}"
+    );
+}
+
+#[cfg(windows)]
+#[gpui::test]
 fn application_folders_follow_capabilities_keyboard_and_display_scale(cx: &mut TestAppContext) {
     let (ws, cx) = settings_window(cx);
     let handle = ws.update(cx, |w, _| w.settings_panel_for_test().unwrap());

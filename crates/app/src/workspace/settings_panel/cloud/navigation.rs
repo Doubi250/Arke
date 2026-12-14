@@ -34,6 +34,9 @@ pub(in crate::workspace::settings_panel) fn anchored(
     content: AnyElement,
     p: &Page<'_>,
 ) -> AnyElement {
+    // The first reply inserts account cards above most targets. Keep the
+    // jump pending until the first layout with those cards (or an error).
+    let loading = p.panel.drive.busy && p.panel.drive.status.is_null();
     let anchors = Rc::clone(&p.panel.drive.anchors);
     let scroll = p.panel.scroll.clone();
     let offset = scroll.offset().y;
@@ -48,7 +51,7 @@ pub(in crate::workspace::settings_panel) fn anchored(
                 move |bounds, window, _| {
                     let top = bounds.top() - scroll.bounds().top() - offset;
                     anchors.top.borrow_mut().insert(key, top);
-                    if anchors.target.get() == Some(key) {
+                    if !loading && anchors.target.get() == Some(key) {
                         anchors.target.set(None);
                         let y = (top - theme::s_8()).clamp(px(0.), scroll.max_offset().y);
                         scroll.set_offset(point(px(0.), -y));

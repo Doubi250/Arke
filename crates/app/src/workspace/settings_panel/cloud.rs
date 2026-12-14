@@ -638,6 +638,10 @@ pub(super) fn trash(p: &Page<'_>, cx: &mut Cx<'_>) -> AnyElement {
     )
 }
 impl SettingsPanel {
+    #[cfg(all(test, windows))]
+    pub(crate) fn set_drive_loading_for_test(&mut self, loading: bool) {
+        self.drive.busy = loading;
+    }
     pub(crate) fn apply_drive_snapshot(&mut self, data: Value, cx: &mut Cx<'_>) {
         let changed = self.drive.cfg()["revision"] != data["settings"]["revision"]
             || self.drive.status["pool"] != data["pool"];
