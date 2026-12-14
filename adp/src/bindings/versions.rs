@@ -83,22 +83,26 @@ impl Agent<'_> {
     fn vault(&self, b: &Binding) -> Result<PathBuf> {
         let path = self.dir.join("versions").join(&b.id);
         state::private(&path)?;
-        Ok(path)
+        // Tempfile atomically publishes long randomized names via MoveFileExW.
+        // Give its source and destination the native extended directory prefix.
+        Ok(fs::canonicalize(path)?)
     }
     fn key(&self, b: &Binding) -> Result<Keys> {
         Keys::load(&self.vault(b)?.join("key.dpapi"), b)
     }
     pub fn enroll(&self, b: &mut Binding, args: &Value) -> Result<()> {
-        let kit = PathBuf::from(argument(args, "kit")?);
+        let kit = Path::new(argument(args, "kit")?);
+        ensure!(kit.is_absolute(), "choose an absolute recovery file path");
+        local::plain(kit)?;
+        let parent = fs::canonicalize(kit.parent().context("choose a recovery folder")?)?;
+        let kit = parent.join(kit.file_name().context("choose a recovery file")?);
         ensure!(
-            kit.is_absolute()
-                && !local::overlaps(&kit, &b.local)
+            !local::overlaps(&kit, &b.local)
                 && !local::overlaps(&kit, &self.dir)
                 && !local::overlaps(&kit, &self.cfg.cache)
                 && !local::overlaps(&kit, Path::new(&self.cfg.windows_path("/"))),
             "save the recovery kit outside this profile and the pool"
         );
-        local::plain(&kit)?;
         let password = argument(args, "passphrase")?;
         let keys = if kit.try_exists()? {
             let keys = Keys::read_kit(&kit, password)?;

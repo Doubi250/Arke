@@ -903,3 +903,46 @@ fn cn_locator_selects_only_active_home() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn long_unicode_backup_paths_survive_sealing_restoring_and_replacement() -> Result<()> {
+    let (_pool, _, p) = lab(2)?;
+    let temp = tempfile::tempdir()?;
+    let name = "测".repeat(85);
+    let journal = temp.path().join(&name).join("根".repeat(44));
+    fs::create_dir_all(&journal)?;
+    let a = open(&p, &journal)?;
+    let dir = temp.path().join("test-cn");
+    let suffix = PathBuf::from(&name).join(&name).join(format!("{name}.txt"));
+    let sample = dir.join(&suffix);
+    fs::create_dir_all(sample.parent().unwrap())?;
+    fs::write(&sample, b"long directory test")?;
+    let keydir = temp.path().join(&name).join(&name).join(&name);
+    fs::create_dir_all(&keydir)?;
+    let kit = keydir.join("recover.age");
+    let preview = a.invoke(
+        "binding.preview",
+        &json!({"local":dir,"cloud":"/archive","mode":"hana"}),
+    )?;
+    let mut request = json!({"token":preview["token"],"kit":dir.join("nested.age"),"passphrase":"laboratory-only-test"});
+    assert!(a.invoke("binding.apply", &request).is_err());
+    assert!(!dir.join("nested.age").exists());
+    request["kit"] = json!(kit);
+    let v = a.invoke("binding.apply", &request)?;
+    assert!(kit.is_file());
+    let confirmed = settle(&p, &a, &v)?;
+    check_phase(&confirmed, "ready");
+    let dest = temp.path().join("restored");
+    let plan = a.invoke(
+        "binding.restorePreview",
+        &json!({"id":v["id"],"version":confirmed["detail"]["version"],"target":dest}),
+    )?;
+    a.invoke("binding.restore", &plan)?;
+    assert_eq!(fs::read(dest.join(&suffix))?, b"long directory test");
+    let moved = temp.path().join(&name).join(&name).join(&name);
+    fs::create_dir_all(&moved)?;
+    let next = moved.join("moved.txt");
+    local::move_new(&sample, &next)?;
+    assert_eq!(fs::read(next)?, b"long directory test");
+    Ok(())
+}

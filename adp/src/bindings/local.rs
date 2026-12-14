@@ -12,7 +12,22 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 pub(super) fn wide(p: &Path) -> Vec<u16> {
-    p.as_os_str().encode_wide().chain([0]).collect()
+    let mut wide: Vec<_> = p.as_os_str().encode_wide().chain([0]).collect();
+    // The direct Win32 move, replacement and attribute APIs do not receive
+    // std::fs's automatic path conversion. Use the prefix only for absolute
+    // drive paths. In particular, QueryDosDeviceW expects a bare drive name.
+    if wide.len() >= 260
+        && p.is_absolute()
+        && matches!(p.components().next(), Some(std::path::Component::Prefix(c)) if matches!(c.kind(), std::path::Prefix::Disk(_)))
+    {
+        for unit in &mut wide {
+            if *unit == u16::from(b'/') {
+                *unit = u16::from(b'\\');
+            }
+        }
+        wide.splice(..0, r"\\?\".encode_utf16());
+    }
+    wide
 }
 pub(super) fn move_new(from: &Path, to: &Path) -> Result<()> {
     let (a, b) = (wide(from), wide(to));
@@ -24,8 +39,16 @@ pub(super) fn move_new(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 pub(super) fn overlaps(a: &Path, b: &Path) -> bool {
-    let a = PathBuf::from(a.to_string_lossy().to_lowercase());
-    let b = PathBuf::from(b.to_string_lossy().to_lowercase());
+    // A path returned by canonicalize and a path chosen by the user may
+    // identify the same local directory with different Windows prefixes.
+    let normalized = |p: &Path| {
+        PathBuf::from(
+            p.to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_lowercase(),
+        )
+    };
+    let (a, b) = (normalized(a), normalized(b));
     a.starts_with(&b) || b.starts_with(&a)
 }
 pub(super) fn plain(p: &Path) -> Result<()> {
