@@ -164,6 +164,16 @@ impl Workspace {
                         self.note_navigation(view.entity_id(), cx);
                     }
                 }
+                None if saved
+                    .other
+                    .get("adp_center")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                    && self.pages.cloud.is_none() =>
+                {
+                    self.active = tab_ix;
+                    self.show_cloud(None, crate::adp::panel::View::Files, window, cx);
+                }
                 None => {}
             }
         }

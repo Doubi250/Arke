@@ -63,6 +63,46 @@ pub fn open(file: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS recents(node TEXT PRIMARY KEY, touched INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS last_used ON recents(touched);
         CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY,node TEXT NOT NULL,created INTEGER,sha256 TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS transfer_policy(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, paused INTEGER NOT NULL, up_bps INTEGER NOT NULL, down_bps INTEGER NOT NULL);
+        INSERT OR IGNORE INTO transfer_policy VALUES(1,0,0,0,0);
+        CREATE TABLE IF NOT EXISTS transfer_members(
+            batch TEXT NOT NULL, title TEXT NOT NULL, node TEXT NOT NULL, kind TEXT NOT NULL,
+            generation INTEGER NOT NULL, version TEXT NOT NULL, state TEXT NOT NULL,
+            error TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, PRIMARY KEY(node,kind));
+        CREATE INDEX IF NOT EXISTS member_tasks ON transfer_members(kind,state,created);
+        CREATE INDEX IF NOT EXISTS member_groups ON transfer_members(batch,state);
+        CREATE TABLE IF NOT EXISTS transfer_receipts(id TEXT PRIMARY KEY, result TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS transfer_format(version INTEGER PRIMARY KEY);
+        INSERT OR IGNORE INTO transfer_format VALUES(1);
+        CREATE TABLE IF NOT EXISTS transfer_seen(id TEXT PRIMARY KEY, subject TEXT NOT NULL, kind TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS seen_subject ON transfer_seen(subject,kind);
+        CREATE TRIGGER IF NOT EXISTS clear_seen_task AFTER UPDATE ON nodes
+          WHEN OLD.state!='clean' AND (NEW.state IN ('clean','trashed','removed','replaced')
+              OR json_extract(OLD.data,'$.generation')!=json_extract(NEW.data,'$.generation'))
+          BEGIN
+            DELETE FROM transfer_seen WHERE subject=OLD.id AND kind='upload';
+          END;
+        CREATE TRIGGER IF NOT EXISTS clear_seen_account AFTER UPDATE ON accounts
+          WHEN json_extract(NEW.data,'$.status')!=json_extract(OLD.data,'$.status')
+          BEGIN
+            DELETE FROM transfer_seen WHERE subject=OLD.alias AND kind='account';
+          END;
+        CREATE TRIGGER IF NOT EXISTS clear_seen_pin AFTER DELETE ON transfer_members WHEN OLD.kind='pin'
+          BEGIN DELETE FROM transfer_seen WHERE subject=OLD.node AND kind='pin'; END;
+        CREATE TRIGGER IF NOT EXISTS finish_seen_pin AFTER UPDATE OF state ON transfer_members WHEN NEW.kind='pin' AND NEW.state='done'
+          BEGIN DELETE FROM transfer_seen WHERE subject=NEW.node AND kind='pin'; END;
+        CREATE TRIGGER IF NOT EXISTS finish_transfer AFTER UPDATE ON nodes
+          WHEN EXISTS(SELECT 1 FROM transfer_members WHERE node=NEW.id)
+          BEGIN
+            DELETE FROM transfer_members WHERE node=NEW.id AND
+               (NEW.deleted OR NEW.state IN ('replaced','removed','trashed')
+                OR (kind='upload' AND generation!=json_extract(NEW.data,'$.generation'))
+                OR (kind='pin' AND (NOT NEW.pinned OR version!=json_extract(NEW.data,'$.version'))));
+            UPDATE transfer_members SET state='done' WHERE node=NEW.id AND kind='upload' AND NEW.state='clean';
+          END;
+        CREATE TRIGGER IF NOT EXISTS discard_transfer AFTER DELETE ON nodes BEGIN
+            DELETE FROM transfer_members WHERE node=OLD.id;
+        END;
     "#)?;
     if previous < 2 {
         c.execute_batch(
@@ -228,6 +268,33 @@ pub fn list(c: &Connection, p: &str) -> Result<Vec<Node>> {
         "SELECT data FROM nodes WHERE parent=? AND deleted=0 ORDER BY name",
         [lower(p)],
     )
+}
+/// Pin intent survives a failed or interrupted download. Only current-version
+/// blocks and durable local writes count as offline files.
+pub(crate) fn offline_counts(c: &Connection, n: &Node) -> Result<(u64, u64)> {
+    if !n.dir {
+        if !n.pinned || n.virtual_doc() || n.deleted {
+            return Ok((0, 1));
+        }
+        let ready = match n.state.as_str() {
+            "dirty" | "uploading" => true,
+            "clean" => {
+                c.prepare_cached(
+                    "SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=? AND version=?",
+                )?
+                .query_row(params![n.id, n.version], |r| r.get::<_, i64>(0))? as u64
+                    == n.size
+            }
+            _ => false,
+        };
+        return Ok((u64::from(ready), 1));
+    }
+    Ok(c.prepare_cached("SELECT count(*) FILTER (WHERE pinned=1
+           AND json_extract(data,'$.mime') NOT LIKE 'application/vnd.google-apps.%'
+           AND (state IN ('dirty','uploading') OR (state='clean' AND size=(
+              SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=nodes.id AND version=json_extract(nodes.data,'$.version'))))),
+           count(*) FROM nodes WHERE key>=?1||'/' AND key<?1||'0' AND dir=0 AND deleted=0")?
+        .query_row([lower(&n.path).trim_end_matches('/')], |row| Ok((row.get::<_,i64>(0)? as u64,row.get::<_,i64>(1)? as u64)))?)
 }
 pub fn descendants(c: &Connection, p: &str) -> Result<Vec<Node>> {
     let key = lower(p);

@@ -298,6 +298,15 @@ impl Engine {
                 {
                     continue;
                 }
+                let offline_ready = if n.pinned {
+                    let (ready, total) = db::offline_counts(&c, &n)?;
+                    ready == total
+                } else {
+                    false
+                };
+                if f.offline && !offline_ready {
+                    continue;
+                }
                 let path = self.config().windows_path(&n.path);
                 if let Some(m) = &mut path_matcher {
                     let Some((value, _)) = m.matches(std::path::Path::new(&path)) else {
@@ -334,7 +343,7 @@ impl Engine {
                     sources,
                     pinned: n.pinned,
                     readonly: n.readonly,
-                    online_only: !n.dir && !n.pinned && n.state == "clean",
+                    online_only: !n.dir && !offline_ready && n.state == "clean",
                     state: n.state,
                     score,
                 });

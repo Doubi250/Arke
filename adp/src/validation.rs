@@ -33,6 +33,7 @@ struct Receipt {
 }
 pub(crate) struct Trial {
     pub root: String,
+    pub test_letter: Option<char>,
     folder: PathBuf,
     receipts: Mutex<Vec<Receipt>>,
     journal: PathBuf,
@@ -47,6 +48,14 @@ impl Trial {
         let root = format!("/ADP-check-{id}");
         let folder = home.join(format!("validation-{id}"));
         fs::create_dir_all(&folder)?;
+        // An already installed service uses its own credentials and metadata.
+        // Never write the temporary letter to the user's saved mount settings.
+        let drive = folder.join("drive.txt");
+        let test_letter = if drive.try_exists()? {
+            Some(fs::read_to_string(drive)?.trim().parse::<char>()?)
+        } else {
+            None
+        };
         let file = folder.join("receipts.json");
         let receipts = if file.try_exists()? {
             serde_json::from_slice(&fs::read(&file)?)?
@@ -55,6 +64,7 @@ impl Trial {
         };
         Ok(Some(Self {
             root,
+            test_letter,
             folder,
             receipts: Mutex::new(receipts),
             journal: file,

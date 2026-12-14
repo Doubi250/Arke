@@ -637,6 +637,7 @@ pub(crate) enum ViewMode {
 /// Events handled by the tab strip (`Workspace`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExplorerEvent {
+    CloudCenter(Option<PathBuf>),
     OpenInNewTab {
         path: PathBuf,
         activate: bool,

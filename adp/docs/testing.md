@@ -53,6 +53,8 @@ Pop-Location
 
 ## 同包实号验收
 
+功能阶段在同名样本上临时暂停后台、热改两方向限速，核对按需下载与缓存命中计数、整目录手动固定、关闭文件后的待传和恢复后云端回执。结束时还原原策略。请预留服务维护时间。
+
 先按[部署说明](deployment.md)用 `-Validation` 安装，确认旧配置已停写，验收盘符没有占用。只有两个独立、完整授权并就绪的账号均可用时方可执行。先核对身份、容量、索引与待处理队列。下面的命令只针对本机专用目录，样本最终会占用云端回收站空间。请按网络与存储预算确定大小。不要提交 `receipts.json` 或实际路径。
 
 ```powershell
@@ -73,6 +75,10 @@ Google 直接写入成功后，变更列表可能稍后才包含新对象。验�
 顺序复制显式指定 `[IO.FileOptions]::SequentialScan`。PowerShell 把第六个构造参数写成字符串时可能选中布尔型的 `useAsync` 重载。报告中的 `download.streams` 和 `download.ranges` 分别统计持续下载与分段请求。对照时记录实际走过的路径，将未指定顺序提示的结果分开报告。等待测试文件进入索引所用的时间单独打印，读取计时从打开文件开始，包括首次下载和目标文件刷盘。
 
 ## 性能口径
+
+- `adp/tests/benchmark-center.ps1 -Bin $bin -OutputFolder <新目录>` 在隔离盘生成 882 项和 1 万项待传。使用同包桌面和服务、真实 GPUI 窗口、每项预热后 30 次。从操作开始计至数据就绪后的帧边界。外部写入延迟包含本机保存时间。P95 门槛分别为概览 300 ms、设置 100 ms、筛选 200 ms、进度反馈 1000 ms。结果附二进制哈希和每次的原始记录。
+- `cargo test --manifest-path adp/Cargo.toml --release --locked --lib loopback_ -- --ignored --nocapture --test-threads=1` 对比两账号及四账号的 64 KiB/s 和 5 MB/s 双向流量。计时 60 秒，目标为设置值的 90%–105%，客户端与对端计量偏差 ≤ 5%。前台与手动两类另测 30 组限速并暂停和不限速的配对，吞吐中位数目标 ≥ 90%。
+- `cargo test --manifest-path adp/Cargo.toml --release --locked --lib queue_10000_benchmark -- --ignored --nocapture` 单测服务端查询耗时。开发阶段可另用 `cargo build -p arke-app --features drive-preview --bin arke` 和 `adp/tests/preview-center.ps1 -OutputFolder <新目录> -Theme dark -Scale 200` 检查主题和缩放。
 
 - `adp/tests/benchmark-io.ps1 -Bin $bin -Drive W -MiB 1024 -Trials 7` 使用单独的本机模拟后端，比较同一物理卷的热读 T1 和含刷盘本地写入 T2。`-HotOnly` 单测热读，`-Online` 观察后台并发影响。
 - `adp/tests/benchmark-desktop.ps1 -Bin $bin -OutputFolder <新目录> -Thumbnails` 在桌面测文件列表与网格。记录打开目录的时间、30 次刷新 P50 和 P95、滚动长帧及与物理盘的差值。万项目录额外延迟目标 100 ms。百万项索引另测。

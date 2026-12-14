@@ -90,6 +90,14 @@ media_loaded: {}",
                 );
                 if let Some(bench) = &self.bench {
                     bench.write_report(&header);
+                    #[cfg(windows)]
+                    if std::env::var_os("ARKE_BENCH_CLOUD").as_deref()
+                        == Some(std::ffi::OsStr::new("1"))
+                        && let Some(out) = bench.cloud_output()
+                    {
+                        crate::workspace::benchmark_cloud(window, cx, out);
+                        return;
+                    }
                 }
                 #[cfg(all(windows, feature = "drive-preview"))]
                 if let Some(folder) = std::env::var_os("ARKE_DRIVE_PREVIEW") {
@@ -148,6 +156,37 @@ fn capture_demo(window: &Window, cx: &gpui::App, folder: std::path::PathBuf) {
                     .await?;
                 if status["demo"] != true || status["mounted"] != true {
                     return Err(std::io::Error::other("requires a mounted lab volume"));
+                }
+                if folder.join("center").is_dir() {
+                    for key in [
+                        "overview",
+                        "queue",
+                        "issues",
+                        "cloud-members",
+                        "cloud-status",
+                        "cloud-bandwidth",
+                        "cloud-usage",
+                        "cloud-show-accounts",
+                        "cloud-grants",
+                    ] {
+                        cx.update(|window, cx| {
+                            if let Some(Some(root)) = window.root::<crate::workspace::Workspace>() {
+                                root.update(cx, |ws, cx| ws.preview_drive(key, window, cx));
+                            }
+                        })
+                        .map_err(std::io::Error::other)?;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1000))
+                            .await;
+                        let frame = cx
+                            .update(|window, _| window.render_to_image())
+                            .map_err(std::io::Error::other)?
+                            .map_err(std::io::Error::other)?;
+                        frame
+                            .save(folder.join("center").join(format!("{key}.png")))
+                            .map_err(std::io::Error::other)?;
+                    }
+                    return Ok(());
                 }
                 for (file, section) in [
                     ("browser.png", None),

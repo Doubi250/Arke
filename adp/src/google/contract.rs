@@ -129,6 +129,7 @@ impl Rig {
             media: format!("{base}/upload/drive/v3"),
             metadata: Default::default(),
             downloads: Default::default(),
+            uploads: Default::default(),
             thumbnails: Default::default(),
         };
         Ok(Self {
@@ -517,6 +518,44 @@ fn pages_removals_quota_capabilities_and_byte_ranges() -> Result<()> {
     );
     Ok(())
 }
+#[test]
+fn scoped_http_counts_payloads_but_not_probes_or_metadata() -> Result<()> {
+    use crate::{lab_tests::lab, traffic::Lane};
+    let (_tmp, _provider, p) = lab(2)?;
+    let r = Rig::authorized(vec![
+        (308, "Range: bytes=0-8388607\r\n", ""),
+        ok(DONE),
+        (206, "Content-Range: bytes 2-4/7\r\n", "cde"),
+        (206, "Content-Range: bytes 0-2/7\r\n", "abc"),
+    ])?;
+    let source = r.dir.path().join("content");
+    fs::write(&source, vec![9u8; BLOCK as usize + 13])?;
+    let n = Node::new("/sample.bin", false);
+    let endpoint = format!("{}/session", r.base);
+    let g = &r.google;
+    let uploaded = p.traffic.run(Lane::Background, &n, || {
+        g.resume("A", &endpoint, &source, 0, true, &|_, _| Ok(()))
+    })?;
+    assert_eq!(uploaded.size(), BLOCK + 13);
+    let manual = p
+        .traffic
+        .run(Lane::Manual, &n, || g.range("A", "unitID", 2, 3))?;
+    let foreground = p
+        .traffic
+        .run(Lane::Foreground, &n, || g.range("A", "unitID", 0, 3))?;
+    assert_eq!(manual, b"cde");
+    assert_eq!(foreground, b"abc");
+    let requests = r.requests()?;
+    assert!(requests[2].body.is_empty());
+    assert_eq!(requests[3].body, vec![9u8; 13]);
+    let totals = p.traffic.summary();
+    assert_eq!(totals["background"]["up_bytes"], 13);
+    assert_eq!(totals["background"]["down_bytes"], 0);
+    assert_eq!(totals["foreground"]["down_bytes"], 3);
+    assert_eq!(totals["manual"]["down_bytes"], 3);
+    Ok(())
+}
+
 #[test]
 fn resumable_create_probe_and_expiry() -> Result<()> {
     let r = Rig::authorized(vec![

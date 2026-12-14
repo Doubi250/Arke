@@ -176,6 +176,9 @@ impl Workspace {
             return;
         };
         match event {
+            ExplorerEvent::CloudCenter(path) => {
+                self.open_cloud(path.clone(), crate::adp::panel::View::Files, window, cx);
+            }
             ExplorerEvent::OpenInNewTab { path, activate } => {
                 self.open_child_tab(tab_ix, path.clone(), *activate, window, cx);
             }

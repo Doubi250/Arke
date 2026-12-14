@@ -147,6 +147,50 @@ pub(super) fn sub_row_with(
     search::light(row, lit)
 }
 
+/// Compound editors move below their label when the row is too narrow. Keep
+/// title, description, accessibility scope and search highlighting together.
+pub(super) fn adaptive_row(
+    icon: impl Into<Option<Icon>>,
+    title: impl Into<SharedString>,
+    desc: Option<Cow<'static, str>>,
+    control: AnyElement,
+) -> AnyElement {
+    let icon = icon.into();
+    let title = title.into();
+    let a11y = crate::a11y::active();
+    let spoken = desc.as_ref().map(|d| SharedString::from(d.to_string()));
+    let lit = search::note(&title, spoken.as_deref());
+    let row = div()
+        .px(theme::s_16())
+        .pb(theme::s_12())
+        .when(icon.is_some(), |d| d.pt(theme::s_12()).min_h(card_min_h()))
+        .when(icon.is_none(), |d| {
+            d.pl(theme::s_16() + icon_col() + theme::s_16())
+        })
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(theme::s_8())
+        .when(a11y, |d| {
+            d.child(crate::a11y::described_scope(title.clone(), spoken))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(theme::scaled_px(200.))
+                .max_w_full()
+                .gap(theme::s_16())
+                .items_center()
+                .children(icon.map(|i| row_icon(i, theme::text_muted())))
+                .child(row_text(title, desc.map(row_desc))),
+        )
+        .children(reset::take_reset(false))
+        .child(div().min_w_0().max_w_full().child(control))
+        .when(a11y, |d| d.child(crate::a11y::end_label_scope()));
+    search::light(row, lit)
+}
+
 /// A text box for an external program's command line (`external.rs`), as wide as the update
 /// route's.
 pub(super) fn command_field((input, focused): (&Entity<TextInput>, bool)) -> AnyElement {

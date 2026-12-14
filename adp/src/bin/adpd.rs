@@ -88,8 +88,6 @@ fn maintenance(pool: Arc<Engine>) {
                                 let _permit = p.storage.read();
                                 if let Err(e) = p.sync_account(&a.alias, false) {
                                     eprintln!("sync {}: {e:#}", a.alias);
-                                } else if let Err(e) = p.refresh_pins(&a.alias) {
-                                    eprintln!("pin {}: {e:#}", a.alias);
                                 }
                             }),
                         );
@@ -106,6 +104,33 @@ fn maintenance(pool: Arc<Engine>) {
     }
     for worker in workers.into_values() {
         let _ = worker.join();
+    }
+}
+fn refill(pool: Arc<Engine>) {
+    while !pool.stop.load(Ordering::Relaxed) {
+        if let Err(e) = pool.prune_batches() {
+            eprintln!("transfer groups: {e:#}");
+        }
+        if pool.online() && !pool.background_paused() {
+            let members = db::accounts(&pool.db.lock());
+            match members {
+                Ok(accounts) => {
+                    for account in accounts.into_iter().filter(|a| a.active()) {
+                        let _storage = pool.storage.read();
+                        if let Err(e) = pool.refresh_pins(&account.alias) {
+                            eprintln!("pin {}: {e:#}", account.alias);
+                        }
+                    }
+                }
+                Err(e) => eprintln!("offline queue: {e:#}"),
+            }
+        }
+        for _ in 0..20 {
+            if pool.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
     }
 }
 fn main() -> Result<()> {
@@ -172,6 +197,12 @@ fn run(home: std::path::PathBuf, headless: bool, service: bool) -> Result<()> {
     }
     let p = pool.clone();
     jobs.push(thread::spawn(move || maintenance(p)));
+    let p = pool.clone();
+    jobs.push(thread::spawn(move || refill(p)));
+    for _ in 0..2 {
+        let p = pool.clone();
+        jobs.push(thread::spawn(move || p.pin_worker()));
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

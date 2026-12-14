@@ -152,6 +152,7 @@ pub(super) enum GroupId {
     CloudNavigation,
     CloudAccounts,
     CloudPlacement,
+    CloudBandwidth,
     CloudStorage,
     CloudAccess,
     AboutHead,
@@ -331,11 +332,12 @@ pub(super) static GROUPS: &[GroupDef] = &[
         PageId::Integration,
         Some("settings.group_programs"),
     ),
-    GroupDef::boxed(G::CloudOverview, P::Cloud, Some("adp.overview")),
-    GroupDef::boxed(G::CloudNavigation, P::Cloud, Some("adp.navigation")),
     GroupDef::boxed(G::CloudAccounts, P::Cloud, Some("adp.accounts")),
+    GroupDef::boxed(G::CloudOverview, P::Cloud, Some("adp.overview")),
     GroupDef::boxed(G::CloudPlacement, P::Cloud, Some("adp.sync_group")),
+    GroupDef::boxed(G::CloudBandwidth, P::Cloud, Some("adp.background")),
     GroupDef::boxed(G::CloudStorage, P::Cloud, Some("adp.storage")),
+    GroupDef::boxed(G::CloudNavigation, P::Cloud, Some("adp.navigation")),
     GroupDef::boxed(G::CloudAccess, P::Cloud, Some("adp.access")),
     GroupDef::bare(GroupId::AboutHead, PageId::About),
     GroupDef::boxed(GroupId::AboutRows, PageId::About, None),
@@ -1307,6 +1309,52 @@ pub(super) static ROWS: &[Row] = &[
     .holds(plain!(external_copy, |s| command_words(&s.external_copy))),
     // Service settings have their own revision. Arke's global reset must leave accounts and files alone.
     Row::new(
+        (P::Cloud, G::CloudAccounts, 10),
+        "cloud-members",
+        "adp.members",
+        cloud::members,
+    )
+    .windows()
+    .words(&[
+        "google drive",
+        "adp.page",
+        "adp.accounts",
+        "adp.reauth",
+        "oauth",
+    ]),
+    Row::new(
+        (P::Cloud, G::CloudAccounts, 20),
+        "cloud-add",
+        "adp.add",
+        cloud::add,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudAccounts, 30),
+        "cloud-alias",
+        "adp.alias",
+        cloud::alias,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudAccounts, 40),
+        "cloud-reserve",
+        "adp.reserve",
+        cloud::reserve,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudAccounts, 50),
+        "cloud-remove",
+        "adp.remove",
+        cloud::remove,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
         (P::Cloud, G::CloudOverview, 10),
         "cloud-status",
         "adp.status",
@@ -1355,6 +1403,90 @@ pub(super) static ROWS: &[Row] = &[
     .windows()
     .words(&["google drive", "adp.page"]),
     Row::new(
+        (P::Cloud, G::CloudPlacement, 10),
+        "cloud-placement",
+        "adp.placement",
+        cloud::placement,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudPlacement, 20),
+        "cloud-write-mode",
+        "adp.write_mode",
+        cloud::write_mode,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudBandwidth, 10),
+        "cloud-bandwidth",
+        "adp.background",
+        cloud::background,
+    )
+    .windows()
+    .words(&["google drive", "adp.pause_bg", "adp.resume_bg"]),
+    Row::new(
+        (P::Cloud, G::CloudBandwidth, 20),
+        "cloud-up-bps",
+        "adp.up_limit",
+        cloud::upload_limit,
+    )
+    .windows()
+    .words(&[
+        "google drive",
+        "adp.bandwidth",
+        "adp.background",
+        "MB/s",
+        "MiB/s",
+    ]),
+    Row::new(
+        (P::Cloud, G::CloudBandwidth, 30),
+        "cloud-down-bps",
+        "adp.down_limit",
+        cloud::download_limit,
+    )
+    .windows()
+    .words(&[
+        "google drive",
+        "adp.bandwidth",
+        "adp.background",
+        "MB/s",
+        "MiB/s",
+    ]),
+    Row::new(
+        (P::Cloud, G::CloudStorage, 10),
+        "cloud-usage",
+        "adp.usage",
+        cloud::usage,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudStorage, 20),
+        "cloud-cache-path",
+        "adp.cache_path",
+        cloud::cache_path,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudStorage, 30),
+        "cloud-cache-limit",
+        "adp.cache_limit",
+        cloud::cache_limit,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudStorage, 40),
+        "cloud-cleanup",
+        "adp.cleanup",
+        cloud::cleanup,
+    )
+    .windows()
+    .words(&["google drive", "adp.page"]),
+    Row::new(
         (P::Cloud, G::CloudNavigation, 10),
         "cloud-show-accounts",
         "adp.show_accounts",
@@ -1399,100 +1531,6 @@ pub(super) static ROWS: &[Row] = &[
         "cloud-trash",
         "adp.trash",
         cloud::trash,
-    )
-    .windows()
-    .words(&["google drive", "adp.page"]),
-    Row::new(
-        (P::Cloud, G::CloudAccounts, 10),
-        "cloud-members",
-        "adp.members",
-        cloud::members,
-    )
-    .windows()
-    .words(&[
-        "google drive",
-        "adp.page",
-        "adp.accounts",
-        "adp.reauth",
-        "oauth",
-    ]),
-    Row::new(
-        (P::Cloud, G::CloudAccounts, 20),
-        "cloud-add",
-        "adp.add",
-        cloud::add,
-    )
-    .windows()
-    .words(&["google drive", "adp.page"]),
-    Row::new(
-        (P::Cloud, G::CloudAccounts, 30),
-        "cloud-alias",
-        "adp.alias",
-        cloud::alias,
-    )
-    .windows()
-    .words(&["google drive", "adp.page"]),
-    Row::new(
-        (P::Cloud, G::CloudAccounts, 40),
-        "cloud-reserve",
-        "adp.reserve",
-        cloud::reserve,
-    )
-    .windows()
-    .words(&["google drive", "adp.page"]),
-    Row::new(
-        (P::Cloud, G::CloudAccounts, 50),
-        "cloud-remove",
-        "adp.remove",
-        cloud::remove,
-    )
-    .windows()
-    .words(&["google drive", "adp.page"]),
-    Row::new(
-        (P::Cloud, G::CloudPlacement, 10),
-        "cloud-placement",
-        "adp.placement",
-        cloud::placement,
-    )
-    .windows()
-    .words(&["google drive", "adp.page"]),
-    Row::new(
-        (P::Cloud, G::CloudPlacement, 20),
-        "cloud-write-mode",
-        "adp.write_mode",
-        cloud::write_mode,
-    )
-    .windows()
-    .words(&["google drive", "adp.page"]),
-    Row::new(
-        (P::Cloud, G::CloudStorage, 10),
-        "cloud-usage",
-        "adp.usage",
-        cloud::usage,
-    )
-    .windows()
-    .words(&["google drive", "adp.page"]),
-    Row::new(
-        (P::Cloud, G::CloudStorage, 20),
-        "cloud-cache-path",
-        "adp.cache_path",
-        cloud::cache_path,
-    )
-    .windows()
-    .words(&["google drive", "adp.page"]),
-    Row::new(
-        (P::Cloud, G::CloudStorage, 30),
-        "cloud-cache-limit",
-        "adp.cache_limit",
-        cloud::cache_limit,
-    )
-    .windows()
-    .words(&["google drive", "adp.page"]),
-    Row::new(
-        (P::Cloud, G::CloudStorage, 40),
-        "cloud-cleanup",
-        "adp.cleanup",
-        cloud::cleanup,
     )
     .windows()
     .words(&["google drive", "adp.page"]),
@@ -1667,6 +1705,11 @@ pub(super) fn draw_page(
                 .children(rows)
                 .into_any_element(),
         };
+        let section = if group.page == PageId::Cloud {
+            cloud::anchored(group.title.unwrap_or_default(), section, p)
+        } else {
+            section
+        };
         out.push(match group.needs {
             Some(on) => needs(on(p.s), section),
             None => section,
@@ -1689,10 +1732,17 @@ fn draw_row(
         .value()
         .map(|_| reset::Mark::new(row, row.modified(p.s), p.panel, cx));
     search::keywords(row.keywords);
+    search::cloud_key((row.page == PageId::Cloud).then_some(row.key));
     reset::begin(mark.clone());
     let drawn = (row.draw)(p, cx);
     reset::end();
     search::keywords(&[]);
+    search::cloud_key(None);
+    let drawn = if row.page == PageId::Cloud {
+        cloud::anchored(row.key, drawn, p)
+    } else {
+        drawn
+    };
     Some(match mark {
         Some(mark) => reset::wrap(drawn, &mark, p.panel, cx),
         None => drawn,

@@ -97,7 +97,7 @@ impl Engine {
         )
     }
     pub fn sync_next(&self) -> Result<bool> {
-        if !self.online() {
+        if !self.online() || self.background_paused() {
             return Ok(false);
         }
         let items: Vec<Node> = db::many(
@@ -124,16 +124,16 @@ impl Engine {
             if self.handles.lock().contains_key(&n.id) || self.active.lock().contains(&n.id) {
                 continue;
             }
-            if self.process(&n.id)? {
+            if self.process_mode(&n.id, false, crate::traffic::Lane::Background)? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
     pub fn process(&self, id: &str) -> Result<bool> {
-        self.process_mode(id, false)
+        self.process_mode(id, false, crate::traffic::Lane::Manual)
     }
-    fn process_mode(&self, id: &str, explicit: bool) -> Result<bool> {
+    fn process_mode(&self, id: &str, explicit: bool, lane: crate::traffic::Lane) -> Result<bool> {
         ensure!(self.online(), "offline");
         let n = {
             let c = self.db.lock();
@@ -154,10 +154,13 @@ impl Engine {
         };
         // Keep the claim through error publication. Otherwise a second worker can
         // start the same generation while the first is still committing a retry.
-        let result = self.run_claimed(&n);
+        let result = self.traffic.run(lane, &n, || self.run_claimed(&n));
         self.active.lock().remove(id);
         self.notify(&n.path);
-        result
+        match result {
+            Err(e) if e.is::<crate::traffic::Parked>() => Ok(false),
+            other => other,
+        }
     }
     pub fn flush_windows(&self, id: &str) -> Result<()> {
         let _stat = self.metrics.flush(0);
@@ -171,7 +174,8 @@ impl Engine {
         }
         ensure!(self.online(), std::io::Error::from_raw_os_error(1231));
         let start = std::time::Instant::now();
-        while !self.process_mode(id, true)? {
+        let _priority = self.traffic.demand(id);
+        while !self.process_mode(id, true, crate::traffic::Lane::Foreground)? {
             let current = self.get(id)?;
             if current.state == "clean" && current.generation >= n.generation {
                 return Ok(());
@@ -204,6 +208,17 @@ impl Engine {
             _ => self.push(n),
         };
         if let Err(e) = op {
+            if e.is::<crate::traffic::Parked>() {
+                // Retain the encrypted session and server offset. No failure, backoff or
+                // new reservation. A newer local edit already owns its own queue state.
+                let c = self.db.lock();
+                let mut current = db::node(&c, id)?;
+                if current.generation == n.generation && current.state == "uploading" {
+                    current.state = n.state.clone();
+                    db::save(&c, &current)?;
+                }
+                return Err(e);
+            }
             let msg = format!("{e:#}");
             let state = if msg.contains("conflict:") {
                 "conflict"
@@ -242,7 +257,10 @@ impl Engine {
     }
     pub fn retry(&self, id: &str) -> Result<()> {
         let c = self.db.lock();
-        let mut n = db::node(&c, id)?;
+        Self::retry_on(&c, id)
+    }
+    pub(crate) fn retry_on(c: &rusqlite::Connection, id: &str) -> Result<()> {
+        let mut n = db::node(c, id)?;
         ensure!(
             matches!(n.state.as_str(), "retry" | "blocked"),
             "only failed operations can be retried"
@@ -258,9 +276,12 @@ impl Engine {
             .to_string();
         n.message.clear();
         n.updated = now();
-        db::save(&c, &n)
+        db::save(c, &n)
     }
     pub fn retry_due(&self) -> Result<()> {
+        if self.background_paused() {
+            return Ok(());
+        }
         let rows: Vec<Node> = db::many(
             &self.db.lock(),
             "SELECT data FROM nodes WHERE state='retry' AND updated<? LIMIT 128",
@@ -582,9 +603,8 @@ impl Engine {
         } else {
             (reserve()?, digest()?)
         };
-        self.uploads.run(&u.account, || {
-            self.send_reserved(n, detail, body, forced, &u, digest)
-        })
+        crate::traffic::checkpoint()?;
+        self.send_reserved(n, detail, body, forced, &u, digest)
     }
     fn send_reserved(
         &self,
@@ -671,9 +691,12 @@ impl Engine {
                 Some(crypt(secret.as_bytes(), true)?)
             };
             self.db.lock().execute(
-                "UPDATE uploads SET session=?,done=? WHERE node=?",
-                params![enc, done as i64, n.id],
+                "UPDATE uploads SET session=?,done=? WHERE node=? AND generation=?",
+                params![enc, done as i64, n.id, n.generation as i64],
             )?;
+            if done < n.size {
+                crate::traffic::checkpoint()?;
+            }
             ensure!(
                 self.online() && !self.stop.load(std::sync::atomic::Ordering::Relaxed),
                 "retry: transfer suspended"

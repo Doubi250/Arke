@@ -1,7 +1,7 @@
 //! Read-through range cache. No dirty data is ever a candidate for eviction.
 use crate::{
     db,
-    engine::{Engine, bucket, persist},
+    engine::{Engine, persist},
     model::*,
 };
 use anyhow::{Context, Result, ensure};
@@ -146,11 +146,13 @@ fn read_at(file: &fs::File, mut offset: u64, mut out: &mut [u8]) -> Result<()> {
 // verify revisions and commit blocks while those four receive data.
 pub const READ_AHEAD_WORKERS: u64 = 6;
 pub(crate) const READ_AHEAD_QUEUE: u64 = 2 * READ_AHEAD_WORKERS;
+pub(crate) type BlockLocks =
+    std::collections::HashMap<(String, u64), std::sync::Weak<parking_lot::Mutex<()>>>;
 
 impl Engine {
     /// Resolve only the requested slice on a hit. Sequential Win32 reads often ask for
     /// 64 KiB at a time, so reading the entire 8 MiB block on every call is expensive.
-    fn block(&self, n: &Node, part: u64, skip: u64, out: &mut [u8]) -> Result<()> {
+    pub(crate) fn block(&self, n: &Node, part: u64, skip: u64, out: &mut [u8]) -> Result<()> {
         self.read_block(n, part, skip, out, &OpenReads::default())
     }
     fn read_block(
@@ -164,7 +166,26 @@ impl Engine {
         if let Some(f) = reads.lookup(n, Some(part)) {
             return read_at(&f, skip, out);
         }
-        let _single = self.blocks[(bucket(&n.id) + part as usize) % 127].lock();
+        // A slow background fill must not block an unrelated file on the same hash stripe.
+        let single = {
+            let mut map = self.blocks.lock();
+            if map.len() > 128 {
+                map.retain(|_, v| v.strong_count() > 0);
+            }
+            let entry = map.entry((n.id.clone(), part)).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = std::sync::Arc::new(parking_lot::Mutex::new(()));
+                *entry = std::sync::Arc::downgrade(&lock);
+                lock
+            })
+        };
+        let mut _demand = None;
+        let _single = single.try_lock().unwrap_or_else(|| {
+            if !crate::traffic::background() {
+                _demand = Some(self.traffic.demand(&n.id));
+            }
+            single.lock()
+        });
         let path = self.cache_file(n, part);
         let begin = part * BLOCK;
         let count = BLOCK.min(n.size.saturating_sub(begin));
@@ -180,30 +201,50 @@ impl Engine {
             Err(e) if e.kind() == ErrorKind::NotFound => false,
             Err(e) => return Err(e.into()),
         };
+        let mut pin_commit = None;
         if !hit {
             ensure!(self.online(), std::io::Error::from_raw_os_error(1231));
             let account = db::account(&self.db.lock(), &n.account)?;
             ensure!(account.active(), "account paused or needs sign-in");
             self.space(count)?;
             let _stat = self.metrics.download(count);
-            let data = if let Some(data) = reads.next_block(self, n, part, out.len())? {
-                data
+            let fetch = || -> Result<Vec<u8>> {
+                let data = if let Some(data) = reads.next_block(self, n, part, out.len())? {
+                    data
+                } else {
+                    let _request = self.metrics.range_fetch(count);
+                    let data = self.drive.range(&n.account, &n.remote, begin, count)?;
+                    // Each independent HTTP response needs its own version check.
+                    let after = self
+                        .drive
+                        .stat(&n.account, &n.remote)?
+                        .context("remote file no longer available")?;
+                    ensure!(
+                        !after.trashed && after.matches_version(&n.version),
+                        "file changed during read, refresh the folder"
+                    );
+                    data
+                };
+                Ok(data)
+            };
+            let data = if crate::traffic::scoped() {
+                fetch()?
             } else {
-                let _request = self.metrics.range_fetch(count);
-                let data = self.drive.range(&n.account, &n.remote, begin, count)?;
-                // Each independent HTTP response needs its own version check.
-                let after = self
-                    .drive
-                    .stat(&n.account, &n.remote)?
-                    .context("remote file no longer available")?;
-                ensure!(
-                    !after.trashed && after.matches_version(&n.version),
-                    "file changed during read, refresh the folder"
-                );
-                data
+                self.traffic
+                    .run(crate::traffic::Lane::Foreground, n, fetch)?
             };
             ensure!(data.len() as u64 == count, "short remote read");
-            let current = self.get(&n.id)?;
+            let current = if n.pinned && out.is_empty() {
+                let db = self.db.lock();
+                let current = db::node(&db, &n.id)?;
+                if !current.pinned || current.state != "clean" {
+                    return Ok(());
+                }
+                pin_commit = Some(db);
+                current
+            } else {
+                self.get(&n.id)?
+            };
             ensure!(
                 !current.deleted && current.version == n.version && current.remote == n.remote,
                 "file changed during read, refresh the folder"
@@ -212,8 +253,8 @@ impl Engine {
             out.copy_from_slice(&data[skip as usize..skip as usize + out.len()]);
         }
         // Bound LRU write amplification on the hot path.
-        self.db
-            .lock()
+        pin_commit
+            .unwrap_or_else(|| self.db.lock())
             .prepare_cached(
                 "INSERT INTO blocks VALUES(?,?,?,?,?)
           ON CONFLICT(node,version,part) DO UPDATE SET touched=excluded.touched,bytes=excluded.bytes
@@ -285,6 +326,34 @@ impl Engine {
         }
         Ok(())
     }
+    pub(crate) fn recover_pins(&self, c: &rusqlite::Connection) -> Result<()> {
+        let mut q=c.prepare("SELECT n.data,b.part,b.bytes FROM nodes n INDEXED BY pins JOIN blocks b ON b.node=n.id AND b.version=json_extract(n.data,'$.version')
+            WHERE n.pinned=1 AND n.dir=0 AND n.deleted=0 AND n.state='clean'")?;
+        let mut rows = q.query([])?;
+        let mut invalid = Vec::new();
+        while let Some(r) = rows.next()? {
+            let n: Node = serde_json::from_str(r.get_ref(0)?.as_str()?)?;
+            let part: i64 = r.get(1)?;
+            let expected = r.get::<_, i64>(2)? as u64;
+            match self.cache_file(&n, part as u64).metadata() {
+                Ok(meta) if meta.len() == expected => continue,
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                _ => invalid.push((n.id, n.version, part)),
+            }
+        }
+        if !invalid.is_empty() {
+            let tx = c.unchecked_transaction()?;
+            for (id, version, part) in invalid {
+                tx.execute(
+                    "DELETE FROM blocks WHERE node=? AND version=? AND part=?",
+                    params![id, version, part],
+                )?;
+                tx.execute("UPDATE transfer_members SET state='queued' WHERE node=? AND version=? AND kind='pin' AND state='done'",params![id,version])?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
     pub fn cache_bytes(&self, n: &Node) -> Result<u64> {
         Ok(self.db.lock().query_row(
             "SELECT COALESCE(SUM(bytes),0) FROM blocks WHERE node=? AND version=?",
@@ -313,13 +382,21 @@ impl Engine {
                 let mut v = db::node(&tx, &n.id)?;
                 v.pinned = value;
                 db::save(&tx, &v)?;
+                if !value {
+                    tx.execute(
+                        "DELETE FROM transfer_members WHERE node=? AND kind='pin'",
+                        [&v.id],
+                    )?;
+                }
             }
             tx.commit()?;
         }
         for n in &nodes {
             if value && !n.dir && !n.virtual_doc() && n.state == "clean" {
                 for part in 0..n.size.div_ceil(BLOCK) {
-                    if let Err(e) = self.block(n, part, 0, &mut []) {
+                    if let Err(e) = self.traffic.run(crate::traffic::Lane::Manual, n, || {
+                        self.block(n, part, 0, &mut [])
+                    }) {
                         let c = self.db.lock();
                         let tx = c.unchecked_transaction()?;
                         for old in &nodes {
@@ -342,8 +419,12 @@ impl Engine {
     /// Called after change-feed updates. Pins survive a reboot and follow new
     /// revisions and new files underneath an offline directory.
     pub fn refresh_pins(&self, alias: &str) -> Result<()> {
+        if self.background_paused() {
+            return Ok(());
+        }
         let pending:Vec<Node>=db::many(&self.db.lock(),
             "SELECT data FROM nodes WHERE account=? AND pinned=1 AND dir=0 AND deleted=0 AND state='clean'
+             AND NOT EXISTS(SELECT 1 FROM transfer_members WHERE node=nodes.id AND kind='pin')
              AND size > (SELECT COALESCE(sum(bytes),0) FROM blocks WHERE node=nodes.id AND version=json_extract(nodes.data,'$.version'))",
             [alias])?;
         let mut failure = None;
@@ -359,7 +440,12 @@ impl Engine {
                 if !current.pinned || current.version != n.version || current.state != "clean" {
                     break;
                 }
-                if let Err(e) = self.block(&n, part, 0, &mut []) {
+                if let Err(e) = self.traffic.run(crate::traffic::Lane::Background, &n, || {
+                    self.block(&n, part, 0, &mut [])
+                }) {
+                    if e.is::<crate::traffic::Parked>() {
+                        return Ok(());
+                    }
                     self.events.publish(
                         "pin.error",
                         serde_json::json!({"id":n.id,"message":e.to_string()}),

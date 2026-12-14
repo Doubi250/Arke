@@ -28,6 +28,7 @@ use crate::settings::{SettingsStore, TabLayout};
 use crate::theme::{self, UiFont as _};
 
 mod arrange;
+mod cloud_page;
 mod dialogs;
 mod drag_watch;
 mod edit_layout;
@@ -64,6 +65,8 @@ mod tabs;
 mod tabstrip;
 mod title_bar;
 mod tooltips;
+#[cfg(windows)]
+pub(crate) use cloud_page::benchmark::benchmark_cloud;
 // The uninstaller is Windows-only (`crate::uninstall`).
 #[cfg(windows)]
 mod uninstall_page;

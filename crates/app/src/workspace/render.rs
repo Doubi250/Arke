@@ -64,6 +64,7 @@ impl Render for Workspace {
         self.home_sync_favorite_images(window, cx);
         self.sync_history_pages(cx);
         self.whats_new_follow_navigation(cx);
+        self.cloud_follow_navigation(window, cx);
         self.welcome_follow_navigation(cx);
         // Once the pages followed the navigation: what the tab shows now is settled.
         self.keys_follow_content(window, cx);
@@ -387,7 +388,9 @@ impl Workspace {
                 None => match self.render_home_page(window, cx) {
                     Some(page) => page,
                     None => {
-                        if let Some(page) = self.render_whats_new_page(window, cx) {
+                        if let Some(page) = self.render_cloud_page(window, cx) {
+                            page
+                        } else if let Some(page) = self.render_whats_new_page(window, cx) {
                             page
                         } else if let Some(page) = self.render_welcome_page(window, cx) {
                             page

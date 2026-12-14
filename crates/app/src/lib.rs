@@ -523,6 +523,24 @@ fn app_main(mut args: Args) {
             },
             cx,
         );
+        #[cfg(all(windows, feature = "drive-preview"))]
+        if bench.is_some()
+            && let Some(folder) = std::env::var_os("ARKE_DRIVE_PREVIEW")
+            && let Ok(raw) =
+                std::fs::read(std::path::PathBuf::from(folder).join("preview-settings.json"))
+            && let Ok(look) = serde_json::from_slice::<settings::Settings>(&raw)
+        {
+            store.update(cx, |store, cx| {
+                store.update(
+                    |s| {
+                        s.theme = look.theme;
+                        s.ui_scale = look.ui_scale.clamp(75, 200);
+                        s.language = look.language;
+                    },
+                    cx,
+                )
+            });
+        }
         // Keys, with the shortcuts changed in Settings
         commands::init(&store, cx);
         // Per-folder views, next to the settings file; benchmarks keep them in memory only

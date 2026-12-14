@@ -296,6 +296,9 @@ impl Recorder {
         if let Ok(meta) = std::fs::metadata(&path)
             && meta.is_file()
         {
+            if super::finished(hr) {
+                p.copied_to(&path);
+            }
             p.bytes
                 .fetch_add(meta.len(), std::sync::atomic::Ordering::Relaxed);
         }

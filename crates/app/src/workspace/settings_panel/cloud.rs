@@ -13,7 +13,7 @@ use rust_i18n::t;
 use serde_json::{Value, json};
 
 use super::registry::PageId;
-use super::rows::{card, choice_with, command_field, needs, sub_row};
+use super::rows::{adaptive_row as card, choice_with, needs};
 use super::{Page, SettingsPanel};
 use crate::adp;
 use crate::assets::Icon;
@@ -22,10 +22,14 @@ use crate::text_input::TextInput;
 use crate::theme;
 
 mod accounts;
+mod bandwidth;
+mod navigation;
+pub(super) use bandwidth::{background, download_limit, upload_limit};
+pub(super) use navigation::anchored;
 mod controls;
 mod storage;
 pub(super) use accounts::{add, alias, members, remove, reserve};
-use controls::{button, field, line, select, setting, stack, toggle};
+use controls::{button, field, line, select, setting, stack, sub_row, toggle};
 pub(super) use storage::{
     cache_limit, cache_path, cleanup, grant, grants, placement, usage, write_mode,
 };
@@ -35,6 +39,8 @@ type Label = Cow<'static, str>;
 type Cx<'a> = Context<'a, SettingsPanel>;
 
 pub(super) struct State {
+    anchors: std::rc::Rc<navigation::Anchors>,
+    speed: bandwidth::Fields,
     status: Value,
     stats: Value,
     busy: bool,
@@ -72,9 +78,12 @@ fn put(input: &Entity<TextInput>, text: String, cx: &mut App) {
 
 impl State {
     pub(super) fn new(cx: &mut Cx<'_>) -> Self {
+        let speed = bandwidth::Fields::new(cx);
         let mut field =
             |placeholder: String| cx.new(|cx| TextInput::new(placeholder, cx).key_stop());
         Self {
+            anchors: std::rc::Rc::default(),
+            speed,
             status: Value::Null,
             stats: Value::Null,
             busy: false,
@@ -133,6 +142,7 @@ impl State {
         put(&self.reserve, amount.to_string(), cx);
     }
     fn reset_inputs(&mut self, cx: &mut App) {
+        self.speed.refresh(&self.status, cx);
         put(&self.name, value(self.cfg(), "volume_name").into(), cx);
         put(
             &self.limit,
@@ -226,8 +236,6 @@ impl SettingsPanel {
     }
 
     fn fail_drive(&mut self, msg: impl ToString, cx: &mut Cx<'_>) {
-        self.scroll
-            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
         self.drive.error = true;
         self.drive.message = msg.to_string();
         cx.notify();
@@ -285,9 +293,7 @@ impl SettingsPanel {
                     }
                     Ok(reply) if !reply["confirm"].is_null() => {
                         d.remount = Some((reply["confirm"].clone(), reply["plan"].clone()));
-                        panel
-                            .scroll
-                            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+                        d.jump("cloud-status");
                     }
                     Ok(reply) if removing => d.remove = Some(reply),
                     Ok(reply) => {
@@ -424,12 +430,9 @@ pub(super) fn status(p: &Page<'_>, cx: &mut Cx<'_>) -> AnyElement {
                 )
                 .into(),
             ),
-            needs(
-                mounted,
-                button("pool-queue", t!("menu.open"), cx, |_, _, cx| {
-                    adp::panel::open_view(None, adp::panel::View::Transfers, cx);
-                }),
-            ),
+            button("pool-queue", t!("adp.center"), cx, |_, _, cx| {
+                cx.emit(super::SettingsEvent::CloudCenter);
+            }),
         ));
     }
     let notice = if d.busy {
@@ -588,6 +591,7 @@ impl SettingsPanel {
         let changed = self.drive.cfg()["revision"] != data["settings"]["revision"]
             || self.drive.status["pool"] != data["pool"];
         self.drive.status = data;
+        self.drive.speed.refresh(&self.drive.status, cx);
         if changed {
             self.drive.remount = None;
             self.drive.reset_inputs(cx);

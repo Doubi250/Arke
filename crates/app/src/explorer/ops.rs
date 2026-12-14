@@ -719,7 +719,7 @@ impl JobEnv {
             }
             Err(outcome) => return (Ok(outcome), None, false, None, None),
         };
-        let (result, undo) = self.shell.file_op_settled(&settled, self.owner, progress);
+        let (result, undo) = self.copy_settled(&settled, progress);
         let result = self.verified(&settled, remote, result, undo.as_ref(), progress);
         // Looked into only when items failed: nothing more to do otherwise.
         let lossy = match &result {
@@ -732,6 +732,21 @@ impl JobEnv {
         };
         let names = landed(&settled, created);
         (result, undo, false, Some(names), lossy)
+    }
+
+    fn copy_settled(
+        &self,
+        settled: &SettledOp,
+        progress: &Arc<OpProgress>,
+    ) -> (Result<OpOutcome, ShellError>, Option<Undo>) {
+        let copy = || self.shell.file_op_settled(settled, self.owner, progress);
+        #[cfg(windows)]
+        if let FileOp::Copy { dest, .. } | FileOp::Move { dest, .. } = &settled.op
+            && crate::adp::contains(dest)
+        {
+            return crate::adp::copy_batch(dest, progress, copy);
+        }
+        copy()
     }
 
     /// `result` of a settled copy, with the copies read back and compared with their sources
@@ -771,7 +786,7 @@ impl JobEnv {
             let remote = op_paths(&settled.op)
                 .iter()
                 .any(|p| arke_core::remote::is_remote(p));
-            let (result, undo) = self.shell.file_op_settled(settled, self.owner, progress);
+            let (result, undo) = self.copy_settled(settled, progress);
             let result = self.verified(settled, remote, result, undo.as_ref(), progress);
             (result, undo)
         }))

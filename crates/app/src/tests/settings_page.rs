@@ -333,6 +333,13 @@ fn cloud_is_native_even_unmounted_and_keeps_each_control(cx: &mut TestAppContext
     cx.run_until_parked();
     for key in [
         "pool-mount",
+        "pool-queue",
+        "cloud-shortcuts",
+        "pause-background",
+        "up-rate-unit",
+        "down-rate-unit",
+        "up-rate-apply",
+        "down-rate-apply",
         "pool-name-apply",
         "pool-letter",
         "mount_type",
@@ -368,6 +375,29 @@ fn cloud_is_native_even_unmounted_and_keeps_each_control(cx: &mut TestAppContext
     settings_category(cx, &t!("adp.page"));
     cx.run_until_parked();
     assert!(cx.debug_bounds("pool-mount").is_some());
+}
+
+#[gpui::test]
+fn cloud_center_reuses_one_workspace_tab_and_keeps_the_folder(cx: &mut TestAppContext) {
+    use crate::adp::panel::View;
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let original = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &original, "load", loaded(r"C:\o"));
+    for view in [View::Files, View::Transfers, View::Trash, View::Files] {
+        ws.update_in(cx, |ws, w, cx| ws.open_cloud(None, view, w, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("cloud-page").is_some());
+        assert_eq!(ws.update(cx, |ws, _| ws.tab_views().count()), 2);
+    }
+    ws.update_in(cx, |ws, w, cx| ws.activate(0, w, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        ws.update(cx, |ws, _| ws.active_view().entity_id()),
+        original.entity_id()
+    );
+    assert!(cx.debug_bounds("cloud-page").is_none());
 }
 
 /// Settings › Search: a service installed by another version of Arke offers Update next to

@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 #[derive(Clone)]
 struct Connection {
     letter: u8,
+    transfer_pool: Option<String>,
     session: Value,
     settings: Value,
     conflicts: u64,
@@ -226,6 +227,9 @@ fn discover() -> io::Result<(Connection, Value)> {
     Ok((
         Connection {
             letter,
+            transfer_pool: (status["capabilities"]["transfer_center"] == 1)
+                .then(|| status["pool"].as_str().map(str::to_owned))
+                .flatten(),
             session,
             settings: status["settings"].clone(),
             native_search: status["arke_search"] == true,
@@ -357,7 +361,102 @@ pub(crate) fn scan(dir: &Path) -> CloudScan {
     scan
 }
 
+pub(crate) fn operation_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(1);
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "{}-{now}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn batch_call(method: &str, params: &Value) -> io::Result<Value> {
+    match manage(method, params, Duration::from_secs(60)) {
+        Ok(answer) => Ok(answer),
+        Err(original) => {
+            let saved = manage(
+                "transfer.result",
+                &json!({"operation":params["operation"],"pool":params["pool"]}),
+                QUICK,
+            );
+            match saved {
+                Ok(result) if !result.is_null() => Ok(result),
+                _ => Err(original),
+            }
+        }
+    }
+}
+/// The shell may rename, merge, skip or partially copy its inputs. Pair only
+/// successful destination callbacks with the daemon's matching writer handles.
+pub(crate) fn copy_batch<T>(
+    dest: &Path,
+    progress: &crate::shell::OpProgress,
+    copy: impl FnOnce() -> T,
+) -> T {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    let Some(pool) = ACTIVE.read().as_ref().and_then(|c| c.transfer_pool.clone()) else {
+        return copy();
+    };
+    let batch = operation_id();
+    let args = json!({"pool":pool,"operation":batch,"pid":std::process::id(),"root":arke_core::path::unverbatim(dest)});
+    if let Err(e) = manage("transfer.begin", &args, QUICK) {
+        log::warn!("Drive grouping unavailable: {e}");
+        return copy();
+    }
+    let (tx, rx) = mpsc::channel::<PathBuf>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut paths = Vec::with_capacity(128);
+            let mut sequence = 0u64;
+            let mut started = std::time::Instant::now();
+            let interval = Duration::from_millis(220);
+            loop {
+                let item = if paths.is_empty() {
+                    started = std::time::Instant::now();
+                    rx.recv().map_err(|mpsc::RecvError| RecvTimeoutError::Disconnected)
+                } else {
+                    rx.recv_timeout(interval.saturating_sub(started.elapsed()))
+                };
+                let finished = matches!(item, Err(RecvTimeoutError::Disconnected));
+                if let Ok(path) = item {
+                    paths.push(arke_core::path::unverbatim(&path));
+                    if paths.len() < 128 && started.elapsed() < interval {
+                        continue;
+                    }
+                }
+                if !paths.is_empty() {
+                    let request = json!({"pool":pool,"batch":batch,"operation":format!("{batch}-{sequence}"),"paths":paths});
+                    if let Err(e) = batch_call("transfer.attach",&request) {
+                        log::warn!("Drive files kept as individual transfers: {e}");
+                        break;
+                    }
+                    paths.clear();
+                    sequence += 1;
+                }
+                if finished { break; }
+            }
+            if let Err(e) = manage("transfer.finish", &args, QUICK) {
+                log::warn!("Drive batch finalization failed: {e}");
+            }
+        });
+        progress.with_destinations(tx, copy)
+    })
+}
 pub(crate) fn pin(paths: &[PathBuf], op: CloudPin) -> io::Result<()> {
+    if op == CloudPin::Keep
+        && let Some(pool) = connection()?.transfer_pool
+    {
+        batch_call(
+            "pin.enqueue",
+            &json!({"paths":paths,"operation":operation_id(),"pool":pool}),
+        )?;
+        return Ok(());
+    }
     let method = if op == CloudPin::Free {
         "file.release"
     } else {

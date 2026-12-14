@@ -26,6 +26,7 @@ pub struct Google {
     media: String,
     metadata: crate::limits::Gate<4>,
     downloads: std::sync::Arc<crate::limits::Gate<4>>,
+    uploads: crate::limits::Uploads,
     thumbnails: crate::limits::Gate<4>,
 }
 fn string(v: &Value, key: &str) -> String {
@@ -123,6 +124,7 @@ impl Google {
             media: MEDIA.into(),
             metadata: Default::default(),
             downloads: Default::default(),
+            uploads: Default::default(),
             thumbnails: Default::default(),
         })
     }
@@ -234,7 +236,15 @@ impl Google {
         loop {
             ensure!(sent <= size, "invalid upload resume offset");
             f.seek(SeekFrom::Start(sent))?;
-            let count = (size - sent).min(chunk);
+            let rate = crate::traffic::limit(true);
+            const UNIT: u64 = 256 * 1024;
+            let cap = if rate == 0 {
+                chunk
+            } else {
+                chunk.min((rate / UNIT).max(1) * UNIT)
+            };
+            let count = (size - sent).min(cap);
+            crate::traffic::charge(true, count)?;
             let mut data = vec![0; count as usize];
             f.read_exact(&mut data)?;
             let mut req = self
@@ -248,7 +258,20 @@ impl Google {
                 );
             }
             let start = std::time::Instant::now();
-            let res = self.send(a, req.header(header::CONTENT_LENGTH, count).body(data))?;
+            let body = if count > 0 && crate::traffic::scoped() {
+                reqwest::blocking::Body::sized(
+                    crate::traffic::measured(std::io::Cursor::new(data), true),
+                    count,
+                )
+            } else {
+                data.into()
+            };
+            // Acquire scarce HTTP permits only after the bandwidth wait. A foreground
+            // flush must also be able to take over a *queued* background request.
+            let res = self.uploads.run(a, || {
+                crate::traffic::checkpoint()?;
+                self.send(a, req.header(header::CONTENT_LENGTH, count).body(body))
+            })?;
             match res.status().as_u16() {
                 308 => {
                     let next = received(&res)?;
@@ -393,47 +416,52 @@ impl Drive for Google {
         Ok(Some(checked(res)?.json()?))
     }
     fn range(&self, a: &str, remote: &str, offset: u64, size: u64) -> Result<Vec<u8>> {
-        let _permit = self.downloads.enter();
         ensure!(size > 0 && size <= BLOCK, "invalid range");
-        let res = checked(
-            self.send(
-                a,
-                self.http
-                    .get(self.file(remote)?)
-                    .query(&[("alt", "media")])
-                    .header(
-                        header::RANGE,
-                        format!("bytes={offset}-{}", offset + size - 1),
-                    ),
-            )?,
-        )?;
-        ensure!(
-            res.status() == StatusCode::PARTIAL_CONTENT
-                || offset == 0 && res.content_length() == Some(size),
-            "server ignored Range"
-        );
-        if res.status() == StatusCode::PARTIAL_CONTENT {
+        crate::traffic::ranges(offset, size, |offset, size| {
+            let _permit = self.downloads.enter();
+            let res = checked(
+                self.send(
+                    a,
+                    self.http
+                        .get(self.file(remote)?)
+                        .query(&[("alt", "media")])
+                        .header(
+                            header::RANGE,
+                            format!("bytes={offset}-{}", offset + size - 1),
+                        ),
+                )?,
+            )?;
             ensure!(
-                res.headers()
-                    .get(header::CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(
-                        |v| v.starts_with(&format!("bytes {offset}-{}/", offset + size - 1))
-                    ),
-                "range not aligned"
+                res.status() == StatusCode::PARTIAL_CONTENT
+                    || offset == 0 && res.content_length() == Some(size),
+                "server ignored Range"
             );
-        }
-        let mut out = Vec::with_capacity(size as usize + 1);
-        res.take(size + 1).read_to_end(&mut out)?;
-        ensure!(out.len() as u64 == size, "invalid download size");
-        Ok(out)
+            if res.status() == StatusCode::PARTIAL_CONTENT {
+                ensure!(
+                    res.headers()
+                        .get(header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(
+                            |v| v.starts_with(&format!("bytes {offset}-{}/", offset + size - 1))
+                        ),
+                    "range not aligned"
+                );
+            }
+            let mut out = Vec::with_capacity(size as usize + 1);
+            crate::traffic::measured(res, false)
+                .take(size + 1)
+                .read_to_end(&mut out)?;
+            ensure!(out.len() as u64 == size, "invalid download size");
+            Ok(out)
+        })
     }
     fn sequential(&self, a: &str, object: &Remote) -> Result<Option<crate::media::Media>> {
         let Some(permit) = self.downloads.stream() else {
             return Ok(None);
         };
         let response = self.media_request(a, object)?;
-        let reader = crate::media::Media::open(response, object, permit)?;
+        let reader =
+            crate::media::Media::open(crate::traffic::measured(response, false), object, permit)?;
         // Issue this GET after Drive has selected the media for the active
         // response. No bytes can reach the cache before the identity check.
         let current = self
@@ -449,7 +477,10 @@ impl Drive for Google {
         let _permit = self.downloads.enter();
         let stream = self.media_request(a, object)?;
         let bytes = std::io::copy(
-            &mut std::io::BufReader::with_capacity(1024 * 1024, stream.take(object.size() + 1)),
+            &mut std::io::BufReader::with_capacity(
+                1024 * 1024,
+                crate::traffic::measured(stream, false).take(object.size() + 1),
+            ),
             out,
         )?;
         ensure!(bytes == object.size(), "incomplete direct download");

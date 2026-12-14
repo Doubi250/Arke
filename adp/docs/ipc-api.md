@@ -49,6 +49,25 @@
 
 列表接口有条数或帧长限制。大型目录的完整枚举优先通过 Win32 目录 API 完成。
 
+## 传输管理扩展
+
+仍用 v2。先读 `pool.status.capabilities.transfer_center`，值为 1 时使用下列能力。默认策略为运行、不限速。授权管理仍经所有者管道完成。
+
+| 方法 | 请求和结果 |
+|---|---|
+| `transfer.summary` | 返回池、策略、联网状态、待传、离线下载、补齐、异常和未读数。按 `foreground`、`manual`、`background` 分别返回文件数、累计文件内容字节和 B/s |
+| `transfer.control` | 传 `pool`、传输策略的 `revision` 和目标 `paused` 布尔值。相同目标可重放。不同目标遇到旧版本需重新读取策略 |
+| `settings.preview`、`settings.apply` | 使用 `pool`、传输策略的 `revision` 和 `transfer` 对象。可只传 `up_bps` 或 `down_bps`，只接受非负整数。与常规挂载配置 `patch` 分开发送。返回 `policy` 和 `remount=false` |
+| `transfer.page` | `view=grouped/flat`，可同时传 `query`、`status`、`account`、`kind`、`direction`、`batch`。按筛选后的稳定键分页。分组行含 `total`、`matched`、`completed`、`failed` 和 `conflicts` |
+| `activity.page` | 按文件标识汇总前台活动，含本机缓存命中。以 `offset` 或游标读取更多 |
+| `transfer.issues`、`transfer.seen` | 翻页获取事件，用户查看详情后提交 `pool` 和 `issues` 标识数组。相同故障持续重试不产生新的未读提示 |
+| `pin.enqueue` | `pool`、唯一 `operation`、非空 `paths`，目录递归去重。返回批次和接受、跳过数量 |
+| `transfer.begin`、`transfer.attach`、`transfer.finish` | 复制前传 `pool`、`operation`、`root` 和进程 `pid`。分片确认用新 `operation`、原 `batch`、目的 `paths`。只接收匹配本次创建或打开记录的目标。结束后关闭登记 |
+| `transfer.retryItems` | `pool`、新 `operation`，指定 `batch` 或逐个传 `items` 中的 `id`、`kind`、`generation`、`batch`。不会重试其他版本、冲突或成功项 |
+| `transfer.result` | 用 `pool` 和 `operation` 读取近期入队或重试回执。仅保留最近 256 条，未知时返回空值，请核对当前队列 |
+
+分页默认 100 项，最高 200 项，另受帧长限制。将 `next` 原样作为下页 `cursor`。列表成员或查询变化会设置 `reset`。传入首个可见项的 `key` 作为 `anchor`，可尽量回到原位置。字节进度变化不影响游标。旧版 `transfer.list` 保持原约定。
+
 ## 事件同步
 
 首次调用 `events.wait` 传 `{"timeout_ms":0}`，记录返回的 `epoch` 和 `cursor`，加载当前状态。以后把 `cursor` 作为 `since` 与 `epoch` 一起传回。默认等待 15000 毫秒，最多 30000 毫秒。每个事件含 `seq`、`kind`、`data`。内存最多保留 1024 个事件，每批最多 128 项。进程重启或序号丢失时 `reset=true`，重新拉取当前状态。事件用于触发刷新，不能代替持久写入日志。

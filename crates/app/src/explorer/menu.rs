@@ -254,6 +254,7 @@ pub(crate) enum MenuCommand {
     /// Cloud files: toggle "Always keep on this device".
     KeepOnDevice,
     DrivePool,
+    DriveSettings,
     /// Windows "Open with" dialog.
     ChooseApp,
     /// Shortcut: go to its target and select it.
@@ -350,7 +351,7 @@ const fn glyph_for(command: MenuCommand) -> Option<Icon> {
         C::NewTextFile | C::NewFileIn => Icon::Plus,
         C::Properties => Icon::Info,
         C::OpenWith(_) | C::OpenWithType(_) | C::ChooseApp => Icon::OpenWith,
-        C::ImportSettings => Icon::Settings,
+        C::ImportSettings | C::DriveSettings => Icon::Settings,
         C::SetBackground => Icon::Image,
         C::KeepOnDevice => Icon::Drive,
         C::OpenFileLocation | C::OpenHitLocation | C::GoToLinkTarget => Icon::Folder,

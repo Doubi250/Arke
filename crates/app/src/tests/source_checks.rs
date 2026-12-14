@@ -801,6 +801,10 @@ const SHARED_STATE: &[(&str, &str)] = &[
         "private pipe routing for background requests. Places are sent by the places worker and panel data is drawn from the notified Panel entity.",
     ),
     (
+        "adp.rs SERIAL",
+        "Operation identifiers for concurrent IPC requests created in the same clock tick. No view reads this counter.",
+    ),
+    (
         "global_search.rs NET_SERVICES",
         "index handles for background searches; views draw the GlobalSearch store",
     ),

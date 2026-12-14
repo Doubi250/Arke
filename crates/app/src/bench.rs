@@ -159,6 +159,10 @@ impl Bench {
         s
     }
 
+    #[cfg(windows)]
+    pub(crate) fn cloud_output(&self) -> Option<PathBuf> {
+        self.out.as_ref().map(|p| p.with_extension("center.jsonl"))
+    }
     pub(crate) fn write_report(&self, header: &str) {
         let report = self.report(header);
         log::info!("bench results:\n{report}");

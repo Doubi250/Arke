@@ -92,6 +92,41 @@ fn target(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> (usize, Option<
     read_settings(ws, cx, |p, _| p.search_target_for_test()).expect("Settings is open")
 }
 
+#[gpui::test]
+fn cloud_rate_search_and_all_shortcuts_reveal_the_right_control(cx: &mut TestAppContext) {
+    let (_ws, cx) = settings_window(cx);
+    let rate = t!("adp.down_limit").into_owned();
+    let result = search(cx, &rate);
+    assert_eq!(result.first(), Some(&(10, rate)));
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    let bounds = cx.debug_bounds("down-rate-apply").expect("download limit");
+    assert!(
+        bounds.top() >= cx.debug_bounds("cloud-shortcuts").unwrap().bottom()
+            && bounds.bottom() <= gpui::px(700.),
+        "{bounds:?}"
+    );
+    for (link, target) in [
+        ("jump-adp.accounts", "setting-cloud-members"),
+        ("jump-adp.overview", "setting-cloud-status"),
+        ("jump-adp.sync_group", "setting-cloud-placement"),
+        ("jump-adp.background", "setting-cloud-bandwidth"),
+        ("jump-adp.storage", "setting-cloud-usage"),
+        ("jump-adp.navigation", "setting-cloud-show-accounts"),
+        ("jump-adp.access", "setting-cloud-grants"),
+    ] {
+        let button = cx.debug_bounds(link).unwrap();
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        settle(cx);
+        let bounds = cx.debug_bounds(target).unwrap();
+        assert!(
+            bounds.top() >= cx.debug_bounds("cloud-shortcuts").unwrap().bottom() - gpui::px(2.)
+                && bounds.top() < gpui::px(700.),
+            "{target}: {bounds:?}"
+        );
+    }
+}
+
 /// The pages' locale keys, in order.
 const PAGES: [&str; 12] = [
     "settings.page_general",

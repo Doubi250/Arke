@@ -72,9 +72,11 @@ pub struct Engine {
     pub(crate) names: Mutex<crate::search::Names>,
     pub drive: Arc<dyn Drive>,
     pub events: crate::events::Events,
-    pub(crate) uploads: crate::limits::Uploads,
-    pub online: AtomicBool,
-    pub stop: AtomicBool,
+    pub(crate) traffic: Arc<crate::traffic::Monitor>,
+    pub(crate) pin_wake: parking_lot::Condvar,
+    pub(crate) copies: crate::center::Copies,
+    pub online: Arc<AtomicBool>,
+    pub stop: Arc<AtomicBool>,
     pub last_view: AtomicI64,
     pub(crate) handles: Mutex<HashMap<String, u32>>,
     space_budget: Mutex<Option<(std::time::Instant, PathBuf, u64, u64)>>,
@@ -83,7 +85,7 @@ pub struct Engine {
     pub(crate) synchronizing: Mutex<HashSet<String>>,
     pub(crate) dirs: Mutex<()>,
     pub(crate) registration: Mutex<()>,
-    pub(crate) blocks: Vec<Mutex<()>>,
+    pub(crate) blocks: Mutex<crate::cache::BlockLocks>,
     pub(crate) prefetch: Mutex<std::collections::VecDeque<(String, u64)>>,
     pub(crate) readers: parking_lot::Condvar,
     pub(crate) writes: Vec<Mutex<()>>,
@@ -106,17 +108,27 @@ pub fn persist(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl Engine {
-    pub fn open(home: &Path, cfg: Config, drive: Arc<dyn Drive>) -> Result<Self> {
+    pub fn open(home: &Path, mut cfg: Config, drive: Arc<dyn Drive>) -> Result<Self> {
+        let validation = crate::validation::Trial::load(home)?;
+        if let Some(letter) = validation.as_ref().and_then(|t| t.test_letter) {
+            ensure!(letter != cfg.letter, "use a different validation drive");
+            cfg.letter = letter;
+            cfg.auto_mount = true;
+            cfg.access.clear();
+        }
         cfg.validate()?;
         fs::create_dir_all(home.join("metadata"))?;
         for k in ["dirty", "clean", "staging", "thumbnails", "recovery"] {
             fs::create_dir_all(cfg.cache.join(k))?;
         }
         let c = db::open(&home.join("metadata/pool.db"))?;
+        let online = Arc::new(AtomicBool::new(!home.join("handoff.pending").exists()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let traffic = crate::traffic::Monitor::load(&c, online.clone(), stop.clone())?;
         let pool = Self {
             owner: crate::security::owner(home)?,
             service: home.join("service.json").is_file(),
-            validation: crate::validation::Trial::load(home)?,
+            validation,
             storage: Default::default(),
             mount: Default::default(),
             channel: Default::default(),
@@ -127,9 +139,11 @@ impl Engine {
             names: Mutex::default(),
             drive,
             events: Default::default(),
-            uploads: Default::default(),
-            online: AtomicBool::new(!home.join("handoff.pending").exists()),
-            stop: AtomicBool::new(false),
+            online,
+            stop,
+            traffic,
+            pin_wake: Default::default(),
+            copies: Default::default(),
             last_view: AtomicI64::new(0),
             handles: Mutex::default(),
             space_budget: Mutex::default(),
@@ -138,7 +152,7 @@ impl Engine {
             synchronizing: Mutex::default(),
             dirs: Mutex::default(),
             registration: Mutex::default(),
-            blocks: (0..127).map(|_| Mutex::new(())).collect(),
+            blocks: Mutex::default(),
             prefetch: Mutex::default(),
             readers: parking_lot::Condvar::new(),
             writes: (0..127).map(|_| Mutex::new(())).collect(),
@@ -174,6 +188,11 @@ impl Engine {
     }
     fn recover(&self) -> Result<()> {
         let c = self.db.lock();
+        c.execute(
+            "UPDATE transfer_members SET state='queued' WHERE kind='pin' AND state='running'",
+            [],
+        )?;
+        self.recover_pins(&c)?;
         for mut n in db::many::<Node>(
             &c,
             "SELECT data FROM nodes WHERE state IN ('dirty','uploading')",
@@ -327,6 +346,7 @@ impl Engine {
             .alias
             .clone();
         n.pinned = par.pinned;
+        let explicit_import = import.is_some() || staged.is_some();
         if let Some((source, size, digest)) = import {
             n.mark("import");
             n.size = size;
@@ -347,6 +367,14 @@ impl Engine {
             }
         }
         db::save(&tx, &n)?;
+        if explicit_import {
+            // A brokered import and its durable transfer share one commit.
+            tx.execute(
+                "INSERT INTO transfer_members(batch,title,node,kind,generation,version,state,created)
+                 VALUES(?,?,?,'upload',?,?,'queued',?)",
+                params![uuid(),n.name(), n.id, n.generation as i64, n.version, now()],
+            )?;
+        }
         db::record(&tx, &n.id, "create", "")?;
         tx.commit()?;
         self.notify(&n.path);
@@ -521,8 +549,9 @@ impl Engine {
                     "account paused or needs sign-in"
                 );
                 let _stat = self.metrics.download(n.size);
-                self.drive
-                    .download_full(&n.account, &o, temp.as_file_mut())?;
+                self.traffic.run(crate::traffic::Lane::Foreground, n, || {
+                    self.drive.download_full(&n.account, &o, temp.as_file_mut())
+                })?;
                 ensure!(
                     temp.as_file().metadata()?.len() == n.size
                         && crate::provider::hash_file(temp.path())?
@@ -650,8 +679,15 @@ impl Engine {
         Ok(())
     }
     pub fn close_write(&self, id: &str) -> Result<()> {
+        self.close_writer(id, None)
+    }
+    pub(crate) fn close_writer(&self, id: &str, writer: Option<u32>) -> Result<()> {
         let _guard = self.writes[bucket(id)].lock();
-        self.commit_staged(id)
+        self.commit_staged(id)?;
+        if let Some(pid) = writer {
+            self.copies.completed(pid, &self.get(id)?);
+        }
+        Ok(())
     }
     pub fn write(
         &self,
