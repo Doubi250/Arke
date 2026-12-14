@@ -16,8 +16,17 @@ use std::sync::{
 struct Stage {
     file: File,
     direct: std::sync::OnceLock<Option<File>>,
+    buffered: AtomicBool,
 }
 impl Stage {
+    fn observe_direct_write(&self, elapsed: std::time::Duration) {
+        // A stalled uncached write holds up the next WinFsp callback. Let the
+        // Windows cache manager queue the rest of this batch. Flush still
+        // drains both handles and the next batch can try direct I/O again.
+        if elapsed >= std::time::Duration::from_millis(8) {
+            self.buffered.store(true, Ordering::Relaxed);
+        }
+    }
     fn write_at(
         &self,
         offset: u64,
@@ -26,7 +35,10 @@ impl Stage {
     ) -> std::io::Result<usize> {
         use std::os::windows::fs::{FileExt, OpenOptionsExt};
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
-        if buf.len() >= 128 * 1024 && (offset | buf.len() as u64) & 4095 == 0 {
+        if buf.len() >= 128 * 1024
+            && (offset | buf.len() as u64) & 4095 == 0
+            && !self.buffered.load(Ordering::Relaxed)
+        {
             // Only the writer for this node's bucket can initialise the handle.
             if self.direct.get().is_none() {
                 let direct = match OpenOptions::new()
@@ -42,7 +54,12 @@ impl Stage {
                 let _ = self.direct.set(direct);
             }
             if let Some(Some(f)) = self.direct.get() {
+                let start = std::time::Instant::now();
                 match f.seek_write(buf, offset) {
+                    Ok(n) => {
+                        self.observe_direct_write(start.elapsed());
+                        return Ok(n);
+                    }
                     Err(e) if matches!(e.raw_os_error(), Some(50 | 87)) => {}
                     result => return result,
                 }
@@ -696,6 +713,7 @@ impl Engine {
         let f = Arc::new(Stage {
             file: self.stage(n, truncate, growth)?,
             direct: Default::default(),
+            buffered: AtomicBool::new(false),
         });
         if n.state == "dirty" {
             // Invalidate any resumable upload for the previous generation.
@@ -954,4 +972,37 @@ impl Engine {
         );
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stalled_direct_write_keeps_flush_and_restart_consistent() -> Result<()> {
+    let (dir, drive, pool) = crate::lab_tests::lab(1)?;
+    let id = pool.create("/large.bin", false)?.id;
+    let bytes = vec![0x81; 256 * 1024 + 4096];
+    let offset = bytes.as_ptr().align_offset(4096);
+    let bulk = &bytes[offset..offset + 256 * 1024];
+    assert_eq!(pool.write_open(&id, 0, bulk, false, false)?.0, bulk.len());
+    {
+        let stages = pool.staged.lock();
+        let stage = &stages[&id].0;
+        assert!(stage.direct.get().is_some());
+        stage.observe_direct_write(std::time::Duration::from_millis(20));
+        stage.observe_direct_write(std::time::Duration::ZERO);
+        assert!(stage.buffered.load(Ordering::Relaxed));
+    }
+    let mut expected = bulk.to_vec();
+    expected[65536..196608].fill(0x21);
+    pool.write_open(&id, 65536, &expected[65536..196608], false, false)?;
+    pool.write_open(&id, 0, b"tail", true, false)?;
+    expected.extend_from_slice(b"tail");
+    pool.flush(&id)?;
+    assert!(!pool.has_staged(&id));
+    let cfg = pool.config().as_ref().clone();
+    drop(pool);
+    let reopened = Engine::open(dir.path(), cfg, drive)?;
+    let mut readback = vec![0; expected.len()];
+    assert_eq!(reopened.read(&id, 0, &mut readback)?, expected.len());
+    assert!(readback == expected);
+    Ok(())
 }
