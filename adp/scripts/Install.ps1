@@ -23,7 +23,7 @@ if (!$NoShortcut -and (Test-Path -LiteralPath "$globalState\service.json")) {$Se
 if ($Service -and !([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Run service installation from an elevated PowerShell'}
 if (!$Service -and (Test-Path -LiteralPath "$state\config.pre-service.toml")) {throw 'Parked legacy profile. Use the service upgrade or rollback procedure.'}
 if (!$Service -and $first -and [IO.Directory]::Exists($Drive + ':\')) {throw "Drive $Drive is in use. Pass -Drive X to select a free letter."}
-$files = 'adp.exe','adpd.exe','arke.exe','commit.txt','portable','README.md','LICENSE','NOTICE','THIRD_PARTY_LICENSES.md','THIRD_PARTY_NOTICES.md','WinFsp-License.txt','ADP-LICENSES.txt','Install.ps1','Install-Service.ps1','Remove-Service.ps1','Open.ps1','Uninstall.ps1','Test-GoogleDrivePool.ps1','SHA256FILES'
+$files = 'adp.exe','adpd.exe','arke.exe','commit.txt','portable','README.md','LICENSE','NOTICE','THIRD_PARTY_LICENSES.md','THIRD_PARTY_NOTICES.md','WinFsp-License.txt','ADP-LICENSES.txt','Install.ps1','Install-Service.ps1','Index-Upgrade.ps1','Remove-Service.ps1','Open.ps1','Uninstall.ps1','Test-GoogleDrivePool.ps1','SHA256FILES'
 $checks = @{}
 foreach ($line in Get-Content -LiteralPath "$PSScriptRoot\SHA256FILES") {
     if ($line -cnotmatch '^([0-9a-f]{64})  ([a-zA-Z0-9_./-]+)$') {throw 'Invalid checksum entry'}
