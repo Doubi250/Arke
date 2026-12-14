@@ -150,6 +150,13 @@ fn hana_whole_tree_incremental_and_kit_recovery() -> Result<()> {
     let v1 = settle(&p, &a, &id)?;
     check_phase(&v1, "ready");
     assert_eq!(v1["detail"]["versions"], 1);
+    fs::write(dir.with_extension("running"), [])?;
+    let waiting = settle(&p, &a, &id)?;
+    check_phase(&waiting, "waiting_app");
+    assert_eq!(waiting["detail"]["versions"], 1);
+    assert_eq!(waiting["detail"]["bytes"], v1["detail"]["bytes"]);
+    assert_eq!(waiting["last_success"], v1["last_success"]);
+    fs::remove_file(dir.with_extension("running"))?;
     let tree1 = catalog(&*p, &a.one(&id)?.remote())?;
     assert!(tree1.items.keys().all(|k| package::object_id(k).is_ok()));
     for _ in 0..2 {
@@ -748,5 +755,151 @@ fn disconnected_devices_keep_both_histories_and_explicit_choice() -> Result<()> 
     assert_eq!(resolved["detail"]["versions"], 4);
     assert_eq!(fs::read(first.join("record"))?, b"desktop");
     assert_eq!(fs::read(chosen.join("record"))?, b"other");
+    Ok(())
+}
+
+thread_local! {
+    static INTERRUPT:std::cell::Cell<Option<&'static str>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn interrupt_chunk(b: &Binding, name: &str) -> Result<()> {
+    match INTERRUPT.take() {
+        Some("restart") => fs::write(b.local.with_extension("running"), [])?,
+        Some("truncate") => fs::OpenOptions::new()
+            .write(true)
+            .open(local::file(b, name)?)?
+            .set_len(13)?,
+        None => {}
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+#[test]
+fn restart_or_truncate_while_packing_never_replaces_a_verified_version() -> Result<()> {
+    let (_pool, _, p) = lab(2)?;
+    let owner = tempfile::tempdir()?;
+    let dir = owner.path().join(".hanako-cn");
+    fs::create_dir(&dir)?;
+    let source = dir.join("notes.bin");
+    fs::write(&source, b"initial")?;
+    let a = open(&p, owner.path())?;
+    let b = bind(&a, &dir, "hana", "/Hana-CN")?;
+    let first = settle(&p, &a, &b)?;
+    check_phase(&first, "ready");
+    let remote = a.one(&b)?.remote();
+    let count = catalog(&*p, &remote)?.items.len();
+    let id = &first["detail"]["version"];
+    let last = first["last_success"].as_i64().unwrap();
+    for failure in ["restart", "truncate"] {
+        fs::write(&source, vec![42; 192 * 1024])?;
+        INTERRUPT.set(Some(failure));
+        let stopped = settle(&p, &a, &b)?;
+        assert_eq!(INTERRUPT.get(), None);
+        check_phase(&stopped, "blocked");
+        assert!(
+            stopped["detail"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("application changed")
+        );
+        assert_eq!(stopped["last_success"], last);
+        if failure == "restart" {
+            check_phase(&settle(&p, &a, &b)?, "waiting_app");
+            fs::remove_file(dir.with_extension("running"))?;
+        } else {
+            assert_eq!(fs::metadata(&source)?.len(), 13);
+        }
+        assert_eq!(catalog(&*p, &remote)?.items.len(), count);
+        let versions = a.invoke("binding.versions", &b)?;
+        assert_eq!(versions["items"].as_array().unwrap().len(), 1);
+        assert_eq!(&versions["items"][0]["id"], id);
+        assert_eq!(versions["items"][0]["ready"], true);
+    }
+    let target = owner.path().join("prior");
+    let preview = a.invoke(
+        "binding.restorePreview",
+        &json!({"id":b["id"],"version":id,"target":target}),
+    )?;
+    a.invoke("binding.restore", &preview)?;
+    assert_eq!(fs::read(target.join("notes.bin"))?, b"initial");
+    fs::write(source, b"final")?;
+    let done = settle(&p, &a, &b)?;
+    check_phase(&done, "ready");
+    assert_eq!(done["detail"]["versions"], 2);
+    Ok(())
+}
+
+#[test]
+fn ordinary_and_mapped_folders_cannot_ingest_nested_profiles() -> Result<()> {
+    let (_pool, _, p) = lab(2)?;
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("folder");
+    let a = open(&p, temp.path())?;
+    for profile in [".HANAKO-CN", ".hanako"] {
+        let nested = source.join(profile);
+        fs::create_dir_all(nested.join("sessions"))?;
+        fs::write(nested.join("sessions/data.txt"), b"synthetic")?;
+        for mode in ["sync", "mapping"] {
+            for path in [&source, &nested, &nested.join("sessions")] {
+                let preview = a.invoke(
+                    "binding.preview",
+                    &json!({"local":path,"cloud":"/ordinary","mode":mode}),
+                );
+                assert!(
+                    preview.is_err(),
+                    "{mode} should reject a profile in the selected tree"
+                );
+            }
+        }
+        fs::remove_file(nested.join("sessions/data.txt"))?;
+        fs::remove_dir(nested.join("sessions"))?;
+        fs::remove_dir(nested)?;
+    }
+    assert_eq!(p.summary()?["pending"], 0);
+    assert!(p.stat("/ordinary").is_err());
+    Ok(())
+}
+
+#[test]
+fn older_agent_never_downgrades_a_new_journal() -> Result<()> {
+    let (_pool, _, p) = lab(2)?;
+    let temp = tempfile::tempdir()?;
+    let a = open(&p, temp.path())?;
+    a.db.pragma_update(None, "user_version", 2)?;
+    drop(a);
+    assert!(open(&p, temp.path()).is_err());
+    let db = rusqlite::Connection::open(temp.path().join("journal/state.sqlite3"))?;
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "reads only the currently installed CN locator and registered version, requires ADP_EXPECT_HANA"]
+fn cn_locator_selects_only_active_home() -> Result<()> {
+    let expected = PathBuf::from(std::env::var_os("ADP_EXPECT_HANA").context("ADP_EXPECT_HANA")?);
+    let config = Config::default();
+    let mut sample = Binding {
+        mode: Mode::Hana,
+        local: expected.clone(),
+        ..Default::default()
+    };
+    let version = hana::check_selection(&sample, &config)?;
+    ensure!(!version.is_empty(), "missing application version");
+    let fallback =
+        PathBuf::from(std::env::var_os("USERPROFILE").context("USERPROFILE")?).join(".hanako-cn");
+    let mut others = 0;
+    for other in [expected.with_file_name(".hanako"), fallback] {
+        if other != expected {
+            sample.local = other;
+            assert!(hana::check_selection(&sample, &config).is_err());
+            others += 1;
+        }
+    }
+    println!(
+        "CN {version} matched the requested location. Rejected {others} alternate locations. No file enumeration of profiles."
+    );
     Ok(())
 }

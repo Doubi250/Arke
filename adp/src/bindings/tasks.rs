@@ -3,7 +3,15 @@ use reconcile::{Action, Pair};
 use state::Agent;
 
 impl Binding {
-    pub fn set(&mut self, phase: &str, detail: Value) {
+    pub fn set(&mut self, phase: &str, mut detail: Value) {
+        // Waiting for a writer or a key changes the active job, not the last inventory.
+        if self.mode == Mode::Hana && detail.get("versions").is_none() {
+            for key in ["versions", "bytes", "last_restore"] {
+                if let Some(previous) = self.detail.get(key) {
+                    detail[key] = previous.clone();
+                }
+            }
+        }
         self.phase = phase.into();
         self.detail = detail;
     }
@@ -194,7 +202,7 @@ impl Agent<'_> {
             .iter()
             .map(|(k, v)| (k.clone(), v.local.clone()))
             .collect();
-        let local = local::scan(&b.local, &previous, true, b.mode == Mode::Sync)?;
+        let local = local::scan(&b.local, &previous, true, b.mode)?;
         local::verify_root(b)?;
         for (name, entry) in &mut remote.items {
             if entry.dir || !entry.digest.is_empty() {

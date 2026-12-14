@@ -175,6 +175,10 @@ impl Manifest {
                     let mut written = 0;
                     loop {
                         let len = file.read(&mut buf)?;
+                        #[cfg(test)]
+                        if written == 0 && len > 0 {
+                            super::tests::interrupt_chunk(b, name)?;
+                        }
                         if len == 0 {
                             break;
                         }

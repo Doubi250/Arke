@@ -159,7 +159,18 @@ pub(super) fn file(b: &Binding, name: &str) -> Result<PathBuf> {
     plain(&dest)?;
     Ok(dest)
 }
-pub(super) fn scan(root: &Path, prior: &Tree, contents: bool, ordinary: bool) -> Result<Tree> {
+fn is_profile(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".hanako") || name.eq_ignore_ascii_case(".hanako-cn")
+}
+
+pub(super) fn scan(root: &Path, prior: &Tree, contents: bool, mode: Mode) -> Result<Tree> {
+    ensure!(
+        mode == Mode::Hana
+            || !root
+                .components()
+                .any(|c| c.as_os_str().to_str().is_some_and(is_profile)),
+        "use encrypted Hana-CN versions for this folder"
+    );
     let mut stack = vec![(root.to_owned(), String::new())];
     let mut all = Tree::new();
     let mut keys = std::collections::HashSet::new();
@@ -171,11 +182,11 @@ pub(super) fn scan(root: &Path, prior: &Tree, contents: bool, ordinary: bool) ->
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("non-Unicode Windows name"))?;
             ensure!(valid(&name), "unsupported Windows name");
-            if ordinary && name.starts_with("~$") && !file.file_type()?.is_dir() {
+            if mode == Mode::Sync && name.starts_with("~$") && !file.file_type()?.is_dir() {
                 continue; // Office owner files never contain the document body.
             }
             ensure!(
-                !ordinary || !matches!(name.as_str(), ".hanako" | ".hanako-cn"),
+                mode == Mode::Hana || !is_profile(&name),
                 "choose the Hana-CN version profile separately"
             );
             let path = if prefix.is_empty() {

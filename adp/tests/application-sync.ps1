@@ -3,6 +3,7 @@
 # settings or credentials from the host are needed.
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Bin,[Parameter(Mandatory)][string]$OutputFolder,
+    [string]$LegacyBin,
     [ValidatePattern('^[A-Z]$')][string]$Drive='W')
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
@@ -85,6 +86,24 @@ try {
     $null=Wait-SyncLab $version.id ready {$true}
     $history=Invoke-ApplicationLab versions @{id=$version.id}
     if($history.items.Count -ne 1 -or !$history.items[0].ready){throw 'Missing verified version'}
+    $compat=$null
+    if($LegacyBin){
+        $old=Join-Path $LegacyBin 'adp.exe'
+        $previous=& $old --json status | ConvertFrom-Json
+        if ($previous.pool -ne $status.pool -or !$previous.demo) {throw 'Unexpected compatibility endpoint'}
+        $params=@{pool=$status.pool;revision=$previous.transfer_policy.revision;transfer=@{up_bps=1048576;down_bps=0}}|ConvertTo-Json -Compress
+        $null=& $old --json call settings.apply $params
+        if ((Invoke-PoolLab status).transfer_policy.up_bps -ne 1048576) {throw 'Legacy policy update failed'}
+        $rejected=$false
+        $file=[IO.Path]::Combine($volume,'backup','unencrypted.txt')
+        try {[IO.File]::WriteAllText($file,'unsafe path')}
+        catch [UnauthorizedAccessException] {$rejected=$true}
+        catch [IO.IOException] {$rejected=$true}
+        if(!$rejected -or [IO.File]::Exists($file)){throw 'Archive accepted a foreign write'}
+        $again=Invoke-ApplicationLab versions @{id=$version.id}
+        if ($again.items.Count -ne 1 -or !$again.items[0].ready -or $again.items[0].id -ne $history.items[0].id) {throw 'Legacy settings lost an archive'}
+        $compat=[ordered]@{cli=(Get-FileHash -LiteralPath $old).Hash;limit=1048576;archive=$true;writeDenied=$rejected}
+    }
     $restore=Join-Path $test 'restored'
     $plan=Invoke-ApplicationLab restorePreview @{id=$version.id;target=$restore;version=$history.items[0].id}
     $restored=Invoke-ApplicationLab restore @{token=$plan.token}
@@ -95,6 +114,7 @@ try {
     $record=[pscustomobject]@{
         profile='lab-2';worker='no GUI';saves=100;convergence_ms=$settle;restarts=1
         external=$true;restore=$true;clean=$true;cli=(Get-FileHash -LiteralPath $cli).Hash
+        legacy=$compat
         daemon=(Get-FileHash -LiteralPath "$Bin/adpd.exe").Hash
     }
     $record | ConvertTo-Json | Set-Content -LiteralPath "$out/summary.json"

@@ -177,7 +177,7 @@ impl Agent<'_> {
                 .find(|r| r.id == selection && r.phase == "confirmed" && r.last_restore != 0)
                 .context("restore the selected version first")?;
             let mut m = self.read_manifest(b, keys, selected)?;
-            let tree = local::scan(&b.local, &Tree::new(), true, false)?;
+            let tree = local::scan(&b.local, &Tree::new(), true, Mode::Hana)?;
             ensure!(
                 content_equal(&m.files, &tree),
                 "selected copy has new changes, review before switching"
@@ -218,7 +218,7 @@ impl Agent<'_> {
             &b.local,
             old.as_ref().map_or(&empty, |v| &v.files),
             true,
-            false,
+            Mode::Hana,
         )?;
         if old.as_ref().is_some_and(|m| {
             m.files == tree || m.origin != stable(&b.identity) && content_equal(&m.files, &tree)
@@ -238,7 +238,8 @@ impl Agent<'_> {
         )?;
         local::verify_root(b)?;
         ensure!(
-            !hana::busy(b, &self.cfg)? && m.files == local::scan(&b.local, &m.files, true, false)?,
+            !hana::busy(b, &self.cfg)?
+                && m.files == local::scan(&b.local, &m.files, true, Mode::Hana)?,
             "application changed before publication"
         );
         keys.sign(&work.path().join(m.commit()), &m)?;
@@ -252,7 +253,7 @@ impl Agent<'_> {
         self.point(b, &row)?;
         b.set(
             "queued",
-            json!({"pending":row.references.len()+1,"bytes":row.added,"databases":check}),
+            json!({"pending":row.references.len()+1,"pending_bytes":row.added,"databases":check}),
         );
         Ok(Some(row))
     }
@@ -344,7 +345,7 @@ impl Agent<'_> {
         if staged > 0 {
             b.set(
                 "queued",
-                json!({"pending":staged,"bytes":bytes,"version":r.id}),
+                json!({"pending":staged,"pending_bytes":bytes,"version":r.id}),
             );
             return Ok(false);
         }
@@ -464,7 +465,7 @@ impl Agent<'_> {
                 .context("restore and verify this version first")?
         };
         let m = self.read_manifest(b, &keys, &current)?;
-        let tree = local::scan(next, &Tree::new(), true, false)?;
+        let tree = local::scan(next, &Tree::new(), true, Mode::Hana)?;
         ensure!(
             content_equal(&m.files, &tree),
             "choose a verified copy of the current version"
@@ -678,7 +679,7 @@ impl Agent<'_> {
         let root = tmp.path().join("verified");
         fs::create_dir(&root)?;
         m.restore(&keys, objects.path(), &root)?;
-        let verified = local::scan(&root, &Tree::new(), true, false)?;
+        let verified = local::scan(&root, &Tree::new(), true, Mode::Hana)?;
         ensure!(
             content_equal(&m.files, &verified),
             "restored content differs from the signed version"

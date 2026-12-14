@@ -151,14 +151,14 @@ impl Agent<'_> {
         let tmp = tempfile::tempdir_in(&history)?;
         let path = tmp.path().join("mapping");
         junction(&path, &target, &self.cfg.windows_path(&b.cloud))?;
-        let actual = local::scan(&path, &Tree::new(), true, false)?;
+        let actual = local::scan(&path, &Tree::new(), true, Mode::Mapping)?;
         ensure!(
             equivalent(local, &actual),
             "pinned contents differ from the local folder"
         );
         local::verify_root(b)?;
         ensure!(
-            local == &local::scan(&b.local, &Tree::new(), true, false)?,
+            local == &local::scan(&b.local, &Tree::new(), true, Mode::Mapping)?,
             "local folder changed while pinning"
         );
         ensure!(device(&self.cfg, &b.cloud)? == target, "volume changed");
@@ -261,7 +261,7 @@ impl Agent<'_> {
         let tmp = tempfile::tempdir_in(&history)?;
         let path = tmp.path().join("restore");
         fs::create_dir(&path)?;
-        let files = local::scan(&b.local, &Tree::new(), true, false)?;
+        let files = local::scan(&b.local, &Tree::new(), true, Mode::Mapping)?;
         ensure!(
             fs2::available_space(&path)? >= files.values().map(|e| e.bytes).sum::<u64>(),
             "not enough local space"
@@ -275,9 +275,10 @@ impl Agent<'_> {
                 fs::OpenOptions::new().write(true).open(dest)?.sync_all()?;
             }
         }
-        let copy = local::scan(&path, &Tree::new(), true, false)?;
+        let copy = local::scan(&path, &Tree::new(), true, Mode::Mapping)?;
         ensure!(
-            equivalent(&copy, &files) && files == local::scan(&b.local, &Tree::new(), true, false)?,
+            equivalent(&copy, &files)
+                && files == local::scan(&b.local, &Tree::new(), true, Mode::Mapping)?,
             "mapped files changed during copy"
         );
         let current = catalog(self.peer, &b.remote())?;

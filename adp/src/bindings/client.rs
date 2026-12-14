@@ -155,14 +155,6 @@ impl Agent<'_> {
             "choose a writable subfolder"
         );
         let path = self.source(Path::new(argument(args, "local")?), &cloud, "")?;
-        if mode != Mode::Hana {
-            ensure!(
-                !path
-                    .components()
-                    .any(|c| matches!(c.as_os_str().to_str(), Some(".hanako-cn" | ".hanako"))),
-                "use encrypted Hana-CN versions for this folder"
-            );
-        }
 
         let remote = catalog(self.peer, &json!({"pool":self.cfg.pool,"cloud":cloud}))?;
         let mut b = Binding {
@@ -190,7 +182,7 @@ impl Agent<'_> {
             );
             b.app_version = versions::check_selection(&b, &self.cfg)?;
         }
-        let local = local::scan(&path, &Tree::new(), false, mode == Mode::Sync)?;
+        let local = local::scan(&path, &Tree::new(), false, mode)?;
         let mut report = summary(&local, &remote.items);
         if mode != Mode::Hana {
             let files: BTreeMap<_, _> = local
@@ -246,7 +238,7 @@ impl Agent<'_> {
             self.report(&b)?;
             return Ok(self.view(&b));
         }
-        let local = local::scan(&b.local, &Tree::new(), false, b.mode == Mode::Sync)?;
+        let local = local::scan(&b.local, &Tree::new(), false, b.mode)?;
         let remote = catalog(self.peer, &json!({"pool":b.pool,"cloud":b.cloud}))?;
         ensure!(
             remote.pending == 0 && remote.unavailable.is_empty(),
@@ -295,7 +287,7 @@ impl Agent<'_> {
                         b.recovery_only = false;
                     } else {
                         let base = self.baseline(&b)?;
-                        let tree = local::scan(&next, &Tree::new(), true, b.mode == Mode::Sync)?;
+                        let tree = local::scan(&next, &Tree::new(), true, b.mode)?;
                         ensure!(
                             b.last_success > 0
                                 && tree.len() == base.len()
@@ -321,8 +313,7 @@ impl Agent<'_> {
                 }
                 self.peer.call("binding.state", &b.remote())?;
                 b.revision += 1;
-                b.phase = if b.paused { "paused" } else { "queued" }.into();
-                b.detail = json!({});
+                b.set(if b.paused { "paused" } else { "queued" }, json!({}));
                 self.report(&b)?;
             }
             "sync" | "approve" | "keep_both" => {

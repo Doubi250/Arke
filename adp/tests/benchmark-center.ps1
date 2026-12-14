@@ -1,9 +1,10 @@
 #requires -Version 7.4
-# Same release binaries as the service and desktop under test. No production pool.
+# Independent desktop/backend versions for protocol checks. No production pool.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Bin,
     [Parameter(Mandatory)][string]$OutputFolder,
+    [string]$DesktopBin=$Bin,
     [switch]$TransferIO,
     [ValidatePattern('^[P-Z]$')][string]$Drive='W'
 )
@@ -72,6 +73,9 @@ function Measure-CloudWindow([int]$Count) {
     try {
         & "$root\arke.exe" --bench startup --bench-out "$out\queue-$Count.log" --no-resident $folder 2>>"$out\render.log" | Out-Null
         if ($LASTEXITCODE -or !(Test-Path -LiteralPath $log)){throw "Missing $Count sample log"}
+        $again=Get-Content -LiteralPath "$env:ADP_HOME\runtime.json" -Raw | ConvertFrom-Json
+        if($again.pid -ne $runtime.pid -or $again.pool -cne $runtime.pool -or $daemon.HasExited){throw 'Desktop changed daemons'}
+        if (@(Get-Process -Name adpd | Where-Object {$_.Path -eq $daemon.Path}).Count -ne 1){throw 'Unexpected additional lab daemon'}
         $events=@(Get-Content -LiteralPath $log|ConvertFrom-Json)
         if ($Count -eq 882) {
             if (($events|Where-Object name -EQ 'feedback').Count -ne 31){throw 'Missing rendered feedback samples'}
@@ -88,12 +92,18 @@ function Measure-CloudWindow([int]$Count) {
     }
 }
 try {
-    Copy-Item -LiteralPath "$Bin\adp.exe","$Bin\adpd.exe","$Bin\arke.exe" -Destination $root
+    Copy-Item -LiteralPath "$Bin\adp.exe","$Bin\adpd.exe","$DesktopBin\arke.exe" -Destination $root
     $null=New-Item "$root\portable" -ItemType File
     Get-FileHash "$root\adp.exe","$root\adpd.exe","$root\arke.exe" | ForEach-Object { $_.Hash.ToLowerInvariant() + '  ' + (Split-Path -Leaf $_.Path) } | Set-Content "$out\SHA256FILES" -Encoding ascii
     $null=Invoke-LabCall init --drive $Drive --lab 2
     $s=Invoke-LabCall mount
     if (!$s.demo -or !$s.mounted -or $s.volume -ne $volume){throw 'Unexpected pool'}
+    $runtime=Get-Content -LiteralPath "$env:ADP_HOME\runtime.json" -Raw | ConvertFrom-Json
+    $daemon=Get-Process -Id $runtime.pid
+    if (!$runtime.demo -or $runtime.pool -cne $s.pool -or $daemon.Path -ne "$root\adpd.exe"){throw 'Unexpected lab runtime'}
+    [pscustomobject]@{pid=$runtime.pid;process=$daemon.StartTime.ToUniversalTime().ToString('o')
+       accounts=$s.accounts.Count;capabilities=$s.capabilities;pool=$s.pool;drive=$s.volume} |
+       ConvertTo-Json |Set-Content -LiteralPath "$out\runtime-check.json" -Encoding utf8NoBOM
     $folder=Join-Path $volume 'bench'
     $null=[IO.Directory]::CreateDirectory($folder)
     $null=Invoke-LabCall call file.sync (@{path=$folder}|ConvertTo-Json -Compress)
@@ -119,6 +129,9 @@ try {
     }
     $stats | Format-Table
     $stats | ConvertTo-Json | Set-Content "$out\summary.json" -Encoding utf8NoBOM
+    $probe=Join-Path $volume 'desktop-closed.txt'
+    [IO.File]::WriteAllText($probe,'background active')
+    if ([IO.File]::ReadAllText($probe) -cne 'background active') {throw 'Daemon unavailable after closing Arke'}
     if ($stats|Where-Object {-not $_.pass}) {throw 'Cloud latency budget exceeded'}
 } finally {
     if ($s.demo -and $s.volume -eq $volume) {

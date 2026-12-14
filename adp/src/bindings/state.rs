@@ -43,6 +43,8 @@ impl<'a> Agent<'a> {
         private(&dir)?;
         let db = Connection::open(dir.join("state.sqlite3"))?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        ensure!(version <= 1, "binding journal requires a newer Arke client");
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
           BEGIN IMMEDIATE;
           CREATE TABLE IF NOT EXISTS bindings(id TEXT PRIMARY KEY,record TEXT NOT NULL);
