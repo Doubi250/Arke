@@ -318,9 +318,13 @@ fn usage_bar(used: f32) -> gpui::Div {
     clippy::option_option,
     reason = "whether the place has a card, then whether its space is known"
 )]
-fn drive_card_space(place: &Place, network_hidden: bool) -> Option<Option<(u64, u64)>> {
+pub(crate) fn drive_card_space(place: &Place, network_hidden: bool) -> Option<Option<(u64, u64)>> {
     match place.kind {
         PlaceKind::Drive { remote, space } if !remote || network_hidden => Some(space),
+        // Only the mounted volume is a drive. Account shortcuts and sync folders aren't.
+        PlaceKind::Cloud if place.path.parent().is_none() && crate::adp::contains(&place.path) => {
+            Some(crate::adp::free_space(&place.path))
+        }
         _ => None,
     }
 }
@@ -1803,7 +1807,11 @@ impl Render for HomePage {
                 let card = Self::place_card(
                     id,
                     self.card_picked(id),
-                    Icon::Drive,
+                    if matches!(p.kind, PlaceKind::Cloud) {
+                        crate::adp::icon(&p.path)
+                    } else {
+                        Icon::Drive
+                    },
                     CardName::Text(p.label.clone()),
                     None,
                     space,

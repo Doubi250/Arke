@@ -15,6 +15,7 @@ name = "adp"
 doctest = false
 
 [dependencies]
+arke-core = { path = "../crates/core" }
 arke-adp-client = { path = "../crates/adp-client" }
 anyhow = "1"
 base64 = "0.22"

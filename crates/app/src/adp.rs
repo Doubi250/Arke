@@ -10,7 +10,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::shell::{CloudPin, CloudScan, Place, PlaceKind};
 
 pub(crate) mod panel;
-use arke_core::index::IndexHit;
+use arke_core::index::{IndexHit, PathMatcher};
+use arke_core::index_query::{self as iq, NameMatch};
 use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,6 +22,7 @@ struct Connection {
     session: Value,
     settings: Value,
     conflicts: u64,
+    native_search: bool,
     aliases: HashMap<String, String>,
     badges: Arc<RwLock<Badges>>,
     capacities: Arc<Vec<(PathBuf, u64, u64)>>,
@@ -226,6 +228,7 @@ fn discover() -> io::Result<(Connection, Value)> {
             letter,
             session,
             settings: status["settings"].clone(),
+            native_search: status["arke_search"] == true,
             conflicts: status["conflicts"].as_u64().unwrap_or_default(),
             aliases,
             badges: Arc::default(),
@@ -406,16 +409,59 @@ pub(crate) fn targeted(query: &str) -> bool {
         })
 }
 
+// Account, state and remote-content predicates run only at the provider.
+fn split_search(query: &str) -> (String, String) {
+    let mut provider = vec!["cloud:"];
+    let mut native = Vec::new();
+    for token in query.split_whitespace() {
+        if let Some((key, value)) = token.split_once(':') {
+            if key.eq_ignore_ascii_case("cloud") || key.eq_ignore_ascii_case("pool") {
+                if key.eq_ignore_ascii_case("pool") {
+                    provider.push("pool:");
+                }
+                if !value.is_empty() {
+                    native.push(value);
+                }
+                continue;
+            }
+            if targeted(token)
+                || key.eq_ignore_ascii_case("modified")
+                || key.eq_ignore_ascii_case("dir")
+            {
+                provider.push(token);
+                continue;
+            }
+        }
+        native.push(token);
+    }
+    (provider.join(" "), native.join(" "))
+}
+
 /// No file-system walk, snippets or downloads. Full text is opt-in with gcontent:.
 pub(crate) fn search(
     query: &str,
     limit: usize,
     root: Option<&Path>,
     hidden: bool,
+    names: NameMatch,
     cancel: &AtomicBool,
 ) -> io::Result<Vec<IndexHit>> {
     let conn = connection()?;
-    let params = json!({"query":query,"limit":limit.clamp(1,5000),"root":root,"hidden":hidden});
+    let (filters, text) = split_search(query);
+    let parsed = iq::Query {
+        names,
+        ..iq::Query::parse(&text, crate::platform::sys::clock())
+    };
+    let mut matcher = PathMatcher::new(&parsed);
+    if names == NameMatch::Similar && !iq::has_similar(&parsed.text) {
+        return Ok(Vec::new());
+    }
+    // Older running services only understand literal search. Ask for metadata up to
+    // their IPC ceiling, then match before applying the caller's (usually small) limit.
+    let legacy = !conn.native_search && !text.is_empty();
+    let count = if legacy { 5000 } else { limit.clamp(1, 5000) };
+    let params = json!({"query":filters,"arke":text,"similar":names == NameMatch::Similar,
+        "limit":count,"root":root,"hidden":hidden});
     let timeout = if query.to_ascii_lowercase().contains("gcontent:") {
         Duration::from_secs(90)
     } else {
@@ -428,8 +474,44 @@ pub(crate) fn search(
         cancel,
         timeout,
     )?)?;
-    let labels: HashMap<_, _> = hits
+    if legacy && hits.len() == count {
+        log::warn!(
+            "ADP: update the running service for native search beyond {count} metadata entries"
+        );
+    }
+    let mut ranked = Vec::new();
+    for h in hits {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if drive(&h.path) != Some(conn.letter) {
+            continue;
+        }
+        if legacy
+            && !parsed.accepts(
+                &h.path.file_name().unwrap_or_default().to_string_lossy(),
+                h.directory,
+                h.size,
+                h.modified / 1000,
+            )
+        {
+            continue;
+        }
+        let (score, highlights) = if let Some(m) = &mut matcher {
+            let Some(hit) = m.matches(&h.path) else {
+                continue;
+            };
+            hit
+        } else {
+            (h.score, Vec::new())
+        };
+        ranked.push((h, score, highlights));
+    }
+    ranked.sort_by_key(|(_, score, _)| std::cmp::Reverse(*score));
+    ranked.truncate(limit);
+    let labels: HashMap<_, _> = ranked
         .iter()
+        .map(|(h, _, _)| h)
         .filter(|h| !h.directory)
         .map(|h| {
             (
@@ -446,21 +528,16 @@ pub(crate) fn search(
         cache.search.push_front(labels);
         cache.search.truncate(8);
     }
-    Ok(hits
+    Ok(ranked
         .into_iter()
-        .filter(|h| drive(&h.path) == Some(conn.letter))
-        .map(|h| {
+        .map(|(h, score, highlights)| {
             let modified = u64::try_from(h.modified)
                 .ok()
                 .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms)));
-            IndexHit::provider(
-                h.path,
-                h.directory,
-                h.size,
-                modified,
-                h.score,
-                h.online_only,
-            )
+            let mut hit =
+                IndexHit::provider(h.path, h.directory, h.size, modified, score, h.online_only);
+            hit.highlights = highlights;
+            hit
         })
         .collect())
 }
@@ -471,11 +548,21 @@ pub(crate) fn diagnostic(query: Option<&str>) -> Vec<u8> {
     let reply = if let Some(letter) = add_places(&mut places) {
         let result = query.map_or_else(
             || Ok(Vec::new()),
-            |q| search(q, 1000, None, true, &AtomicBool::new(false)),
+            |q| {
+                search(
+                    q,
+                    1000,
+                    None,
+                    true,
+                    NameMatch::Exact,
+                    &AtomicBool::new(false),
+                )
+            },
         );
         match result {
             Ok(hits) => {
                 json!({"v":1,"drive":letter,"places":places.iter().map(|p|&p.path).collect::<Vec<_>>(),
+                "home_drives":places.iter().filter_map(|p|crate::home::drive_card_space(p,false).map(|space|json!({"path":p.path,"space":space}))).collect::<Vec<_>>(),
                 "labels":places.iter().map(|p|&p.label).collect::<Vec<_>>(),
                 "hits":hits.iter().map(|h|json!({"path":h.path,"account":search_badge(&h.path),"size":h.size,"attributes":h.attributes()})).collect::<Vec<_>>()})
             }
@@ -490,6 +577,22 @@ pub(crate) fn diagnostic(query: Option<&str>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_filters_keep_the_name_for_arke() {
+        assert_eq!(
+            split_search("account:A pool:xmbg ext:pdf"),
+            ("cloud: account:A pool:".into(), "xmbg ext:pdf".into())
+        );
+        assert_eq!(
+            split_search("cloud:报告 gcontent:body"),
+            ("cloud: gcontent:body".into(), "报告".into())
+        );
+        assert_eq!(
+            split_search("*.txt size:>1mb"),
+            ("cloud:".into(), "*.txt size:>1mb".into())
+        );
+    }
+
     #[test]
     fn exact_drive_and_explicit_filters_only() {
         assert_eq!(drive(Path::new(r"g:\Folder")), Some(b'G'));
