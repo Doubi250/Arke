@@ -271,6 +271,17 @@ pub fn tcp_reach_with(
     resolve_budget: Duration,
     connect_timeout: Duration,
 ) -> Reach {
+    // RFC 6761 §6.4. Don't spend the Windows DNS/NetBIOS timeout on a
+    // reserved domain. A bare single-label SMB machine name is still local.
+    let name = server.strip_suffix('.').unwrap_or(server);
+    if (server.ends_with('.') || name.contains('.'))
+        && name
+            .rsplit('.')
+            .next()
+            .is_some_and(|label| label.eq_ignore_ascii_case("invalid"))
+    {
+        return Reach::NoSuchHost;
+    }
     // Name resolution can hang (NetBIOS/LLMNR), so it runs on another thread; past the budget we
     // report Unknown.
     let (tx, rx) = flume::bounded(1);
@@ -597,6 +608,27 @@ mod tests {
         };
         assert_eq!(quick(nowhere), Reach::NoSuchHost);
         assert_ne!(quick(here), Reach::NoSuchHost);
+    }
+
+    #[test]
+    fn reserved_invalid_suffix_stops_before_the_resolver() {
+        fn here(_: &str) -> io::Result<Vec<IpAddr>> {
+            Ok(vec![IpAddr::from([127, 0, 0, 2])])
+        }
+        let probe = |name| {
+            tcp_reach_with(
+                name,
+                here,
+                Duration::from_secs(1),
+                Duration::from_millis(10),
+            )
+        };
+        for reserved in ["invalid.", "example.Invalid", "host.sub.INVALID."] {
+            assert_eq!(probe(reserved), Reach::NoSuchHost);
+        }
+        for other in ["invalid", "prefixinvalid", "invalid.company"] {
+            assert_ne!(probe(other), Reach::NoSuchHost);
+        }
     }
 
     #[test]
