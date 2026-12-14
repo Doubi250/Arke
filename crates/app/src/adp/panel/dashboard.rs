@@ -337,6 +337,7 @@ impl Panel {
                     .child(self.activity_view(cx)),
             ));
         }
+        body = self.application_overview(body, cx);
         body = body.child(
             row()
                 .child(heading(t!("adp.accounts")))
@@ -350,6 +351,69 @@ impl Panel {
                 )),
         );
         body.child(self.accounts(cx)).child(Self::shortcuts(cx))
+    }
+    fn application_overview(&self, mut body: gpui::Div, cx: &Context<Self>) -> gpui::Div {
+        if !self.bindings().is_empty() {
+            body = body.child(
+                row()
+                    .child(heading(t!("adp.apps")))
+                    .child(div().flex_1())
+                    .child(quiet(
+                        "cloud-apps",
+                        t!("adp.settings"),
+                        Icon::Settings,
+                        Action::Go(Route::Settings("cloud-applications")),
+                        cx,
+                    )),
+            );
+            let mut folders = div();
+            for b in self.bindings() {
+                let id = text(b, "id");
+                let status = &b["status"];
+                let phase = if b["paused"] == true {
+                    "paused"
+                } else {
+                    text(status, "phase")
+                };
+                let label = if phase.is_empty() {
+                    t!("adp.queued").into_owned()
+                } else {
+                    crate::adp::binding_phase(phase)
+                };
+                let mut info = format!("{} {}", t!("adp.pending"), number(status, "pending"));
+                if b["mode"] == "hana" {
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        info,
+                        "  ·  {} {}  ·  {}",
+                        t!("adp.app_history"),
+                        number(status, "versions"),
+                        bytes(status, "bytes")
+                    );
+                }
+                folders = folders.child(
+                    row()
+                        .child(line(text(b, "cloud"), Icon::Cloud))
+                        .child(badge(label, status["blocked"] == true))
+                        .child(hint(info))
+                        .child(div().flex_1())
+                        .child(quiet(
+                            format!("app-transfers-{id}"),
+                            t!("adp.app_filter"),
+                            Icon::ChevronRight,
+                            Action::Go(Route::Folder(id.to_owned())),
+                            cx,
+                        )),
+                );
+            }
+            body = body.child(card(folders));
+        }
+        body
+    }
+    pub(super) fn bindings(&self) -> &[Value] {
+        self.data.summary["bindings"]
+            .as_array()
+            .map_or(&[], Vec::as_slice)
     }
     fn shortcuts(cx: &Context<Self>) -> gpui::Div {
         row()

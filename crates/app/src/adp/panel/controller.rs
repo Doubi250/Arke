@@ -48,6 +48,7 @@ pub(crate) enum CenterEvent {
 }
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum FilterKind {
+    Folder,
     Member,
     Direction,
 }
@@ -63,6 +64,7 @@ pub(super) enum Route {
     Status(String),
     Account(String),
     Direction(String),
+    Folder(String),
     Grouping(bool),
     Batch(String),
     Page(Value),
@@ -80,13 +82,14 @@ pub(super) struct Query {
     pub status: String,
     pub direction: String,
     pub batch: String,
+    pub binding: String,
     pub cursor: Value,
 }
 impl Query {
     pub(super) fn request(&self, anchor: &str) -> Value {
         json!({"view":if self.flat {"flat"}else{"grouped"},"query":self.text,
                 "account":self.account,"status":self.status,"direction":self.direction,"batch":self.batch,
-                "cursor":self.cursor,"anchor":anchor,"limit":100})
+                "binding_id":self.binding,"cursor":self.cursor,"anchor":anchor,"limit":100})
     }
 }
 #[derive(Default, Clone)]
@@ -261,7 +264,7 @@ impl Panel {
         let lane = &self.data.summary[if up { "manual" } else { "foreground" }];
         (
             count(lane, if up { "up_bytes" } else { "down_bytes" }),
-            lane["observed_ms"][up as usize]
+            lane["observed_ms"][usize::from(up)]
                 .as_u64()
                 .unwrap_or_default(),
         )
@@ -371,7 +374,7 @@ impl Panel {
         self.refresh = Some(cx.spawn(async move |this, cx| {
             let delay = if events {
                 let guard = WaitGuard::default();
-                let cancel = guard.0.clone();
+                let cancel = Arc::clone(&guard.0);
                 let (tx, rx) = flume::bounded(1);
                 crate::explorer::spawn_thread("cloud-events", move || {
                     let _ = tx.send(wait_for_update(&params, &cancel));
@@ -585,6 +588,25 @@ impl Panel {
             cx,
         );
     }
+    fn folder_tasks(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.pos.view != View::Transfers {
+            self.push(
+                Position {
+                    view: View::Transfers,
+                    query: Query {
+                        binding: id,
+                        ..Query::default()
+                    },
+                    ..Position::default()
+                },
+                cx,
+            );
+            return;
+        }
+        self.pos.query.binding = id;
+        self.pos.query.batch.clear();
+        self.reset_list(cx);
+    }
     pub(super) fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         self.fetch.smart = false;
         match route {
@@ -634,6 +656,7 @@ impl Panel {
             }
             Route::Status(v) => self.pos.query.status = v,
             Route::Account(v) => self.pos.query.account = v,
+            Route::Folder(id) => return self.folder_tasks(id, cx),
             Route::Direction(v) => self.pos.query.direction = v,
             Route::Page(cursor) => {
                 self.data.items.clear();

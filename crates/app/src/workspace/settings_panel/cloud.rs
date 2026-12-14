@@ -22,6 +22,8 @@ use crate::text_input::TextInput;
 use crate::theme;
 
 mod accounts;
+mod applications;
+pub(super) use applications::{applications, supports_applications};
 mod bandwidth;
 mod navigation;
 pub(super) use bandwidth::{background, download_limit, upload_limit};
@@ -41,6 +43,7 @@ type Cx<'a> = Context<'a, SettingsPanel>;
 pub(super) struct State {
     anchors: std::rc::Rc<navigation::Anchors>,
     speed: bandwidth::Fields,
+    apps: applications::Fields,
     status: Value,
     stats: Value,
     busy: bool,
@@ -79,11 +82,13 @@ fn put(input: &Entity<TextInput>, text: String, cx: &mut App) {
 impl State {
     pub(super) fn new(cx: &mut Cx<'_>) -> Self {
         let speed = bandwidth::Fields::new(cx);
+        let apps = applications::Fields::new(cx);
         let mut field =
             |placeholder: String| cx.new(|cx| TextInput::new(placeholder, cx).key_stop());
         Self {
             anchors: std::rc::Rc::default(),
             speed,
+            apps,
             status: Value::Null,
             stats: Value::Null,
             busy: false,
@@ -177,7 +182,7 @@ fn perform(action: Action) -> io::Result<Value> {
         Action::Rpc(method, params) => adp::manage(method, &params, timeout),
         Action::Preview(params) => {
             let plan = adp::manage("settings.preview", &params, adp::QUICK)?;
-            if plan["remount"] == true {
+            if plan["remount"] == true || !slice(&plan, "mappings").is_empty() {
                 return Ok(json!({"confirm":params,"plan":plan}));
             }
             adp::manage("settings.apply", &params, timeout)
@@ -278,6 +283,9 @@ impl SettingsPanel {
                     panel.fail_drive(t!("adp.unreachable"), cx);
                     return;
                 };
+                let bindings_changed = status
+                    .as_ref()
+                    .is_ok_and(|v| v["bindings"] != d.status["bindings"]);
                 if let Ok(data) = status.as_ref() {
                     d.status = data.clone();
                 } else {
@@ -308,6 +316,9 @@ impl SettingsPanel {
                         crate::workspace::reload_places_everywhere(cx);
                     }
                 }
+                if bindings_changed {
+                    panel.reload_applications(cx);
+                }
                 if let Some(Err(e)) = cache_info {
                     panel.fail_drive(e, cx);
                     return;
@@ -320,22 +331,46 @@ impl SettingsPanel {
     }
 }
 
-fn confirmation(params: &Value, plan: &Value, cx: &Cx<'_>) -> AnyElement {
+fn confirmation(params: &Value, plan: &Value, status: &Value, cx: &Cx<'_>) -> AnyElement {
     let next = &plan["settings"];
-    let params = params.clone();
+    let mut params = params.clone();
+    let stop = plan["unmount"] == true;
+    let ids = slice(plan, "mappings");
+    let mut info = format!(
+        "{} ({}:)",
+        value(next, "volume_name"),
+        value(next, "letter")
+    );
+    if !stop {
+        use std::fmt::Write as _;
+        let _ = write!(info, "  ·  {} {}", t!("adp.handles"), plan["open"]);
+    }
+    let blocked = !ids.is_empty() && next["mount_type"] != "disk";
+    if !ids.is_empty() {
+        params["mappings"] = json!(ids);
+        info.push('\n');
+        info.push_str(&if blocked {
+            t!("adp.app_unmap_first")
+        } else {
+            t!("adp.app_disconnect")
+        });
+        for binding in slice(status, "bindings")
+            .iter()
+            .filter(|b| ids.contains(&b["id"]))
+        {
+            info.push('\n');
+            info.push_str(value(binding, "cloud"));
+        }
+    }
+    let method = if stop { "mount.stop" } else { "settings.apply" };
     card(
         Icon::Refresh,
-        t!("adp.remount"),
-        Some(
-            format!(
-                "{} ({}:)  ·  {} {}",
-                value(next, "volume_name"),
-                value(next, "letter"),
-                t!("adp.handles"),
-                plan["open"]
-            )
-            .into(),
-        ),
+        if stop {
+            t!("adp.unmount")
+        } else {
+            t!("adp.remount")
+        },
+        Some(info.into()),
         line([
             button("pool-cancel", t!("confirm.cancel"), cx, |this, _, cx| {
                 this.drive.remount = None;
@@ -343,9 +378,9 @@ fn confirmation(params: &Value, plan: &Value, cx: &Cx<'_>) -> AnyElement {
                 cx.notify();
             }),
             needs(
-                plan["open"] == 0,
+                !blocked && (stop || plan["open"] == 0),
                 button("pool-confirm", t!("adp.apply"), cx, move |this, _, cx| {
-                    this.request_drive(Action::Rpc("settings.apply", params.clone()), cx);
+                    this.request_drive(Action::Rpc(method, params.clone()), cx);
                 }),
             ),
         ]),
@@ -396,6 +431,22 @@ pub(super) fn status(p: &Page<'_>, cx: &mut Cx<'_>) -> AnyElement {
             this.request_drive(Action::Load, cx);
         }),
         button("pool-mount", mount, cx, move |this, _, cx| {
+            if mounted {
+                let mut ids = slice(&this.drive.status, "bindings")
+                    .iter()
+                    .filter(|b| b["mode"] == "mapping")
+                    .map(|b| value(b, "id"))
+                    .collect::<Vec<_>>();
+                if !ids.is_empty() {
+                    ids.sort_unstable();
+                    this.drive.remount = Some((
+                        json!({"pool":this.drive.cfg()["pool"]}),
+                        json!({"unmount":true,"settings":this.drive.cfg(),"mappings":ids}),
+                    ));
+                    cx.notify();
+                    return;
+                }
+            }
             let action = if this.drive.status.is_null() {
                 Action::Cli(vec!["mount".into()])
             } else {
@@ -414,7 +465,7 @@ pub(super) fn status(p: &Page<'_>, cx: &mut Cx<'_>) -> AnyElement {
         needs(!d.busy, actions),
     )];
     if let Some((params, plan)) = &d.remount {
-        rows.push(confirmation(params, plan, cx));
+        rows.push(confirmation(params, plan, status, cx));
     }
     if !status.is_null() {
         rows.push(card(
@@ -590,7 +641,11 @@ impl SettingsPanel {
     pub(crate) fn apply_drive_snapshot(&mut self, data: Value, cx: &mut Cx<'_>) {
         let changed = self.drive.cfg()["revision"] != data["settings"]["revision"]
             || self.drive.status["pool"] != data["pool"];
+        let bindings_changed = self.drive.status["bindings"] != data["bindings"];
         self.drive.status = data;
+        if bindings_changed {
+            self.reload_applications(cx);
+        }
         self.drive.speed.refresh(&self.drive.status, cx);
         if changed {
             self.drive.remount = None;

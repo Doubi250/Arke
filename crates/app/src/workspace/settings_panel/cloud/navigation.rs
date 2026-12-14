@@ -9,10 +9,11 @@ use std::{
     rc::Rc,
 };
 
-const SECTIONS: [&str; 7] = [
+const SECTIONS: [&str; 8] = [
     "adp.accounts",
     "adp.overview",
     "adp.sync_group",
+    "adp.apps",
     "adp.background",
     "adp.storage",
     "adp.navigation",
@@ -78,6 +79,7 @@ impl SettingsPanel {
         SECTIONS
             .into_iter()
             .rev()
+            .filter(|key| *key != "adp.apps" || self.drive.supports_apps())
             .find(|key| points.get(key).is_some_and(|at| *at <= y + theme::s_16()))
             .unwrap_or(SECTIONS[0])
     }
@@ -93,6 +95,9 @@ impl SettingsPanel {
             .flex_wrap()
             .gap(theme::s_4());
         for key in SECTIONS {
+            if key == "adp.apps" && !self.drive.supports_apps() {
+                continue;
+            }
             let id = format!("jump-{key}");
             let choice = Button::new(gpui::SharedString::from(id.clone()), t!(key).into_owned())
                 .selector(id)

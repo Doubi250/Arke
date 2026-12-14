@@ -177,7 +177,7 @@ impl<'a> Agent<'a> {
     }
     pub fn view(&self, b: &Binding) -> Value {
         json!({"id":b.id,"name":b.name,"local":b.local,"mode":b.mode,"cloud":self.cfg.windows_path(&b.cloud),
-            "paused":b.paused,"mapped":b.mapped.is_some(),"revision":b.revision,"phase":b.phase,
+            "paused":b.paused,"mapped":b.mapped.is_some(),"recovery_only":b.recovery_only,"revision":b.revision,"phase":b.phase,
             "last_success":b.last_success,"detail":b.detail,"version":b.app_version})
     }
     pub fn report(&self, b: &Binding) -> Result<()> {

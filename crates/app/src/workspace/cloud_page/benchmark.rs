@@ -112,6 +112,14 @@ fn workload(n: u64, measure_io: bool) -> io::Result<Vec<(usize, Step)>> {
     }
     Ok(steps)
 }
+fn check_lab(s: &Value) -> io::Result<()> {
+    if s["demo"] != true || s["mounted"] != true || s["transfer_policy"]["paused"] != true {
+        return Err(io::Error::other(
+            "cloud benchmark needs a paused, mounted lab drive",
+        ));
+    }
+    Ok(())
+}
 pub(crate) fn benchmark_cloud(window: &Window, cx: &App, path: PathBuf) {
     window
         .spawn(cx, async move |cx| {
@@ -120,14 +128,7 @@ pub(crate) fn benchmark_cloud(window: &Window, cx: &App, path: PathBuf) {
                     .background_executor()
                     .spawn(async { adp::manage("pool.status", &Value::Null, adp::QUICK) })
                     .await?;
-                if s["demo"] != true
-                    || s["mounted"] != true
-                    || s["transfer_policy"]["paused"] != true
-                {
-                    return Err(io::Error::other(
-                        "cloud benchmark needs a paused, mounted lab drive",
-                    ));
-                }
+                check_lab(&s)?;
                 let pending = s["pending"].as_u64().unwrap_or_default();
                 let mut out = std::fs::File::create_new(&path)?;
                 let measure_io = std::env::var_os("ARKE_BENCH_TRANSFER_IO").is_some()

@@ -539,3 +539,90 @@ fn the_drag_default_setting_is_found(cx: &mut TestAppContext) {
         "File operations, with the row lit"
     );
 }
+
+#[cfg(windows)]
+#[gpui::test]
+fn application_folders_follow_capabilities_keyboard_and_display_scale(cx: &mut TestAppContext) {
+    let (ws, cx) = settings_window(cx);
+    let handle = ws.update(cx, |w, _| w.settings_panel_for_test().unwrap());
+    let mut data = serde_json::json!({
+        "pool":"aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb","service":true,"mounted":true,"pending":0,"conflicts":0,
+        "accounts":[],"bindings":[],
+        "settings":{"revision":1,"letter":"W","volume_name":"Google Drive","mount_type":"disk","access":[]}
+    });
+    handle.update(cx, |p, cx| p.apply_drive_snapshot(data.clone(), cx));
+    assert!(
+        search(cx, "Hana-CN").is_empty(),
+        "old service does not enable app data"
+    );
+    cx.simulate_keystrokes("escape");
+    data["capabilities"] =
+        serde_json::json!({"bindings_v1":1,"version_sync_v1":1,"directory_mapping_v1":1});
+    handle.update(cx, |p, cx| p.apply_drive_snapshot(data.clone(), cx));
+    settle(cx);
+    let hits = search(cx, "Hana-CN");
+    assert!(
+        hits.contains(&(10, t!("adp.apps").into_owned())),
+        "{hits:?}"
+    );
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    let initial = crate::theme::is_dark();
+    for dark in [false, true] {
+        crate::theme::set_dark(dark);
+        for scale in [1., 1.5, 2.] {
+            cx.simulate_scale_factor_change(scale);
+            let width = if scale > 1. { 980. } else { 1200. };
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(720.)));
+            settle(cx);
+            let link = cx.debug_bounds("jump-adp.apps").unwrap();
+            cx.simulate_click(link.center(), gpui::Modifiers::none());
+            settle(cx);
+            let bounds = cx.debug_bounds("setting-cloud-applications").unwrap();
+            assert!(
+                bounds.top() >= cx.debug_bounds("cloud-shortcuts").unwrap().bottom() - gpui::px(2.)
+                    && bounds.top() < gpui::px(720.),
+                "{bounds:?}"
+            );
+            for id in ["app-add", "app-recover", "app-refresh", "app-center"] {
+                let item = cx
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| panic!("{id} missing"));
+                assert!(
+                    item.left() >= bounds.left()
+                        && item.right() <= bounds.right() + gpui::px(1.)
+                        && item.bottom() < gpui::px(720.),
+                    "{id} {item:?}, row {bounds:?}"
+                );
+            }
+            let position = cx.debug_bounds("app-add").unwrap().center();
+            cx.simulate_click(position, gpui::Modifiers::none());
+            settle(cx);
+            for id in [
+                "app-mode",
+                "app-pick-local",
+                "app-pick-cloud",
+                "app-preview",
+                "app-cancel",
+            ] {
+                let item = cx
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| panic!("{id} missing"));
+                assert!(
+                    item.left() >= bounds.left() && item.right() <= bounds.right() + gpui::px(1.),
+                    "{id} {item:?}, row {bounds:?}"
+                );
+            }
+            let position = cx.debug_bounds("app-cancel").unwrap().center();
+            cx.simulate_click(position, gpui::Modifiers::none());
+            settle(cx);
+            assert!(cx.debug_bounds("app-add").is_some());
+        }
+    }
+    crate::theme::set_dark(initial);
+    data["capabilities"] = serde_json::Value::Null;
+    handle.update(cx, |p, cx| p.apply_drive_snapshot(data, cx));
+    settle(cx);
+    assert!(cx.debug_bounds("jump-adp.apps").is_none());
+    assert!(cx.debug_bounds("app-add").is_none());
+}
