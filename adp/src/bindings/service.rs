@@ -381,7 +381,7 @@ impl Engine {
             )?
         } else {
             let old = self.checked_application_node(&path, args)?;
-            self.mount.cached.wait_released(&old.id)?;
+            self.mount.cached.wait_released(&[&old.id]);
             let _guard = self.writes[bucket(&old.id)].lock();
             let c = self.db.lock();
             let mut n = db::node(&c, &old.id)?;
@@ -392,6 +392,7 @@ impl Engine {
                     && n.state == "clean"
                     && old.version == n.version
                     && old.generation == n.generation
+                    && !self.mount.cached.contains(&n.id)
                     && !self.handles.lock().contains_key(&n.id)
                     && !self.active.lock().contains(&n.id),
                 "changed or in use"

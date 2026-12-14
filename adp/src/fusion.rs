@@ -214,6 +214,44 @@ impl Engine {
         }
         Ok(())
     }
+    // The change cursor can advance while a Windows reader still owns the old
+    // bytes and EOF. Replay the latest observation, even on an empty change
+    // page after restart. An open reader must not delay unrelated changes.
+    pub(crate) fn finish_projections(&self, a: &Account) -> Result<()> {
+        let pending = {
+            let c = self.db.lock();
+            c.prepare_cached("SELECT remote,node FROM deferred_projections WHERE account=?")?
+                .query_map([&a.alias], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let closing = {
+            let handles = self.handles.lock();
+            pending
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .filter(|id| !handles.contains_key(*id))
+                .collect::<Vec<_>>()
+        };
+        self.mount.cached.wait_released(&closing);
+        let c = self.db.lock();
+        let tx = c.unchecked_transaction()?;
+        for (remote, id) in pending {
+            if !self.mount.cached.contains(&id) {
+                tx.execute(
+                    "DELETE FROM deferred_projections WHERE account=? AND remote=?",
+                    params![a.alias, remote],
+                )?;
+                self.materialize(&tx, a, &remote, &mut HashSet::new())?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
     pub(crate) fn materialize(
         &self,
         c: &Connection,
@@ -388,6 +426,14 @@ impl Engine {
             return Ok(Some(n));
         }
         if n.version != o.version_key() && !n.version.is_empty() && !n.dir {
+            if self.mount.cached.contains(&n.id) {
+                c.execute(
+                    "INSERT INTO deferred_projections VALUES(?,?,?)
+                    ON CONFLICT(account,remote) DO UPDATE SET node=excluded.node",
+                    params![a.alias, id, n.id],
+                )?;
+                return Ok(Some(n));
+            }
             self.drop_cached_content(c, &n)?;
         }
         populate(&mut n, &o, a, readonly);

@@ -58,7 +58,7 @@ fn control(a: &Agent, id: &Value, action: &str) -> Result<Value> {
 #[test]
 #[ignore = "requires installed WinFsp and a free W: drive"]
 fn windows_mount_reopen_after_binding_replace() -> Result<()> {
-    let (_pool, _, p) = lab(2)?;
+    let (_pool, _, p) = crate::lab_tests::members(1)?;
     let root = PathBuf::from(format!("{}:\\", p.config().letter));
     ensure!(!root.exists(), "test letter already in use");
     let mut host = crate::volume::mount(p.clone())?;
@@ -87,12 +87,49 @@ fn windows_mount_reopen_after_binding_replace() -> Result<()> {
             bytes.len() as u64
         );
     }
+    p.pin(&original.id, true)?;
+    let large = vec![0x57; BLOCK as usize + 3];
+    fs::write(&local, &large)?;
+    check_phase(&settle(&p, &a, &id)?, "ready");
+    assert!(p.get(&original.id)?.pinned);
+    let reader = fs::File::open(&mounted)?;
+    assert!(p.mount.cached.contains(&original.id));
+    assert_eq!(fs::read(&mounted)?, large);
+    drop(reader);
+    fs::write(&local, b"pinned replacement")?;
+    check_phase(&settle(&p, &a, &id)?, "ready");
+    assert_eq!(fs::read(&mounted)?, b"pinned replacement");
+    assert_eq!(fs::metadata(&mounted)?.len(), 18);
+    fs::write(&local, &large)?;
+    check_phase(&settle(&p, &a, &id)?, "ready");
+    let file = p.get(&original.id)?;
+    let cloud = temp.path().join("remote-copy");
+    fs::write(&cloud, b"remote replacement")?;
+    let target = crate::provider::Target {
+        alias: file.account.clone(),
+        id: file.remote,
+        existing: true,
+        name: "reopen.dat".into(),
+        parent: p.stat("/Folder")?.remote,
+        pool: p.config().pool.clone(),
+        node: file.id,
+        version: file.version,
+        ..Default::default()
+    };
+    assert_eq!(fs::read(&mounted)?, large);
+    p.drive.put(&target, Some(&cloud), "", &|_, _| Ok(()))?;
+    p.sync_account(&file.account, false)?;
+    assert_eq!(p.stat("/Folder/reopen.dat")?.size, 18);
+    assert_eq!(fs::metadata(&mounted)?.len(), 18);
+    let bytes = fs::read(&mounted)?;
+    assert_eq!(bytes.len(), 18);
+    assert_eq!(bytes, b"remote replacement");
     control(&a, &id, "detach")?;
-    assert_eq!(fs::read(&mounted)?, b"restored");
+    assert_eq!(fs::read(&mounted)?, b"remote replacement");
     host.stop();
     host.unmount();
     drop(host);
-    p.mount.cached.wait_released(&original.id)?;
+    assert!(!p.mount.cached.contains(&original.id));
     Ok(())
 }
 

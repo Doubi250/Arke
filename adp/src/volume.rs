@@ -1,5 +1,6 @@
 //! WinFsp front end. One handle always follows a logical ID, never a mutable path.
 use crate::{db, engine::Engine, model::*, security};
+use rusqlite::Connection;
 use std::{ffi::c_void, sync::Arc};
 use winfsp::{
     FspError, Result, U16CStr,
@@ -20,15 +21,10 @@ pub(crate) struct CachedReaders {
     released: parking_lot::Condvar,
 }
 impl CachedReaders {
-    fn acquire(&self, engine: &Engine, n: &Node) -> anyhow::Result<bool> {
-        // Register before releasing the same DB lock that installs a binding.
-        let c = engine.db.lock();
-        let mut q = c.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM app_roots r JOIN nodes n ON n.id=r.node
-             WHERE r.mode IN ('sync','mapping') AND n.deleted=0
-             AND substr(?1,1,length(n.key)+1)=n.key||'/')",
-        )?;
-        if q.query_row([lower(&n.path)], |r| r.get::<_, bool>(0))? {
+    fn acquire(&self, c: &Connection, n: &Node, ready: bool) -> anyhow::Result<bool> {
+        // A full pinned block is large enough to amortize a delayed Close.
+        // Frequent small application saves must not wait for the kernel cache.
+        if !(ready && n.state == "clean" && n.size >= BLOCK) && db::in_sync_folder(c, &n.path)? {
             return Ok(false);
         }
         *self.open.lock().entry(n.id.clone()).or_default() += 1;
@@ -43,17 +39,18 @@ impl CachedReaders {
             self.released.notify_all();
         }
     }
-    // Only readers predating a binding can remain. Never wait while holding
-    // the DB or node write lock. An open file can retry on the next sync.
-    pub(crate) fn wait_released(&self, id: &str) -> anyhow::Result<()> {
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.open.lock().contains_key(id)
+    }
+    // A pre-binding or large pinned reader can outlive Cleanup. Never wait
+    // with the DB or node write lock held. Recheck under the DB lock before saving.
+    pub(crate) fn wait_released(&self, ids: &[&str]) {
         let mut readers = self.open.lock();
         self.released.wait_while_for(
             &mut readers,
-            |open| open.contains_key(id),
+            |open| ids.iter().any(|id| open.contains_key(*id)),
             std::time::Duration::from_secs(5),
         );
-        anyhow::ensure!(!readers.contains_key(id), "changed or in use");
-        Ok(())
     }
 }
 impl Drop for Volume {
@@ -127,21 +124,25 @@ fn name(p: &U16CStr) -> Result<String> {
     p.to_string().map_err(|_| FspError::WIN32(123))
 }
 impl Volume {
-    fn file_info(&self, n: &Node) -> Result<FileInfo> {
-        let ready = if n.pinned {
-            let (count, total) = db::offline_counts(&self.engine.db.lock(), n).map_err(status)?;
-            count == total
-        } else {
-            false
-        };
-        Ok(info(n, ready))
+    fn ready(c: &Connection, n: &Node) -> Result<bool> {
+        let (count, total) = db::offline_counts(c, n).map_err(status)?;
+        Ok(count == total)
     }
-    fn handle(&self, n: &Node, opt: u32, access: u32, out: &mut OpenFileInfo) -> Result<Handle> {
-        // Background delivery replaces a file without a WinFsp write handle.
-        // Windows can otherwise reuse the previous bytes or EOF on a reopen
-        // before the asynchronous change notification. Keep the kernel read
-        // cache for ordinary files and immutable archive objects.
-        *out.as_mut() = self.file_info(n)?;
+    fn file_info(&self, n: &Node) -> Result<FileInfo> {
+        Ok(info(n, n.pinned && Self::ready(&self.engine.db.lock(), n)?))
+    }
+    fn handle(
+        &self,
+        c: &Connection,
+        n: &Node,
+        opt: u32,
+        access: u32,
+        out: &mut OpenFileInfo,
+    ) -> Result<Handle> {
+        // Resolve, select the cache policy and register the handle under one
+        // DB lock so a background replacement cannot slip between these steps.
+        let ready = n.pinned && Self::ready(c, n)?;
+        *out.as_mut() = info(n, ready);
         let mut writer = None;
         let writing = access & (2 | 4) != 0;
         let cached = !n.dir
@@ -150,7 +151,7 @@ impl Volume {
                 .engine
                 .mount
                 .cached
-                .acquire(&self.engine, n)
+                .acquire(c, n, ready)
                 .map_err(status)?;
         if !n.dir && !cached {
             // SAFETY: only called from successful synchronous Open/Create
@@ -267,7 +268,9 @@ impl FileSystemContext for Volume {
             .admission
             .try_read()
             .ok_or(FspError::WIN32(170))?;
-        let n = self.engine.stat(&name(p)?).map_err(status)?;
+        let path = name(p)?;
+        let c = self.engine.db.at("lookup");
+        let n = self.engine.stat_at(&c, &path).map_err(status)?;
         if opt & 1 != 0 && !n.dir {
             return Err(FspError::WIN32(267));
         }
@@ -280,7 +283,7 @@ impl FileSystemContext for Volume {
         if n.readonly && !n.dir && access & (2 | 4 | 0x10000) != 0 {
             return Err(FspError::WIN32(5));
         }
-        self.handle(&n, opt, access, out)
+        self.handle(&c, &n, opt, access, out)
     }
     fn create(
         &self,
@@ -308,7 +311,7 @@ impl FileSystemContext for Volume {
             .create(&name(p)?, opt & 1 != 0)
             .map_err(status)?;
         let n = self.engine.basic(&n.id, attr, 0, 0).map_err(status)?;
-        self.handle(&n, opt, access, out)
+        self.handle(&self.engine.db.lock(), &n, opt, access, out)
     }
     fn close(&self, h: Handle) {
         if !h.cleaned.load(std::sync::atomic::Ordering::Acquire) {
@@ -556,4 +559,43 @@ pub fn mount(engine: Arc<Engine>) -> anyhow::Result<FileSystemHost<Volume>> {
     host.start()
         .map_err(|e| anyhow::anyhow!("start {letter}: {e:?}"))?;
     Ok(host)
+}
+
+#[test]
+fn cached_reader_defers_only_its_own_remote_change_across_restart() -> anyhow::Result<()> {
+    use crate::lab_tests::{members, put};
+    use crate::provider::Drive;
+    let (home, drive, p) = members(1)?;
+    let first = put(&p, "/first", b"one")?;
+    let second = put(&p, "/second", b"two")?;
+    p.sync_account("A", false)?;
+    assert!(p.mount.cached.acquire(&p.db.lock(), &first, false)?);
+    p.hold(&first.id);
+    for (n, name) in [
+        (&first, "intermediate"),
+        (&second, "other"),
+        (&first, "latest"),
+    ] {
+        let mut remote = drive.stat("A", &n.remote)?.unwrap();
+        remote.name = name.into();
+        drive.external("A", remote)?;
+        p.sync_account("A", false)?;
+    }
+    assert_eq!(p.stat("/first")?.id, first.id);
+    assert_eq!(p.stat("/other")?.id, second.id);
+    let queued = |p: &Engine| {
+        p.db.lock()
+            .query_row("SELECT count(*) FROM deferred_projections", [], |r| {
+                r.get::<_, i64>(0)
+            })
+    };
+    assert_eq!(queued(&p)?, 1);
+    let cfg = p.config().as_ref().clone();
+    drop(p);
+    let restarted = Engine::open(home.path(), cfg, drive)?;
+    restarted.sync_account("A", false)?;
+    assert_eq!(restarted.stat("/latest")?.id, first.id);
+    assert!(restarted.stat("/intermediate").is_err());
+    assert_eq!(queued(&restarted)?, 0);
+    Ok(())
 }
