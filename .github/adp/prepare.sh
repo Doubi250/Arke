@@ -66,7 +66,7 @@ else
   # The pooled-drive Home and search fixes are based on upstream RC3. Keep
   # both the preview and the eventual stable version on the same implementation.
   rc3=b7254b96c246b9927871c9611f3a24505cf2d61f
-  search_fix=c7e004db36fc460079320e697174d66d41366e0f
+  search_fix=c0887f47fc080546e0d46c266ee98aca0c053f24
   if git cat-file -e "$rc3^{commit}" 2>/dev/null && git merge-base --is-ancestor "$rc3" "$head"; then
     merge_into_candidate "$search_fix" "fix(adp): carry pooled-drive Home and search into $src" no
   fi
