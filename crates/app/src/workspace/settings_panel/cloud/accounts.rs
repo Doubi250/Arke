@@ -318,10 +318,39 @@ pub(in crate::workspace::settings_panel) fn reserve(p: &Page<'_>, cx: &mut Cx<'_
 fn removal(mode: &'static str, plan: &Value, d: &State) -> Action {
     Action::Rpc(
         "account.remove",
-        json!({"alias":plan["alias"],"id":plan["id"],"mode":mode,"successor":d.successor}),
+        json!({"alias":plan["alias"],"id":plan["id"],"mode":mode,"successor":d.successor,"applications":plan["applications"]}),
     )
 }
 
+fn removal_info(plan: &Value) -> String {
+    let mut info = format!(
+        "{}  ·  {}  ·  {} {}  ·  {} {}  ·  {} {}",
+        value(plan, "display_alias"),
+        size(plan, "bytes"),
+        t!("adp.files"),
+        plan["files"],
+        t!("adp.pending"),
+        plan["pending"],
+        t!("adp.unsupported"),
+        plan["unsupported"]
+    );
+    let apps = slice(plan, "applications");
+    if !apps.is_empty() {
+        info.push('\n');
+        info.push_str(&t!("adp.app_affected"));
+        for item in apps {
+            use std::fmt::Write as _;
+            let _ = write!(
+                info,
+                "\n{}  ·  {} {}",
+                value(item, "cloud"),
+                t!("adp.files"),
+                item["files"]
+            );
+        }
+    }
+    info
+}
 pub(in crate::workspace::settings_panel) fn remove(p: &Page<'_>, cx: &mut Cx<'_>) -> AnyElement {
     let d = &p.panel.drive;
     let Some(plan) = &d.remove else {
@@ -347,17 +376,7 @@ pub(in crate::workspace::settings_panel) fn remove(p: &Page<'_>, cx: &mut Cx<'_>
             ),
         );
     };
-    let info = format!(
-        "{}  ·  {}  ·  {} {}  ·  {} {}  ·  {} {}",
-        value(plan, "display_alias"),
-        size(plan, "bytes"),
-        t!("adp.files"),
-        plan["files"],
-        t!("adp.pending"),
-        plan["pending"],
-        t!("adp.unsupported"),
-        plan["unsupported"]
-    );
+    let info = removal_info(plan);
     let mut rows = vec![card(
         Icon::Trash,
         t!("adp.remove"),

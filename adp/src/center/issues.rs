@@ -102,8 +102,10 @@ impl Engine {
         Ok(out)
     }
     pub(crate) fn transfer_summary(&self) -> Result<Value> {
-        let mut data = self.traffic.summary();
+        // Take the cursor first. A concurrent update is then either in this
+        // snapshot or replayed by events.wait, including progress-only changes.
         let (epoch, cursor) = self.events.cursor();
+        let mut data = self.traffic.summary();
         let c = self.db.lock();
         let issues = self.incidents(&c, false)?;
         let writes:i64=c.query_row("SELECT count(*) FROM nodes INDEXED BY outstanding WHERE state NOT IN ('clean','trashed','removed','replaced')",[],|r|r.get(0))?;
@@ -117,6 +119,7 @@ impl Engine {
             AND json_extract(n.data,'$.mime') NOT LIKE 'application/vnd.google-apps.%'
             AND n.size>(SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=n.id AND version=json_extract(n.data,'$.version'))",[],|r|r.get(0))?;
         let conflicts = issues.iter().filter(|i| i.state == "conflict").count();
+        data["bindings"] = json!(crate::bindings::summaries(self, &c)?);
         data["epoch"] = json!(epoch);
         data["cursor"] = json!(cursor);
         data["pool"] = json!(self.config().pool);

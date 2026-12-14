@@ -2,13 +2,17 @@
 mod accounts;
 pub mod api;
 pub mod auth;
+pub mod bindings;
 mod bridge;
 pub mod cache;
 pub mod cache_move;
 mod center;
+pub mod database;
 pub mod db;
+mod directory;
 pub mod engine;
 pub mod events;
+mod frozen;
 mod fusion;
 pub mod google;
 pub mod index;
@@ -21,6 +25,8 @@ mod metrics;
 pub mod migration;
 pub mod model;
 mod mutation;
+#[cfg_attr(not(test), allow(dead_code))] // Reserved provider contract, not a shipped integration.
+mod protection;
 pub mod provider;
 pub mod recovery;
 pub mod search;

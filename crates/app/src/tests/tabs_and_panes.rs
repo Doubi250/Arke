@@ -239,6 +239,7 @@ fn a_folder_deleted_by_another_program_is_left(cx: &mut TestAppContext) {
     fs.insert_many(r"C:\t\a\b", 1);
     let (view, cx) = setup(cx, Arc::clone(&fs), Arc::default(), r"C:\t\a\b");
     wait_until(cx, &view, "load", loaded(r"C:\t\a\b"));
+    wait_watcher(&fs, Path::new(r"C:\t\a\b"));
     fs.remove_dir(Path::new(r"C:\t\a"));
     fs.emit(Path::new(r"C:\t\a\b"), &arke_core::fs::WatchEvent::Rescan);
     wait_until(cx, &view, "up to C:\\t", loaded(r"C:\t"));

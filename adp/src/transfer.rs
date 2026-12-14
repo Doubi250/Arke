@@ -1,4 +1,12 @@
 //! Durable whole-file placement and write-back. No network calls inside a SQLite transaction.
+#[cfg(test)]
+mod versions;
+#[cfg(test)]
+pub(crate) fn stop_after(phase: &str) {
+    if std::env::var("ADP_LAB_TEST_STOP").as_deref() == Ok(phase) {
+        std::process::exit(75);
+    }
+}
 use crate::{
     cache::unlink,
     db,
@@ -552,12 +560,22 @@ impl Engine {
                 dirty.metadata()?.len() == n.size,
                 "conflict: local content length changed"
             );
-            self.space(n.size)?;
-            let _stat = self.metrics.snapshot_copy(n.size);
-            fs::copy(dirty, &snapshot)?;
-            Some(snapshot.clone())
+            if n.state == "dirty" && self.freeze(n)? {
+                Some(self.frozen(&n.id))
+            } else {
+                self.space(n.size)?;
+                let _stat = self.metrics.snapshot_copy(n.size);
+                let claim = self.allocating.track(&snapshot, n.size);
+                fs::copy(dirty, &snapshot)?;
+                drop(claim);
+                Some(snapshot.clone())
+            }
         };
         let result = self.submit(n, &detail, body.as_deref(), forced);
+        if result.is_err() && n.state == "dirty" && body.as_ref() == Some(&self.frozen(&n.id)) {
+            let _guard = self.writes[bucket(&n.id)].lock();
+            self.settle_frozen(&self.db.lock(), &n.id)?;
+        }
         if snapshot.exists() {
             unlink(&snapshot)?;
         }
@@ -681,19 +699,22 @@ impl Engine {
             bail!("conflict: original file removed")
         }
         let progress = |secret: &str, done: u64| -> Result<()> {
-            self.events.publish(
-                "progress",
-                serde_json::json!({"id":n.id,"account":a,"sent":done,"size":n.size}),
-            );
             let enc = if secret.is_empty() {
                 None
             } else {
                 Some(crypt(secret.as_bytes(), true)?)
             };
-            self.db.lock().execute(
+            if self.db.lock().execute(
                 "UPDATE uploads SET session=?,done=? WHERE node=? AND generation=?",
                 params![enc, done as i64, n.id, n.generation as i64],
-            )?;
+            )? > 0
+            {
+                self.events.publish(
+                    "progress",
+                    serde_json::json!({"id":n.id,"generation":n.generation,"account":a,
+                        "direction":"upload","sent":done,"confirmed":done,"size":n.size}),
+                );
+            }
             if done < n.size {
                 crate::traffic::checkpoint()?;
             }
@@ -724,7 +745,9 @@ impl Engine {
                 );
                 self.space(n.size)?;
                 let mut f = tempfile::NamedTempFile::new_in(self.config().cache.join("staging"))?;
+                let claim = self.allocating.track(f.path(), n.size);
                 self.copy_content(n, f.as_file_mut())?;
+                drop(claim);
                 ensure!(
                     hash_file(f.path())? == expected,
                     "conflict: migration bytes do not match source"
@@ -737,6 +760,8 @@ impl Engine {
             let _timer = self.metrics.remote_upload(n.size);
             self.drive.put(&t, body, &u.session, &progress)?
         };
+        #[cfg(test)]
+        stop_after("ack");
         ensure!(
             obj.id == t.id
                 && obj.parent() == t.parent
@@ -782,15 +807,18 @@ impl Engine {
             updated.state = "clean".into();
             updated.message.clear();
         }
+        let frozen = n.state == "dirty" && body == Some(self.frozen(&n.id).as_path());
+        let keep = n.size <= self.config().cache_max || updated.pinned;
         if same
+            && !frozen
+            && keep
             && let Some(p) = body.or_else(|| staged.as_ref().map(|f| f.path()))
-            && (n.size <= self.config().cache_max || n.pinned)
         {
             let _timer = self.metrics.cache_write(n.size);
             self.cache_upload(&updated, p)?;
         }
         {
-            let c = self.db.lock();
+            let c = self.db.at("upload");
             let tx = c.unchecked_transaction()?;
             if n.state == "migrate" {
                 tx.execute(
@@ -810,6 +838,9 @@ impl Engine {
             account.used = account.used.saturating_add(reserved as u64);
             db::put_account(&tx, &account)?;
             db::save(&tx, &updated)?;
+            if same && frozen {
+                self.register_whole(&tx, &updated, keep)?;
+            }
             tx.execute("DELETE FROM uploads WHERE node=?", [&n.id])?;
             tx.execute("DELETE FROM tickets WHERE node=?", [&n.id])?;
             db::record(&tx, &n.id, "committed", a)?;
@@ -827,12 +858,20 @@ impl Engine {
                     db::save(&tx, &folder)?;
                 }
             }
-            tx.commit()?;
+            {
+                let _span = self.db.trace.time("upload", "commit");
+                tx.commit()?;
+            }
+            if frozen {
+                #[cfg(test)]
+                stop_after("ledger");
+                self.settle_frozen(&c, &n.id)?;
+            }
             if n.state == "migrate" {
                 self.save_members(&c)?;
             }
         }
-        if same && n.state == "dirty" {
+        if same && !frozen && n.state == "dirty" {
             unlink(&self.dirty(&n.id))?;
         }
         if same

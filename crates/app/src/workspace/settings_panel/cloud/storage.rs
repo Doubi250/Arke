@@ -2,12 +2,18 @@ use super::*;
 
 pub(in crate::workspace::settings_panel) fn placement(p: &Page<'_>, cx: &mut Cx<'_>) -> AnyElement {
     let data = &p.panel.drive.status;
+    let reserved: u64 = slice(data, "accounts")
+        .iter()
+        .filter_map(|a| a["reserved"].as_u64())
+        .sum();
     let space = format!(
-        "{} {}   ·   {} {}",
+        "{} {}   ·   {} {}   ·   {} {}",
         t!("adp.free"),
         size(data, "available"),
         t!("adp.largest"),
-        size(data, "largest")
+        size(data, "largest"),
+        t!("adp.reserved"),
+        format_size(reserved)
     );
     card(
         Icon::Sort,
@@ -49,7 +55,7 @@ pub(in crate::workspace::settings_panel) fn write_mode(
 pub(in crate::workspace::settings_panel) fn usage(p: &Page<'_>, cx: &mut Cx<'_>) -> AnyElement {
     let d = &p.panel.drive;
     let stats = &d.stats;
-    let info = format!(
+    let mut info = format!(
         "{}  ·  {} {}  ·  {} {}\n{} {}  ·  {} {}  ·  {} {}",
         size(stats, "total"),
         t!("adp.reclaimable"),
@@ -63,6 +69,17 @@ pub(in crate::workspace::settings_panel) fn usage(p: &Page<'_>, cx: &mut Cx<'_>)
         t!("adp.free"),
         size(stats, "free")
     );
+    if stats["local_writable"].is_u64() {
+        use std::fmt::Write as _;
+        let _ = write!(
+            info,
+            "\n{} {}  ·  {} {}",
+            t!("adp.local_writable"),
+            size(stats, "local_writable"),
+            t!("adp.retained_space"),
+            size(stats, "retained")
+        );
+    }
     card(
         Icon::Drive,
         t!("adp.usage"),

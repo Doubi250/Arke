@@ -152,6 +152,7 @@ pub(super) enum GroupId {
     CloudNavigation,
     CloudAccounts,
     CloudPlacement,
+    CloudApplications,
     CloudBandwidth,
     CloudStorage,
     CloudAccess,
@@ -335,6 +336,7 @@ pub(super) static GROUPS: &[GroupDef] = &[
     GroupDef::boxed(G::CloudAccounts, P::Cloud, Some("adp.accounts")),
     GroupDef::boxed(G::CloudOverview, P::Cloud, Some("adp.overview")),
     GroupDef::boxed(G::CloudPlacement, P::Cloud, Some("adp.sync_group")),
+    GroupDef::boxed(G::CloudApplications, P::Cloud, Some("adp.apps")),
     GroupDef::boxed(G::CloudBandwidth, P::Cloud, Some("adp.background")),
     GroupDef::boxed(G::CloudStorage, P::Cloud, Some("adp.storage")),
     GroupDef::boxed(G::CloudNavigation, P::Cloud, Some("adp.navigation")),
@@ -1418,6 +1420,24 @@ pub(super) static ROWS: &[Row] = &[
     )
     .windows()
     .words(&["google drive", "adp.page"]),
+    Row::new(
+        (P::Cloud, G::CloudApplications, 10),
+        "cloud-applications",
+        "adp.apps",
+        cloud::applications,
+    )
+    .windows()
+    .when(cloud::supports_applications)
+    .words(&[
+        "adp.apps",
+        "adp.app_sync",
+        "adp.app_map",
+        "adp.app_hana",
+        "adp.app_history",
+        "Hana-CN",
+        "OpenHanako",
+        "adp.app_intro",
+    ]),
     Row::new(
         (P::Cloud, G::CloudBandwidth, 10),
         "cloud-bandwidth",

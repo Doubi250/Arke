@@ -889,6 +889,7 @@ fn low_space_keeps_dirty_bytes_and_rejects_growth() -> Result<()> {
     drop(p);
     cfg.min_free = u64::MAX;
     let p = Engine::open(tmp.path(), cfg, d)?;
+    assert_eq!(p.cache_stats()?["local_writable"], 0);
     let err = p.write(&n.id, 0, b"growing", true, false).unwrap_err();
     assert_eq!(
         err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
@@ -1035,5 +1036,23 @@ fn abrupt_exit_on_either_side_of_sqlite_commit_is_atomic() -> Result<()> {
         p.read(&n.id, 0, &mut data)?;
         assert_eq!(&data, b"saved");
     }
+    Ok(())
+}
+
+#[test]
+fn cache_headroom_only_charges_unwritten_part_of_copies() -> Result<()> {
+    let (_root, _drive, p) = members(2)?;
+    let temporary = p.config().cache.join("staging").join("copy");
+    let claim = p.allocating.track(&temporary, 128);
+    assert_eq!(p.cache_stats()?["pending_copies"], 128);
+    fs::write(&temporary, [1; 48])?;
+    let now = p.cache_stats()?;
+    assert_eq!(now["retained"], 48);
+    assert_eq!(now["pending_copies"], 80);
+    assert_eq!(now["local_writable"], now["free"].as_u64().unwrap() - 80);
+    drop(claim);
+    let after = p.cache_stats()?;
+    assert_eq!(after["pending_copies"], 0);
+    assert_eq!(after["local_writable"], after["free"]);
     Ok(())
 }

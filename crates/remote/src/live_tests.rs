@@ -202,7 +202,10 @@ fn unreachable_servers_fail_fast() {
     let started = std::time::Instant::now();
     assert!(matches!(hub.list(&url), Err(RemoteError::Unreachable(_))));
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
-    let bad = RemoteUrl::from_path(Path::new("sftp://u@arke-test.invalid/")).unwrap();
+    // An overlong label fails in the resolver itself. A valid .invalid name
+    // can wait for the system DNS retries past CONNECT_TIMEOUT on Windows.
+    let host = format!("{}.invalid", "x".repeat(64));
+    let bad = RemoteUrl::from_path(Path::new(&format!("sftp://u@{host}/"))).unwrap();
     assert!(matches!(hub.list(&bad), Err(RemoteError::NoSuchHost(_))));
 }
 

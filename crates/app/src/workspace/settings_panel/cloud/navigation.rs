@@ -9,10 +9,11 @@ use std::{
     rc::Rc,
 };
 
-const SECTIONS: [&str; 7] = [
+const SECTIONS: [&str; 8] = [
     "adp.accounts",
     "adp.overview",
     "adp.sync_group",
+    "adp.apps",
     "adp.background",
     "adp.storage",
     "adp.navigation",
@@ -33,6 +34,9 @@ pub(in crate::workspace::settings_panel) fn anchored(
     content: AnyElement,
     p: &Page<'_>,
 ) -> AnyElement {
+    // The first reply inserts account cards above most targets. Keep the
+    // jump pending until the first layout with those cards (or an error).
+    let loading = p.panel.drive.busy && p.panel.drive.status.is_null();
     let anchors = Rc::clone(&p.panel.drive.anchors);
     let scroll = p.panel.scroll.clone();
     let offset = scroll.offset().y;
@@ -47,7 +51,7 @@ pub(in crate::workspace::settings_panel) fn anchored(
                 move |bounds, window, _| {
                     let top = bounds.top() - scroll.bounds().top() - offset;
                     anchors.top.borrow_mut().insert(key, top);
-                    if anchors.target.get() == Some(key) {
+                    if !loading && anchors.target.get() == Some(key) {
                         anchors.target.set(None);
                         let y = (top - theme::s_8()).clamp(px(0.), scroll.max_offset().y);
                         scroll.set_offset(point(px(0.), -y));
@@ -78,6 +82,7 @@ impl SettingsPanel {
         SECTIONS
             .into_iter()
             .rev()
+            .filter(|key| *key != "adp.apps" || self.drive.supports_apps())
             .find(|key| points.get(key).is_some_and(|at| *at <= y + theme::s_16()))
             .unwrap_or(SECTIONS[0])
     }
@@ -93,6 +98,9 @@ impl SettingsPanel {
             .flex_wrap()
             .gap(theme::s_4());
         for key in SECTIONS {
+            if key == "adp.apps" && !self.drive.supports_apps() {
+                continue;
+            }
             let id = format!("jump-{key}");
             let choice = Button::new(gpui::SharedString::from(id.clone()), t!(key).into_owned())
                 .selector(id)

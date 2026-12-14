@@ -200,6 +200,9 @@ pub fn watch(home: &Path, once: bool, restore: bool) -> Result<()> {
     if quit.try_exists()? {
         fs::remove_file(&quit)?;
     }
+    let _applications = (!once && !restore && home.join("service.json").is_file())
+        .then(|| crate::bindings::watch(home))
+        .transpose()?;
     let mut last = None;
     let mut first = true;
     loop {

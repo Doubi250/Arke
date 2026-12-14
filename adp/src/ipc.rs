@@ -33,7 +33,12 @@ pub fn call(home: &Path, method: &str, args: &Value) -> Result<Value> {
             Duration::from_secs(86400),
         )?)
     };
-    if session["service"] == true {
+    if session["service"] == true
+        || matches!(
+            method,
+            "binding.put" | "binding.fetch" | "binding.verifyKit"
+        )
+    {
         crate::bridge::client(home, method, args, request)
     } else {
         request(args)

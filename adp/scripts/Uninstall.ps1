@@ -50,7 +50,7 @@ foreach ($entry in $list) {
     $file=Join-Path $target $entry.Substring(66)
     if ((Test-Path -LiteralPath $file -PathType Leaf) -and (Get-FileHash -LiteralPath $file).Hash -eq $entry.Substring(0,64)) {Remove-Item -LiteralPath $file}
 }
-foreach ($name in 'adp.exe','adpd.exe','arke.exe','portable','README.md','LICENSE','NOTICE','THIRD_PARTY_LICENSES.md','THIRD_PARTY_NOTICES.md','WinFsp-License.txt','ADP-LICENSES.txt','Install.ps1','Install-Service.ps1','Remove-Service.ps1','Open.ps1','Test-GoogleDrivePool.ps1','SHA256FILES','Uninstall.ps1') {
+foreach ($name in 'adp.exe','adpd.exe','arke.exe','portable','README.md','LICENSE','NOTICE','THIRD_PARTY_LICENSES.md','THIRD_PARTY_NOTICES.md','WinFsp-License.txt','ADP-LICENSES.txt','Install.ps1','Install-Service.ps1','Index-Upgrade.ps1','Remove-Service.ps1','Open.ps1','Test-GoogleDrivePool.ps1','SHA256FILES','Uninstall.ps1') {
     $path=Join-Path $target $name
     if (Test-Path -LiteralPath $path -PathType Leaf) {Remove-Item -LiteralPath $path}
 }

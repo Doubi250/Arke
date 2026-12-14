@@ -1818,6 +1818,12 @@ const TEST_HOOKS: &[(&str, &str)] = &[
         "app/workspace/settings_panel.rs settings_panel_for_test",
         REACHES,
     ),
+    // GPUI tests do not contact the installed cloud service. Hold its first
+    // reply until the user has clicked a shortcut, then check the real layout.
+    (
+        "app/workspace/settings_panel/cloud.rs set_drive_loading_for_test",
+        SETS_UP,
+    ),
     (
         "app/workspace/settings_panel/search.rs search_target_for_test",
         DRAWN,

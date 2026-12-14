@@ -87,6 +87,11 @@ enum Cmd {
     Unmount,
     Status,
     Doctor,
+    /// Check a pool index without starting the daemon or changing its format.
+    IndexInfo {
+        #[arg(long)]
+        file: PathBuf,
+    },
     RebuildIndex,
     /// Save and check a private point-in-time copy of the SQLite index and journal.
     BackupIndex,
@@ -487,6 +492,12 @@ fn run(cmd: Cmd) -> Result<Value> {
         Cmd::Unmount => simple("mount.stop"),
         Cmd::Status => simple("pool.status"),
         Cmd::Doctor => simple("doctor"),
+        Cmd::IndexInfo { file } => {
+            let schema = adp::db::inspect_schema(&file)?;
+            Ok(
+                json!({"schema":schema,"maximum":adp::db::SCHEMA,"compatible":schema<=adp::db::SCHEMA}),
+            )
+        }
         Cmd::Cache { action } => match action {
             Cache::Stats => simple("cache.stats"),
             Cache::Clean => simple("cache.clean"),
@@ -516,7 +527,14 @@ fn run(cmd: Cmd) -> Result<Value> {
             }
         },
         Cmd::RebuildIndex => simple("pool.rebuild"),
-        Cmd::BackupIndex => simple("index.backup"),
+        Cmd::BackupIndex => {
+            let mut result = simple("index.backup")?;
+            if !home.join("validation.id").try_exists()? && adp::bindings::has_journal(&home)? {
+                result["application_backup"] =
+                    adp::bindings::command(&home, "binding.backup", &json!({}))?;
+            }
+            Ok(result)
+        }
         Cmd::Client {
             action: Client::Import { file },
         } => {
@@ -691,6 +709,22 @@ fn run(cmd: Cmd) -> Result<Value> {
             ),
             Snapshot::List => simple("snapshot.list"),
         },
+        Cmd::Call { method, params } if method.starts_with("binding.") => {
+            let mut value: Value = if params == "-" {
+                serde_json::from_reader(std::io::stdin().lock())?
+            } else {
+                serde_json::from_str(&params)?
+            };
+            ensure!(
+                params == "-" || value.get("passphrase").is_none(),
+                "send recovery credentials only using stdin"
+            );
+            let result = adp::bindings::command(&home, &method, &value);
+            if let Some(Value::String(secret)) = value.get_mut("passphrase") {
+                zeroize::Zeroize::zeroize(secret);
+            }
+            result
+        }
         Cmd::Call { method, params } => rpc(&method, serde_json::from_str(&params)?),
     }
 }

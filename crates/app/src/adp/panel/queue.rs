@@ -148,7 +148,25 @@ impl Panel {
                 Action::Go(Route::Filter(FilterKind::Direction)),
                 cx,
             ));
+        if !self.bindings().is_empty() || !q.binding.is_empty() {
+            let title = self
+                .bindings()
+                .iter()
+                .find(|row| row["id"] == q.binding)
+                .map_or_else(
+                    || t!("adp.apps").into_owned(),
+                    |row| text(row, "cloud").to_string(),
+                );
+            filter = filter.child(quiet(
+                "queue-folders",
+                title,
+                Icon::Cloud,
+                Action::Go(Route::Filter(FilterKind::Folder)),
+                cx,
+            ));
+        }
         if !q.direction.is_empty()
+            || !q.binding.is_empty()
             || !q.text.is_empty()
             || !q.account.is_empty()
             || !q.status.is_empty()
@@ -171,6 +189,25 @@ impl Panel {
         let q = &self.pos.query;
         let mut options = row();
         match kind {
+            FilterKind::Folder => {
+                options = options.child(chip(
+                    "folder-all".into(),
+                    t!("adp.app_show_all"),
+                    q.binding.is_empty(),
+                    Route::Folder(String::new()),
+                    cx,
+                ));
+                for folder in self.bindings() {
+                    let id = text(folder, "id");
+                    options = options.child(chip(
+                        format!("folder-{id}"),
+                        text(folder, "cloud").to_string(),
+                        q.binding == id,
+                        Route::Folder(id.into()),
+                        cx,
+                    ));
+                }
+            }
             FilterKind::Member => {
                 options = options.child(chip(
                     "member-all".into(),

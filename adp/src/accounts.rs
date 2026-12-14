@@ -64,8 +64,19 @@ fn plan(c: &Connection, alias: &str) -> Result<Value> {
             folders += 1
         }
     }
+    let mut applications = vec![];
+    let mut q=c.prepare("SELECT r.id,r.mode,json_extract(n.data,'$.path') FROM app_roots r JOIN nodes n ON n.id=r.node ORDER BY r.id")?;
+    let mut rows = q.query([])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(2)?;
+        let count = files.iter().filter(|n| under(&n.path, &path)).count();
+        let id: String = row.get(0)?;
+        state.push_str(&id);
+        applications
+            .push(json!({"id":id,"mode":row.get::<_,String>(1)?,"cloud":path,"files":count}));
+    }
     Ok(
-        json!({"id":stable(&state),"alias":a.alias,"display_alias":a.label(),"bytes":bytes,"files":files.len(),"folders":folders,"pending":pending,"unsupported":unsupported,"primary":a.primary}),
+        json!({"id":stable(&state),"alias":a.alias,"display_alias":a.label(),"bytes":bytes,"files":files.len(),"folders":folders,"pending":pending,"unsupported":unsupported,"primary":a.primary,"applications":applications}),
     )
 }
 impl Engine {
@@ -167,6 +178,10 @@ impl Engine {
             _ => anyhow::bail!("choose copy or detach"),
         };
         let preview = self.remove_plan(alias)?;
+        ensure!(
+            preview["applications"] == json!([]) || args["applications"] == preview["applications"],
+            "review affected application folders and version archives first"
+        );
         ensure!(
             args["id"] == preview["id"],
             "account contents changed; review a new plan"

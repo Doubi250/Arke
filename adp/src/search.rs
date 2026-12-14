@@ -270,7 +270,7 @@ impl Engine {
                            out: &mut Vec<Hit>,
                            seen: &mut HashSet<String>|
          -> Result<()> {
-            let c = self.db.lock();
+            let c = self.db.at("search");
             let mut stmt =
                 c.prepare_cached("SELECT data FROM nodes WHERE rowid=? AND deleted=0")?;
             for (row, mut score) in rows.drain(..) {
@@ -353,6 +353,7 @@ impl Engine {
             }
             Ok(())
         };
+        let _total = self.db.trace.time("search", "total");
         let mut names = self.names.lock();
         let recent;
         let rows = if f.recent {
@@ -361,7 +362,7 @@ impl Engine {
               .query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             &recent
         } else {
-            names.refresh(&self.db.lock())?;
+            names.refresh(&self.db.at("search"))?;
             &names.rows
         };
         for (idx, (row, name)) in rows.iter().enumerate() {

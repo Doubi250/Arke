@@ -303,8 +303,8 @@ impl FileSystemContext for Volume {
                 add(".", &dir)?;
                 add("..", &self.engine.stat(parent(&dir.path)).map_err(status)?)?;
             }
-            for item in self.engine.list(&dir.path).map_err(status)? {
-                add(item.name(), &item)?;
+            for item in self.engine.directory(&dir).map_err(status)?.iter() {
+                add(item.name(), item)?;
             }
         }
         Ok(h.dirs.read(marker, buf))

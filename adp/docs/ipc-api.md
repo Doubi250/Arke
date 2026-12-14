@@ -71,3 +71,19 @@
 ## 事件同步
 
 首次调用 `events.wait` 传 `{"timeout_ms":0}`，记录返回的 `epoch` 和 `cursor`，加载当前状态。以后把 `cursor` 作为 `since` 与 `epoch` 一起传回。默认等待 15000 毫秒，最多 30000 毫秒。每个事件含 `seq`、`kind`、`data`。内存最多保留 1024 个事件，每批最多 128 项。进程重启或序号丢失时 `reset=true`，重新拉取当前状态。事件用于触发刷新，不能代替持久写入日志。
+
+## 新增可选能力
+
+`pool.status.capabilities.transfer_events=1` 时，先读取游标再加载页面。用 `events.wait` 返回的游标继续追赶，满 128 条时立即取下一页。发生重置或重连时重新发现能力并取快照。隐藏传输面板后停止该订阅。旧服务沿用定时刷新。任务标识与内容代次共同确定进度归属，不能用旧代事件完成新代任务。
+
+`bindings_v1=1` 表示可用应用绑定。直接映射另检查 `directory_mapping_v1`，加密版本另检查 `version_sync_v1`。受限验收模式禁用绑定。未启用新能力时旧 IPC v2 方法继续可用。以下方法以池所有者会话下的 `adp --json call <method> -` 为入口，从标准输入读取 JSON。恢复口令不得放入参数、日志或命令历史。
+
+| 操作 | 契约 |
+|---|---|
+| `binding.list`、`binding.status`、`binding.location` | 当前用户的绑定列表、单项状态、Hana-CN 官方定位结果。模拟池不访问真实定位器 |
+| `binding.preview`、`binding.apply` | 传入 `local`、`cloud`、`mode`（sync、mapping、hana）。应用预览令牌前复查本地根及云端状态，hana 另需 `kit` 与 `passphrase` |
+| `binding.control`、`binding.rebind` | 按绑定 ID 和版本控制。删除、冲突及变更成员须对应该次预览。解绑保留内容 |
+| `binding.versions`、`binding.restorePreview`、`binding.restore` | 查询已知版本。用 `id`、`version`、`target` 预览，将预览返回值交给还原操作。目标须为未使用的新目录 |
+| `binding.recover`、`binding.backup` | 用 `cloud`、`kit`、`passphrase` 导入独立恢复包，或创建不含私钥的用户侧备份 |
+
+本地路径、口令、用户日志和解密操作只在用户进程处理。卷服务按所有者身份验证绑定根及代次，文件传送复用受控交付。另见[应用目录同步](application-sync.md)。

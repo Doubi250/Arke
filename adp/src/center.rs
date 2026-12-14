@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
 };
 
 fn arg<'a>(args: &'a Value, k: &str) -> &'a str {
@@ -72,6 +73,31 @@ fn page<'a>(
         "next":(end<len).then(||json!({"offset":end,"revision":revision}))})
 }
 
+// Only changed identities are projected under the SQL lock. The temporary
+// log participates in rollback and is bounded even when the UI stays hidden.
+type Rows = Arc<Vec<Arc<Task>>>;
+#[derive(Default)]
+pub(crate) struct TaskCache(parking_lot::Mutex<Option<Rows>>);
+
+const FULL_REFRESH: usize = 512;
+fn watch_tasks(c: &rusqlite::Connection) -> Result<()> {
+    c.execute_batch("CREATE TEMP TABLE IF NOT EXISTS task_delta(node TEXT PRIMARY KEY)")?;
+    for (table, column) in [
+        ("nodes", "id"),
+        ("uploads", "node"),
+        ("blocks", "node"),
+        ("transfer_members", "node"),
+        ("app_jobs", "node"),
+    ] {
+        for (action, source) in [("INSERT", "NEW"), ("DELETE", "OLD"), ("UPDATE", "NEW")] {
+            c.execute_batch(&format!("CREATE TEMP TRIGGER IF NOT EXISTS watch_{table}_{action}
+                AFTER {action} ON main.{table} WHEN (SELECT count(*) FROM task_delta)<{FULL_REFRESH}
+                BEGIN INSERT INTO task_delta VALUES({source}.{column}) ON CONFLICT(node) DO NOTHING; END;"))?;
+        }
+    }
+    Ok(())
+}
+
 struct Task {
     id: String,
     key: String,
@@ -80,6 +106,7 @@ struct Task {
     generation: u64,
     kind: String,
     batch: String,
+    binding: String,
     title: String,
     state: String,
     message: String,
@@ -104,6 +131,7 @@ impl Task {
     fn matches(&self, args: &Value, q: &str, active: bool) -> bool {
         for (k, val) in [
             ("batch", &self.batch),
+            ("binding_id", &self.binding),
             ("account", &self.account),
             ("kind", &self.kind),
         ] {
@@ -177,31 +205,82 @@ fn eta(total: u64, done: u64, rate: u64) -> Option<u64> {
     (rate > 0 && total > done).then(|| (total - done).div_ceil(rate))
 }
 impl Engine {
-    fn tasks(&self) -> Result<Vec<Task>> {
-        let c = self.db.lock();
+    fn tasks(&self) -> Result<Rows> {
+        let mut snapshot = self.task_cache.0.lock();
+        let c = self.db.at("queue");
+        if snapshot.is_none() {
+            watch_tasks(&c)?;
+        }
+        let changed = c
+            .prepare_cached("SELECT node FROM task_delta")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        if changed.is_empty()
+            && let Some(rows) = snapshot.as_ref()
+        {
+            return Ok(rows.clone());
+        }
+        let sql = self.db.trace.time("queue", "sql");
+        let incremental = snapshot.is_some() && changed.len() < FULL_REFRESH;
+        let mut items = Self::query_tasks(&c, incremental)?;
+        c.execute("DELETE FROM task_delta", [])?;
+        drop(sql);
+        drop(c);
+        let _sort = self.db.trace.time("queue", "sort");
+        let rows = snapshot.get_or_insert_with(Default::default);
+        let cache = Arc::make_mut(rows);
+        if incremental {
+            cache.retain(|row| !changed.contains(&row.id));
+            cache.append(&mut items);
+        } else {
+            *cache = items;
+        }
+        cache.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        Ok(rows.clone())
+    }
+
+    fn query_tasks(c: &rusqlite::Connection, incremental: bool) -> Result<Vec<Arc<Task>>> {
         // The common case scans outstanding rows and pins, never the entire namespace.
-        let mut sql=c.prepare_cached(r#"
+        let (start, outstanding, members, pins) = if incremental {
+            (
+                "WITH affected AS MATERIALIZED (SELECT n.* FROM task_delta d CROSS JOIN nodes n ON n.id=d.node)",
+                "affected n",
+                "affected n CROSS JOIN transfer_members m ON m.node=n.id",
+                "affected n",
+            )
+        } else {
+            (
+                "",
+                "nodes n INDEXED BY outstanding",
+                "transfer_members m JOIN nodes n ON n.id=m.node",
+                "nodes n INDEXED BY pins",
+            )
+        };
+        let mut sql=c.prepare_cached(&format!(r#"{start}
             SELECT n.id,json_extract(n.data,'$.path'),coalesce(u.account,n.account),json_extract(n.data,'$.generation'),
-             'upload',coalesce(m.batch,''),coalesce(m.title,''),n.state,json_extract(n.data,'$.message'),
-             n.dir,n.size,coalesce(u.done,0)
-            FROM nodes n INDEXED BY outstanding
+             'upload',coalesce(m.batch,j.binding,''),coalesce(m.title,json_extract(folder.data,'$.path'),''),n.state,json_extract(n.data,'$.message'),
+             n.dir,n.size,coalesce(u.done,0),coalesce(j.binding,'')
+            FROM {outstanding}
             LEFT JOIN uploads u ON u.node=n.id AND u.generation=json_extract(n.data,'$.generation')
             LEFT JOIN transfer_members m ON m.node=n.id AND m.kind='upload'
+            LEFT JOIN app_jobs j ON j.node=n.id AND j.generation=json_extract(n.data,'$.generation')
+            LEFT JOIN app_roots a ON a.id=j.binding
+            LEFT JOIN nodes folder ON folder.id=a.node
             WHERE n.state NOT IN ('clean','trashed','removed','replaced')
             UNION ALL
             SELECT n.id,json_extract(n.data,'$.path'),n.account,m.generation,m.kind,m.batch,m.title,m.state,m.error,
              n.dir,n.size,CASE WHEN m.state='done' THEN n.size ELSE
-               (SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=n.id AND version=m.version) END
-            FROM transfer_members m JOIN nodes n ON n.id=m.node
+               (SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=n.id AND version=m.version) END,''
+            FROM {members}
             WHERE (m.kind='pin' AND n.state='clean') OR (m.kind='upload' AND m.state='done' AND n.state='clean')
             UNION ALL
             SELECT n.id,json_extract(n.data,'$.path'),n.account,json_extract(n.data,'$.generation'),
              'refill','','','queued','',0,n.size,
-             (SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=n.id AND version=json_extract(n.data,'$.version')) cached
-            FROM nodes n INDEXED BY pins WHERE n.pinned=1 AND n.dir=0 AND n.deleted=0 AND n.state='clean'
+             (SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=n.id AND version=json_extract(n.data,'$.version')) cached,''
+            FROM {pins} WHERE n.pinned=1 AND n.dir=0 AND n.deleted=0 AND n.state='clean'
              AND NOT EXISTS(SELECT 1 FROM transfer_members WHERE node=n.id AND kind='pin')
              AND json_extract(n.data,'$.mime') NOT LIKE 'application/vnd.google-apps.%' AND n.size>cached
-        "#)?;
+        "#))?;
         let mut items = vec![];
         let mut rows = sql.query([])?;
         while let Some(r) = rows.next()? {
@@ -209,7 +288,7 @@ impl Engine {
             let generation = r.get::<_, i64>(3)? as u64;
             let kind: String = r.get(4)?;
             let key = format!("{kind}:{id}:{generation}");
-            items.push(Task {
+            items.push(Arc::new(Task {
                 id,
                 key,
                 generation,
@@ -217,17 +296,19 @@ impl Engine {
                 path: r.get(1)?,
                 account: r.get(2)?,
                 batch: r.get(5)?,
+                binding: r.get(12)?,
                 title: r.get(6)?,
                 state: r.get(7)?,
                 message: r.get(8)?,
                 dir: r.get(9)?,
                 size: r.get::<_, i64>(10)? as u64,
                 done: r.get::<_, i64>(11)? as u64,
-            });
+            }));
         }
         Ok(items)
     }
     pub(crate) fn transfer_page(&self, args: &Value) -> Result<Value> {
+        let _total = self.db.trace.time("queue", "total");
         let config = self.config();
         let rates = Rates {
             bg: self.traffic.files(Lane::Background),
@@ -235,8 +316,7 @@ impl Engine {
             online: self.online(),
             paused: self.background_paused(),
         };
-        let mut items = self.tasks()?;
-        items.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        let items = self.tasks()?;
         let grouped = arg(args, "view") == "grouped" && arg(args, "batch").is_empty();
         let q = arg(args, "query").trim().replace('\\', "/").to_lowercase();
         // Keep completed siblings as context only while their batch is open.
@@ -297,7 +377,7 @@ impl Engine {
                 } else {
                     eta(g.size, g.done, g.avg)
                 };
-                return json!({"key":key,"batch":key,"title":first.title,"kind":first.kind,"group":true,
+                return json!({"key":key,"batch":key,"binding_id":first.binding,"title":first.title,"kind":first.kind,"group":true,
                     "total":g.total,"matched":g.matched,"completed":g.completed,"failed":g.failed,"conflicts":g.conflicts,
                     "active":g.active>0,"size":g.size,"sent":g.done,"up_bps":g.up,"down_bps":g.down,
                     "eta":eta,"direction":first.direction(),"known":!g.unknown});
@@ -305,7 +385,7 @@ impl Engine {
             let flow = rates.active(t);
             let speed = flow.unwrap_or(&Value::Null);
             let known = t.direction() != "metadata";
-            json!({"key":key,"batch":t.batch,"id":t.id,"generation":t.generation,"kind":t.kind,
+            json!({"key":key,"batch":t.batch,"binding_id":t.binding,"id":t.id,"generation":t.generation,"kind":t.kind,
                 "path":config.windows_path(&t.path),"account":t.account,"state":t.state,"message":t.message,
                 "size":t.size,"sent":t.done.min(t.size),"active":flow.is_some(),"direction":t.direction(),"known":known,
                 "failed":t.failed(),"up_bps":speed["up_bps"],"down_bps":speed["down_bps"],

@@ -242,6 +242,12 @@ fn manual_pin_survives_pause_disconnect_restart_failed_item_and_cancel() -> Resu
         json!({"operation":"photos","paths":["/Photos",&a.path]}),
     )?;
     assert_eq!(ack["accepted"], 2);
+    let before = p.cache_stats()?;
+    assert_eq!(before["pending_pins"], 11);
+    assert_eq!(
+        before["local_writable"],
+        before["free"].as_u64().unwrap() - 11
+    );
     let folder = p.info(&p.get(&parent.id)?)?;
     assert_eq!(folder["offline_ready"], false);
     assert_eq!(folder["offline_files"], 0);
@@ -278,6 +284,10 @@ fn manual_pin_survives_pause_disconnect_restart_failed_item_and_cancel() -> Resu
     let summary = p.transfer_summary()?;
     assert_eq!(summary["pending"], 0);
     assert_eq!(summary["manual"]["down_bytes"], 11);
+    let after = p.cache_stats()?;
+    assert_eq!(after["pending_pins"], 0);
+    assert_eq!(after["pinned"], 11);
+    assert_eq!(after["local_writable"], after["free"]);
     assert_eq!(p.info(&p.get(&parent.id)?)?["offline_ready"], true);
     assert_eq!(p.search("offline:", 100, &AtomicBool::new(false))?.len(), 3);
     assert_eq!(p.cache_bytes(&a)?, a.size);
@@ -314,6 +324,8 @@ fn explicit_import_tracks_one_task_without_a_redundant_group() -> Result<()> {
 fn lost_pin_block_reopens_only_missing_bytes_and_does_not_advertise_ready() -> Result<()> {
     let (dir, d, p) = members(2)?;
     let n = put(&p, "/recover.bin", b"cached")?;
+    // Drop the whole-file optimization: exercise the legacy block layout.
+    p.release(&n.id)?;
     p.pin(&n.id, true)?;
     let cfg = (*p.config()).clone();
     let block = p.cache_file(&p.get(&n.id)?, 0);
@@ -666,4 +678,134 @@ fn loopback_rate_accuracy() -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[test]
+fn directory_watch_follows_commit_rollback_removal_and_moves() -> Result<()> {
+    let (_dir, _drive, p) = lab(2)?;
+    let left = p.create("/left", true)?;
+    let right = p.create("/right", true)?;
+    let file = p.create("/left/a", false)?;
+    let before = p.directory(&left)?;
+    assert_eq!(before[0].name(), "a");
+    {
+        let c = p.db.lock();
+        let tx = c.unchecked_transaction()?;
+        tx.execute("DELETE FROM nodes WHERE id=?", [&file.id])?;
+        tx.rollback()?;
+    }
+    assert!(Arc::ptr_eq(&before, &p.directory(&left)?));
+    p.write(&file.id, 0, b"contents", false, false)?;
+    assert_eq!(p.directory(&left)?[0].size, 8);
+    p.rename(&file.id, "/right/new", false)?;
+    assert!(p.directory(&left)?.is_empty());
+    assert_eq!(p.directory(&right)?[0].name(), "new");
+    p.rename(&file.id, "/left/a", false)?;
+    let empty = p.directory(&right)?;
+    assert!(empty.is_empty());
+    p.rename(&file.id, "/right/b", false)?;
+    assert_eq!(p.directory(&right)?.len(), 1);
+    p.delete(&file.id)?;
+    assert!(p.directory(&right)?.is_empty());
+    assert_eq!(before[0].name(), "a");
+    Ok(())
+}
+
+#[test]
+#[ignore = "mixed 10K directory/queue contention, run in release"]
+fn mixed_directory_and_queue_benchmark() -> Result<()> {
+    for accounts in [2, 4] {
+        let (dir, drive, p) = lab(accounts)?;
+        call(&p, "lab.fixture", json!({}))?;
+        seed(&p, 1, 10000)?;
+        let dir_node = p.stat("/bench-10000")?;
+        let root = p.directory(&dir_node)?;
+        assert_eq!(root.len(), 10000);
+        let reference = p.list(&dir_node.path)?;
+        assert!(
+            reference
+                .iter()
+                .zip(root.iter())
+                .all(|(a, b)| a.id == b.id && a.name() == b.name() && a.size == b.size)
+        );
+        let mut sync = Node::new("/other/sync", false);
+        sync.remote = "fixture".into();
+        db::save(&p.db.lock(), &sync)?;
+        p.db.lock().execute("INSERT INTO uploads(node,account,bytes,remote,generation) VALUES('node-00001','B',0,'fixture',0)",[])?;
+        let args = json!({"query":"文件-001","view":"flat","limit":10});
+        let expected = p.transfer_page(&args)?;
+        assert_eq!(expected["total"], 100);
+        let cancel = AtomicBool::default();
+        assert_eq!(p.search("file-09999", 5, &cancel)?.len(), 1);
+        let start = Instant::now();
+        p.db.trace.start();
+        let worker = p.clone();
+        let writer = thread::spawn(move || -> Result<()> {
+            for n in 0..1000i64 {
+                sync.size = n as u64;
+                sync.account = ((b'A' + (n as usize % accounts) as u8) as char).to_string();
+                {
+                    let c = worker.db.at("sync");
+                    let tx = c.unchecked_transaction()?;
+                    {
+                        let _timer = worker.db.trace.time("sync", "sql");
+                        db::save(&tx, &sync)?;
+                        tx.execute("UPDATE uploads SET done=? WHERE node='node-00001'", [n])?;
+                        tx.execute(
+                            "INSERT OR REPLACE INTO blocks VALUES(?,'fixture',0,?,?)",
+                            rusqlite::params![sync.id, n, now()],
+                        )?;
+                    }
+                    let _timer = worker.db.trace.time("sync", "commit");
+                    if n % 7 == 0 {
+                        tx.rollback()?;
+                    } else {
+                        tx.commit()?;
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            Ok(())
+        });
+        for i in 0..1000 {
+            assert_eq!(p.directory(&dir_node)?.len(), 10000);
+            assert_eq!(p.get(&root[i].id)?.name(), root[i].name());
+            if i % 10 == 0 {
+                let mut query = args.clone();
+                if i % 20 == 0 {
+                    query["view"] = json!("grouped");
+                }
+                let page = p.transfer_page(&query)?;
+                assert_eq!(page["total"], expected["total"]);
+                assert_eq!(page["items"], expected["items"]);
+                cancel.store(i % 50 == 0, Ordering::Relaxed);
+                let hits = p.search("file-09999", 5, &cancel)?;
+                assert_eq!(hits.len(), usize::from(i % 50 != 0));
+            }
+        }
+        writer.join().unwrap()?;
+        let mut data = p.db.trace.finish();
+        data["accounts"] = json!(accounts);
+        data["seconds"] = json!(start.elapsed().as_secs_f64());
+        println!("ADP_DB {data}");
+        let cfg = (*p.config()).clone();
+        drop(p);
+        let p = Engine::open(dir.path(), cfg, drive)?;
+        assert_eq!(p.stat("/other/sync")?.size, 999);
+        let c = p.db.lock();
+        assert_eq!(
+            c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?,
+            "ok"
+        );
+        assert_eq!(
+            c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(
+            c.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?,
+            2
+        );
+    }
+    Ok(())
 }

@@ -4,11 +4,35 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
+pub const SCHEMA: i64 = 3;
+
+/// Inspect the saved index before replacing a service. This must never create
+/// an empty file or run the migrations of the candidate being inspected.
+pub fn inspect_schema(file: &Path) -> Result<i64> {
+    let c = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let version = c.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+    ensure!(version > 0, "unversioned pool index");
+    let _: i64 = c.query_row("SELECT files FROM stats WHERE id=1", [], |row| row.get(0))?;
+    Ok(version)
+}
+
 pub fn open(file: &Path) -> Result<Connection> {
     let c = Connection::open(file)?;
     c.busy_timeout(std::time::Duration::from_secs(8))?;
     let previous = c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-    ensure!(previous <= 2, "this database requires a newer ADP");
+    ensure!(previous <= SCHEMA, "this database requires a newer ADP");
+    if matches!(previous, 1 | 2) {
+        // A pre-v3 service must not open a working set containing a frozen
+        // generation. Capture committed WAL contents before changing format.
+        let folder = file.parent().context("missing database folder")?;
+        let temp = tempfile::NamedTempFile::new_in(folder)?.into_temp_path();
+        c.backup(rusqlite::MAIN_DB, &temp, None)?;
+        let copy = Connection::open_with_flags(&temp, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let check: String = copy.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        ensure!(check == "ok", "pre-upgrade database check: {check}");
+        drop(copy);
+        temp.persist_noclobber(folder.join(format!("before-v3-{}.db", uuid())))?;
+    }
     c.execute_batch(r#"
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=FULL;
@@ -53,10 +77,15 @@ pub fn open(file: &Path) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS obj_parent ON objects(account,parent);
         CREATE TABLE IF NOT EXISTS uploads(node TEXT PRIMARY KEY,account TEXT NOT NULL,bytes INTEGER NOT NULL,
             remote TEXT NOT NULL,generation INTEGER NOT NULL,session BLOB,done INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS frozen(node TEXT PRIMARY KEY,generation INTEGER NOT NULL,
+            bytes INTEGER NOT NULL,version TEXT);
         CREATE TABLE IF NOT EXISTS blocks(node TEXT NOT NULL,version TEXT NOT NULL,part INTEGER NOT NULL,
             bytes INTEGER NOT NULL,touched INTEGER NOT NULL,PRIMARY KEY(node,version,part));
         CREATE INDEX IF NOT EXISTS pins ON nodes(account) WHERE pinned=1 AND dir=0 AND deleted=0 AND state='clean';
         CREATE INDEX IF NOT EXISTS block_lru ON blocks(touched);
+        CREATE TRIGGER IF NOT EXISTS refill_missing_whole AFTER INSERT ON blocks WHEN NEW.part>=0 BEGIN
+            DELETE FROM blocks WHERE node=NEW.node AND version=NEW.version AND part=-1;
+        END;
         CREATE TABLE IF NOT EXISTS ops(seq INTEGER PRIMARY KEY AUTOINCREMENT,ts INTEGER,node TEXT,op TEXT,detail TEXT);
         CREATE INDEX IF NOT EXISTS op_history ON ops(node,op,seq);
         CREATE TABLE IF NOT EXISTS tickets(node TEXT PRIMARY KEY,task TEXT NOT NULL);
@@ -142,6 +171,18 @@ pub fn open(file: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS evacuate(account TEXT,source TEXT, target TEXT, completed INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(account,source));
         CREATE INDEX IF NOT EXISTS by_mirror ON nodes(account,remote) WHERE deleted=0 AND key GLOB '/@accounts/*';
+        CREATE TABLE IF NOT EXISTS app_roots(id TEXT PRIMARY KEY,owner TEXT NOT NULL,mode TEXT NOT NULL,
+            node TEXT NOT NULL UNIQUE,local_key TEXT NOT NULL UNIQUE,revision INTEGER NOT NULL,
+            paused INTEGER NOT NULL,summary TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS app_jobs(node TEXT PRIMARY KEY,binding TEXT NOT NULL,op TEXT NOT NULL,generation INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS app_job_binding ON app_jobs(binding);
+        CREATE TRIGGER IF NOT EXISTS app_job_complete AFTER UPDATE ON nodes WHEN NEW.state IN ('clean','removed','trashed','replaced') BEGIN
+           DELETE FROM app_jobs WHERE node=NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS app_job_detach AFTER DELETE ON app_roots BEGIN
+           DELETE FROM app_jobs WHERE binding=OLD.id;
+        END;
+        PRAGMA user_version=3;
         COMMIT;
     "#)?;
     let tx = c.unchecked_transaction()?;
@@ -188,6 +229,17 @@ pub fn account(c: &Connection, alias: &str) -> Result<Account> {
         .into_iter()
         .find(|a| a.alias.eq_ignore_ascii_case(alias))
         .context("account not registered")
+}
+/// Bulk imports, legacy clients and filesystem calls share this boundary.
+/// Only the version broker may add new members under an active archive.
+pub(crate) fn ordinary(c: &Connection, path: &str) -> Result<()> {
+    let mut q=c.prepare_cached("SELECT EXISTS(SELECT 1 FROM app_roots r JOIN nodes n ON n.id=r.node
+        WHERE r.mode='hana' AND n.deleted=0 AND (?1=n.key OR substr(?1,1,length(n.key)+1)=n.key||'/'))")?;
+    ensure!(
+        !q.query_row([lower(path)], |r| r.get::<_, bool>(0))?,
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+    );
+    Ok(())
 }
 /// A paused or read-only owner remains protected while cached data is offline.
 pub fn writable(c: &Connection, n: &Node) -> Result<()> {

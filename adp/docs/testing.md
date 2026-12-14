@@ -115,3 +115,20 @@ Windows 11 x64、本地 SSD，合成元数据 100 万文件。单独执行 relea
 同机使用 Rclone v1.75.2 的两个本地目录做 Union 对照，`search_policy=ff` 时重名文件只展示一个，`create_policy=mfs` 的样本新文件只写一处。测试用独立配置，正式版无需 Rclone。
 
 首次实际使用还应核实账号真实额度和权限边界。先用 [双账号脚本](google-oauth.md) 和可恢复样本，再在网页修改一个已同步样本并计时，核对对应账号的变化与本机冲突提示。CI 结果无法确认真实上传速度、活跃时云端变更传播时间或整机掉电行为。
+
+## 应用目录、空间和新旧组合
+
+以下测试仅用独立模拟池。以 `$Bin` 和 `$Old` 表示已核验的新包和升级前的格式 2 包目录，`$Out` 为本轮新报告目录，`$Cache` 和 `$Remote` 为可写本地 NTFS 目录。使用空闲 W 盘，依次运行。旧、新表示桌面在前、后台在后。空间测试会实际生成大文件，模拟远端的存放空间须另计。
+
+```powershell
+./adp/tests/compatibility.ps1 -Bin $Bin -LegacyBin $Old -OutputFolder "$Out/matrix"
+./adp/tests/application-sync.ps1 -Bin $Bin -LegacyBin $Old -OutputFolder "$Out/apps"
+./adp/tests/upgrade-index.ps1 -Bin $Bin -LegacyBin $Old -OutputFolder "$Out/upgrade"
+foreach ($size in 1,10,30) {
+    ./adp/tests/benchmark-space.ps1 -Bin $Bin -CacheBase $Cache -RemoteBase $Remote -GiB $size -OutputFolder "$Out/space-$size"
+}
+$env:ADP_TEST_DRIVE='W'
+cargo test --manifest-path adp/Cargo.toml --locked --release --lib -- --ignored --test-threads=1 --nocapture mapping_pin_remount hana_scale_benchmark mixed_directory_and_queue_benchmark slow_in_flight_64mib_chunk
+```
+
+检查退出码、测试执行数和每组结果。窗口测量使用可交互会话，`benchmark-center.ps1 -TransferIO` 额外记录进度到界面帧的时间。每项预热后取 30 次，万项筛选 P95 ≤50 ms，进度 P95 ≤150 ms。目录刷新两侧 P95 差值 ≤20 ms。常规关闭后不再编辑时，1、10、30 GiB 文件对应的本地分配空间峰值分别不超过原文件的 1.10 倍，重读与重启后不得新增云端下载。进程中止恢复与虚拟机断电、模拟账号与实号、同一身份新日志与独立 Windows 身份恢复分别记录。不要用真实应用目录或生产盘运行故障注入。

@@ -55,6 +55,7 @@ struct Window {
     // Bin by monotonic quarter-seconds. A ten second sample is also kept for ETA.
     samples: VecDeque<(u64, [u64; 2])>,
     total: [u64; 2],
+    observed_ms: [i64; 2],
 }
 impl Window {
     fn add(&mut self, t: u64, up: bool, bytes: u64) {
@@ -95,6 +96,7 @@ impl Window {
 #[derive(Default)]
 struct Record {
     bytes: Window,
+    notified: [Option<Instant>; 2],
     last: u64,
     open: usize,
     writing: bool,
@@ -159,6 +161,7 @@ struct Control {
     demand: HashMap<String, usize>,
 }
 pub(crate) struct Monitor {
+    events: Arc<crate::events::Events>,
     start: Instant,
     stats: Mutex<Stats>,
     control: Mutex<Control>,
@@ -172,6 +175,7 @@ impl Monitor {
         c: &Connection,
         online: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
+        events: Arc<crate::events::Events>,
     ) -> Result<Arc<Self>> {
         let policy = c.query_row(
             "SELECT revision,paused,up_bps,down_bps FROM transfer_policy WHERE id=1",
@@ -186,6 +190,7 @@ impl Monitor {
             },
         )?;
         Ok(Arc::new(Self {
+            events,
             start: Instant::now(),
             stats: Mutex::default(),
             control: Mutex::new(Control {
@@ -253,6 +258,7 @@ impl Monitor {
         let flow = Flow {
             hub: self.clone(),
             key: Arc::new((lane, n.id.clone())),
+            generation: n.generation,
         };
         let t = self.tick();
         {
@@ -291,6 +297,7 @@ impl Monitor {
             });
             let mut data = s.totals[lane as usize].json(t);
             data["active"] = json!(rows.count());
+            data["observed_ms"] = json!(s.totals[lane as usize].observed_ms);
             out[lane.name()] = data;
         }
         out["pausing"] = json!(policy.paused && out["background"]["active"] != 0);
@@ -336,6 +343,7 @@ impl Drop for Demand<'_> {
 struct Flow {
     hub: Arc<Monitor>,
     key: Arc<(Lane, String)>,
+    generation: u64,
 }
 struct Scope {
     flow: Flow,
@@ -427,18 +435,34 @@ impl Flow {
         } else {
             self.key.0
         };
-        s.totals[lane as usize].add(t, up, n);
-        if lane != self.key.0 {
-            let r = s.files.entry((lane, self.key.1.clone())).or_default();
-            r.bytes.add(t, up, n);
-            r.last = t;
-            r.writing = up;
+        let totals = &mut s.totals[lane as usize];
+        totals.add(t, up, n);
+        totals.observed_ms[up as usize] = crate::model::now();
+        let r = s.files.entry((lane, self.key.1.clone())).or_default();
+        if self.generation < r.generation {
+            // The bytes still count against the lane, never against a newer edit.
             return;
         }
-        let r = s.files.entry((*self.key).clone()).or_default();
+        r.generation = self.generation;
         r.last = t;
         r.writing = up;
-        r.bytes.add(t, up, n)
+        r.bytes.add(t, up, n);
+        let i = up as usize;
+        let now = Instant::now();
+        if r.notified[i].is_none_or(|last| now.duration_since(last) >= Duration::from_millis(50)) {
+            r.notified[i] = Some(now);
+            let bytes = r.bytes.total[i];
+            drop(s);
+            // This is measured I/O, never a resumable upload acknowledgement.
+            self.hub.events.publish(
+                "transfer.io",
+                json!({
+                    "id": self.key.1, "generation": self.generation, "lane": lane.name(),
+                    "direction": if up {"upload"} else {"download"}, "bytes":bytes,
+                    "observed_ms":crate::model::now()
+                }),
+            );
+        }
     }
 }
 pub(crate) fn background() -> bool {
@@ -467,6 +491,14 @@ pub(crate) fn checkpoint() -> Result<()> {
 }
 pub(crate) fn charge(up: bool, n: u64) -> Result<()> {
     CURRENT.with_borrow(|v| v.as_ref().map_or(Ok(()), |f| f.charge(up, n)))
+}
+pub(crate) fn meter(up: bool) -> impl Fn(u64) + Send + Sync + 'static {
+    let flow = CURRENT.with_borrow(Clone::clone);
+    move |n| {
+        if let Some(f) = &flow {
+            f.record(up, n);
+        }
+    }
 }
 pub(crate) fn record(up: bool, n: u64) {
     CURRENT.with_borrow(|v| {

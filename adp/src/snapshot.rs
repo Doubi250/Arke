@@ -405,7 +405,9 @@ impl Engine {
         let n = self.get(&node)?;
         self.space(n.size)?;
         let mut temp = tempfile::NamedTempFile::new_in(self.config().cache.join("staging"))?;
+        let claim = self.allocating.track(temp.path(), n.size);
         self.copy_content(&n, temp.as_file_mut())?;
+        drop(claim);
         ensure!(
             hash_file(temp.path())? == hash,
             "snapshot checksum mismatch"

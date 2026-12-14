@@ -209,6 +209,9 @@ impl Trial {
     }
 }
 impl Engine {
+    pub fn validating(&self) -> bool {
+        self.validation.is_some()
+    }
     pub(crate) fn permit_write(&self, path: &str) -> Result<()> {
         if let Some(t) = &self.validation {
             ensure!(

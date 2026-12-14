@@ -717,6 +717,47 @@ mod tests {
         assert!(cx.debug_bounds("conflict.resolve-one").is_some());
     }
 
+    #[gpui::test]
+    fn application_queue_filters_switch_folder_and_preserve_view(cx: &mut gpui::TestAppContext) {
+        let (panel,cx)=cx.add_window_view(|window,cx|{
+            let mut panel=Panel::new(Memory::default(),window,cx);
+            panel.pos.view=View::Files;
+            panel.data=Data{
+                usage:json!({"volume":"W:\\","online":true,"capabilities":{"transfer_center":1}}),
+                summary:json!({"bindings":[
+                    {"id":"one","mode":"sync","cloud":"W:\\Documents","status":{"pending":2,"phase":"queued"}},
+                    {"id":"two","mode":"hana","cloud":"W:\\History","status":{"pending":0,"phase":"waiting_app","blocked":true,"versions":3}}
+                ]}),
+                ..Default::default()
+            };
+            panel
+        });
+        cx.simulate_resize(size(px(1200.), px(910.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("cloud-apps").is_some());
+        for (id, binding, view) in [
+            ("app-transfers-one", "one", "grouped"),
+            ("queue-flat", "one", "flat"),
+            ("queue-folders", "one", "flat"),
+            ("folder-two", "two", "flat"),
+            ("queue-clear", "", "flat"),
+        ] {
+            let position = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"))
+                .center();
+            cx.simulate_click(position, gpui::Modifiers::none());
+            cx.run_until_parked();
+            panel.read_with(cx, |p, _| {
+                assert!(p.pos.view == View::Transfers);
+                let query = p.pos.query.request("");
+                assert_eq!(query["binding_id"], binding, "after {id}");
+                assert_eq!(query["view"], view, "after {id}");
+                assert!(query["cursor"].is_null());
+            });
+        }
+    }
+
     #[test]
     fn opens_only_google_web_links() {
         assert!(google_url("https://drive.google.com/file/d/123/view"));

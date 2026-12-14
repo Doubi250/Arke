@@ -10,6 +10,25 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::shell::{CloudPin, CloudScan, Place, PlaceKind};
 
 pub(crate) mod panel;
+
+pub(crate) fn binding_phase(phase: &str) -> String {
+    use rust_i18n::t;
+    match phase {
+        "background_paused" => t!("adp.app_bg_paused"),
+        "waiting_app" => t!("adp.app_wait_exit"),
+        "waiting_key" => t!("adp.app_wait_key"),
+        "missing_member" => t!("adp.app_members"),
+        "missing_objects" => t!("adp.app_missing"),
+        "deletions" => t!("adp.app_delete"),
+        "mapped" => t!("adp.app_mapped"),
+        "restored" => t!("adp.app_restored"),
+        "branches" => t!("adp.app_branches"),
+        "remote_newer" => t!("adp.app_newer"),
+        "recovery" => t!("adp.app_read_only"),
+        _ => return panel::state_name(phase),
+    }
+    .into_owned()
+}
 use arke_core::index::{IndexHit, PathMatcher};
 use arke_core::index_query::{self as iq, NameMatch};
 use parking_lot::RwLock;
@@ -151,6 +170,35 @@ pub(crate) fn cli(args: &[&str]) -> io::Result<Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
+/// The owner process opens selected folders and handles the recovery kit.
+/// Never put secrets or personal filenames on a command line.
+pub(crate) fn binding(method: &str, args: &Value) -> io::Result<Value> {
+    use std::{
+        os::windows::process::CommandExt as _,
+        process::{Command, Stdio},
+    };
+    let exe = std::env::current_exe()?.with_file_name("adp.exe");
+    let mut proc = Command::new(exe)
+        .args(["--json", "call", method, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(0x0800_0000)
+        .spawn()?;
+    let stdin = proc
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing CLI input stream"))?;
+    let write = serde_json::to_writer(stdin, args);
+    let result = proc.wait_with_output()?;
+    if !result.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&result.stderr).trim().to_owned(),
+        ));
+    }
+    write?;
+    Ok(serde_json::from_slice(&result.stdout)?)
+}
 pub(crate) fn manage(method: &str, params: &Value, timeout: Duration) -> io::Result<Value> {
     let home = arke_adp_client::home().ok_or(io::ErrorKind::NotFound)?;
     let session = arke_adp_client::runtime(&home)?;

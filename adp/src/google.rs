@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 use url::Url;
+mod payload;
 
 const API: &str = "https://www.googleapis.com/drive/v3";
 const MEDIA: &str = "https://www.googleapis.com/upload/drive/v3";
@@ -22,6 +23,7 @@ const FIELDS: &str = "id,name,mimeType,size,version,headRevisionId,modifiedTime,
 pub struct Google {
     pub auth: Auth,
     http: Client,
+    payload: payload::Transport,
     api: String,
     media: String,
     metadata: crate::limits::Gate<4>,
@@ -62,6 +64,9 @@ fn checked(res: Response) -> Result<Response> {
     }
     let status = res.status();
     let error = res.json::<Value>().unwrap_or_default();
+    Err(drive_error(status, error))
+}
+fn drive_error(status: StatusCode, error: Value) -> anyhow::Error {
     let reason = error["error"]["errors"][0]["reason"]
         .as_str()
         .or_else(|| error["error"]["status"].as_str())
@@ -76,7 +81,7 @@ fn checked(res: Response) -> Result<Response> {
         (404, _) => "missing",
         _ => "remote",
     };
-    bail!("{kind}: Google Drive {} ({reason})", status.as_u16())
+    anyhow::anyhow!("{kind}: Google Drive {} ({reason})", status.as_u16())
 }
 fn rows(v: &mut Value, field: &str) -> Result<Vec<Remote>> {
     Ok(serde_json::from_value(
@@ -93,14 +98,15 @@ fn next_chunk(bytes: u64, elapsed: Duration) -> u64 {
     let per_window = bytes.saturating_mul(10_000) / (elapsed.as_millis() as u64).max(1);
     per_window.clamp(2 * MIB, 64 * MIB) / UNIT * UNIT
 }
-fn received(r: &Response) -> Result<u64> {
-    match r.headers().get(header::RANGE) {
+fn received(headers: &header::HeaderMap) -> Result<u64> {
+    match headers.get(header::RANGE) {
         Some(h) => Ok(h
             .to_str()?
             .strip_prefix("bytes=0-")
             .context("invalid resumable offset")?
             .parse::<u64>()?
-            + 1),
+            .checked_add(1)
+            .context("invalid resumable offset")?),
         None => Ok(0),
     }
 }
@@ -119,6 +125,7 @@ impl Google {
             .build()?;
         Ok(Self {
             auth: Auth::new(home, http.clone()),
+            payload: payload::Transport::new()?,
             http,
             api: API.into(),
             media: MEDIA.into(),
@@ -224,7 +231,7 @@ impl Google {
                     .header(header::CONTENT_RANGE, format!("bytes */{size}")),
             )?;
             match res.status().as_u16() {
-                308 => sent = received(&res)?,
+                308 => sent = received(res.headers())?,
                 404 | 410 => {
                     progress("", 0)?;
                     bail!("retry: session expired")
@@ -247,45 +254,33 @@ impl Google {
             crate::traffic::charge(true, count)?;
             let mut data = vec![0; count as usize];
             f.read_exact(&mut data)?;
-            let mut req = self
-                .http
-                .put(u.clone())
-                .header(header::CONTENT_TYPE, "application/octet-stream");
-            if count > 0 {
-                req = req.header(
-                    header::CONTENT_RANGE,
-                    format!("bytes {sent}-{}/{size}", sent + count - 1),
-                );
-            }
-            let start = std::time::Instant::now();
-            let body = if count > 0 && crate::traffic::scoped() {
-                reqwest::blocking::Body::sized(
-                    crate::traffic::measured(std::io::Cursor::new(data), true),
-                    count,
-                )
-            } else {
-                data.into()
-            };
-            // Acquire scarce HTTP permits only after the bandwidth wait. A foreground
-            // flush must also be able to take over a *queued* background request.
-            let res = self.uploads.run(a, || {
+            // Resolve credentials and acquire bandwidth before starting the
+            // transport idle clock. An HTTP permit never covers a limiter wait.
+            let token = self.auth.token(a)?;
+            let (receipt, elapsed) = self.uploads.run(a, || -> Result<_> {
                 crate::traffic::checkpoint()?;
-                self.send(a, req.header(header::CONTENT_LENGTH, count).body(body))
+                let start = std::time::Instant::now();
+                let result = self.payload.upload(u.clone(), &token, sent, size, data);
+                if let Err(error) = &result
+                    && error.to_string().starts_with("auth:")
+                {
+                    self.auth.invalidate(a);
+                }
+                Ok((result?, start.elapsed()))
             })?;
-            match res.status().as_u16() {
-                308 => {
-                    let next = received(&res)?;
+            match receipt {
+                payload::Receipt::Continue(next) => {
                     ensure!(next > sent && next <= size, "retry: no upload progress");
                     ensure!(next <= sent + count, "invalid upload receipt");
-                    chunk = next_chunk(next - sent, start.elapsed());
+                    chunk = next_chunk(next - sent, elapsed);
                     sent = next;
                     progress(session, sent)?;
                 }
-                404 | 410 => {
+                payload::Receipt::Expired => {
                     progress("", 0)?;
                     bail!("retry: session no longer available")
                 }
-                _ => return Ok(checked(res)?.json().map_err(reqwest::Error::without_url)?),
+                payload::Receipt::Complete(remote) => return Ok(*remote),
             }
         }
     }
