@@ -1,6 +1,12 @@
 //! Durable whole-file placement and write-back. No network calls inside a SQLite transaction.
 #[cfg(test)]
 mod versions;
+#[cfg(test)]
+pub(crate) fn stop_after(phase: &str) {
+    if std::env::var("ADP_LAB_TEST_STOP").as_deref() == Ok(phase) {
+        std::process::exit(75);
+    }
+}
 use crate::{
     cache::unlink,
     db,
@@ -750,6 +756,8 @@ impl Engine {
             let _timer = self.metrics.remote_upload(n.size);
             self.drive.put(&t, body, &u.session, &progress)?
         };
+        #[cfg(test)]
+        stop_after("ack");
         ensure!(
             obj.id == t.id
                 && obj.parent() == t.parent
@@ -851,6 +859,8 @@ impl Engine {
                 tx.commit()?;
             }
             if frozen {
+                #[cfg(test)]
+                stop_after("ledger");
                 self.settle_frozen(&c, &n.id)?;
             }
             if n.state == "migrate" {

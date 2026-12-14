@@ -390,6 +390,8 @@ impl Drive for Lab {
                 crate::traffic::charge(true, bytes)?;
                 crate::traffic::record(true, bytes);
                 left -= bytes;
+                #[cfg(test)]
+                crate::transfer::stop_after("upload");
             }
         }
         let v = self.store(&t.alias, o, body)?;

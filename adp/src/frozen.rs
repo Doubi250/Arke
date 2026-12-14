@@ -32,6 +32,8 @@ impl Engine {
             "INSERT INTO frozen(node,generation,bytes) VALUES(?,?,?)",
             params![n.id, n.generation as i64, n.size as i64],
         )?;
+        #[cfg(test)]
+        crate::transfer::stop_after("intent");
         if let Err(e) = fs::rename(&path, &to) {
             self.db
                 .lock()
@@ -114,6 +116,8 @@ impl Engine {
                     fs::rename(&original, &file)?;
                 }
                 ensure!(file.metadata()?.len() == size, "incomplete cache takeover");
+                #[cfg(test)]
+                crate::transfer::stop_after("takeover");
             }
         }
         c.execute("DELETE FROM frozen WHERE node=?", [id])?;

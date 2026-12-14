@@ -166,3 +166,68 @@ fn v2_upgrade_preserves_pending_generation_and_backs_up_once() -> Result<()> {
     assert_eq!(db::node(&old, &id)?.state, "dirty");
     Ok(())
 }
+
+#[test]
+fn hard_exit_during_each_handoff_restarts_twice() -> Result<()> {
+    const ENV: &str = "ADP_LAB_TEST_STOP";
+    if std::env::var_os(ENV).is_some() {
+        let dir = std::env::current_dir()?;
+        let cfg: Config = serde_json::from_slice(&fs::read(dir.join("synthetic.json"))?)?;
+        ensure!(cfg.demo, "test only");
+        let p = Engine::open(&dir, cfg, std::sync::Arc::new(Lab::new(&dir)?))?;
+        p.process(&p.stat("/recover.bin")?.id)?;
+        bail!("did not hit injection point")
+    }
+    for point in ["intent", "upload", "ack", "ledger", "takeover"] {
+        let (dir, drive, p) = lab(2)?;
+        let id = p.create("/recover.bin", false)?.id;
+        let expected = vec![91u8; 131_111];
+        p.write(&id, 0, &expected, false, false)?;
+        let cfg = (*p.config()).clone();
+        fs::write(dir.path().join("synthetic.json"), serde_json::to_vec(&cfg)?)?;
+        drop(p);
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .current_dir(dir.path())
+            .env(ENV, point)
+            .args([
+                "--exact",
+                "transfer::versions::hard_exit_during_each_handoff_restarts_twice",
+                "--nocapture",
+            ])
+            .output()?;
+        assert_eq!(
+            child.status.code(),
+            Some(75),
+            "{point} {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        for _ in 0..2 {
+            let p = Engine::open(dir.path(), cfg.clone(), drive.clone())?;
+            let mut buf = vec![0; expected.len()];
+            p.read(&id, 0, &mut buf)?;
+            ensure!(buf == expected, "bytes lost at {point}");
+            if p.get(&id)?.state != "clean" {
+                assert!(p.process(&id)?);
+            }
+            let final_file = p.get(&id)?;
+            assert_eq!(final_file.state, "clean");
+            assert_eq!(p.doctor()?["integrity"], "ok");
+            assert_eq!(p.transfer_summary()?["pending"], 0);
+            assert_eq!(db::account(&p.db.lock(), "A")?.reserved, 0);
+            assert_eq!(
+                drive
+                    .files("A", "", "trashed=false")?
+                    .rows
+                    .iter()
+                    .filter(|v| v.name == "recover.bin")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                drive.range("A", &final_file.remote, 0, expected.len() as u64)?,
+                expected
+            );
+        }
+    }
+    Ok(())
+}
