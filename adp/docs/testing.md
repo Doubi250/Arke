@@ -100,6 +100,12 @@ python ./adp/tests/report-performance.py --package $zip --hot hot.json --write w
 
 `$zip` 指向与 `SHA256SUMS`、`commit.txt` 同目录的原始 ZIP。汇总程序只接受对应客户端和后台程序的原始记录。T1、T2 不含预热轮。T3、T4 要求至少五组同档位实号数据，按轮次交替顺序。未达标时输出原始比值与中位数并返回非零。若数据跨越门槛，应保留原始轮次并增加配对样本。公开时仅提交脱敏摘要，单独保留 ZIP、原始测量与验收时的哈希。
 
+追加同规格样本时，可按采集顺序重复传入 `--write` 或 `--cloud`，每次携带一个完整原始 JSON 文件。写入测量沿用同一缓存卷及参数，在每次独立运行中移除一次预热，再汇总所有有效配对。报告中的 `T2.batches` 保留各组结果。云端轮号必须连续。每份记录单独计算摘要，重复文件、不同二进制和混合规格会被拒绝。
+
+```powershell
+python ./adp/tests/report-performance.py --package $zip --hot hot.json --write write.json --write write-more.json --cloud rounds.json --cloud rounds-more.json
+```
+
 ## 首版参考实测
 
 Windows 11 x64、本地 SSD，合成元数据 100 万文件。单独执行 release 模式下的 `million_names`，25 次样本。冷启动构造名称索引并查询约 1.09 秒。下表是开发期间的参考结果，未计网络耗时。WinFsp 首条枚举测量的是文件系统返回，未计 GUI 排版与绘制。

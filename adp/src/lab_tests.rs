@@ -109,6 +109,19 @@ fn windows_mount() -> Result<()> {
     assert_eq!(listing.len(), 1);
     assert_eq!(listing[0].file_name(), "report.docx");
     drop(listing);
+    let saved = pool.stat("/中文 Office")?;
+    let snapshot = pool.directory(&saved)?;
+    assert!(snapshot.formatted.as_ref().unwrap().get().is_some());
+    let extra = base.join("second.txt");
+    fs::write(&extra, b"second")?;
+    assert_eq!(
+        fs::read_dir(&base)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .len(),
+        2
+    );
+    assert_eq!(snapshot.len(), 1);
+    fs::remove_file(extra)?;
     let new = root.join("renamed");
     fs::rename(&base, &new)?;
     assert_eq!(fs::read(new.join("report.docx"))?, b"uPdated contents");
