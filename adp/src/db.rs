@@ -4,11 +4,23 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
+pub const SCHEMA: i64 = 3;
+
+/// Inspect the saved index before replacing a service. This must never create
+/// an empty file or run the migrations of the candidate being inspected.
+pub fn inspect_schema(file: &Path) -> Result<i64> {
+    let c = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let version = c.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+    ensure!(version > 0, "unversioned pool index");
+    let _: i64 = c.query_row("SELECT files FROM stats WHERE id=1", [], |row| row.get(0))?;
+    Ok(version)
+}
+
 pub fn open(file: &Path) -> Result<Connection> {
     let c = Connection::open(file)?;
     c.busy_timeout(std::time::Duration::from_secs(8))?;
     let previous = c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-    ensure!(previous <= 3, "this database requires a newer ADP");
+    ensure!(previous <= SCHEMA, "this database requires a newer ADP");
     if matches!(previous, 1 | 2) {
         // A pre-v3 service must not open a working set containing a frozen
         // generation. Capture committed WAL contents before changing format.

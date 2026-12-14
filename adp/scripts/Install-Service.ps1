@@ -76,12 +76,16 @@ function Set-AdpProxy {
 }
 if ($Update) {
     if ($From) {throw 'Cannot import an old profile over a running installation'}
+    . "$PSScriptRoot\Index-Upgrade.ps1"
     $record=Get-Content -LiteralPath "$state\service.json" -Raw | ConvertFrom-Json
     $existing=Get-CimInstance Win32_Service -Filter "Name='$name'"
     if ($record.name -cne $name -or $record.owner -ne $owner -or $record.lab -ne [bool]$Lab -or
         $existing.StartName -ne "NT SERVICE\$name" -or $existing.PathName -ne ('"'+$bin+'\adpd.exe" --service '+$name)) {throw 'Not this user Arke service'}
     $env:ADP_HOME=$state
     try {
+        $format=Get-AdpIndexFormat "$PSScriptRoot\adp.exe" $state
+        if (Test-Path -LiteralPath "$state\metadata\upgrade.pending") {throw 'Inspect the interrupted upgrade before retrying'}
+        $point=$null
         $saved=Join-Path $state ('versions\'+[DateTime]::UtcNow.ToString('yyyyMMddHHmmssffff'))
         $null=New-Item -Path $saved -ItemType Directory
         foreach ($exe in $payload) {Copy-Item -LiteralPath "$bin\$exe" -Destination $saved}
@@ -97,6 +101,9 @@ if ($Update) {
         $running=Stop-AdpForUpgrade
         try {
             Copy-Item -LiteralPath "$state\metadata\pre-rebuild.db" -Destination $saved
+            if ($format.schema -lt $format.maximum) {
+                $point=Save-AdpClosedIndex $state $saved
+            }
             foreach ($exe in $payload) {Copy-Item -LiteralPath "$PSScriptRoot\$exe" -Destination $bin -Force}
             Set-AdpProxy
             if ($Validation) {
@@ -108,6 +115,7 @@ if ($Update) {
             if ($Activate) {Move-Item -LiteralPath $marker -Destination "$saved\validation.id"}
             Start-Service -Name $name
             $updated=& "$bin\adp.exe" --json status | ConvertFrom-Json
+            if ($point -and (Test-Path -LiteralPath "$state\metadata\upgrade.pending")) {throw 'Upgrade checkpoint was not consumed'}
             if ($updated.pool -ne $record.pool) {throw 'Pool changed'}
             if ($Validation -and (!$updated.mounted -or $updated.volume -ne ($Drive+':\') -or $updated.validation_root -ne ($Drive+':\ADP-check-'+$trial))) {throw 'Missing validation fence or wrong test volume'}
             if ($Activate -and $updated.validation_root) {throw 'Test volume still active'}
@@ -115,6 +123,7 @@ if ($Update) {
             if (!$running.mounted -and $updated.mounted) {$null=& "$bin\adp.exe" unmount}
         } catch {
             Stop-Service -Name $name
+            if ($point) {Restore-AdpClosedIndex $state $saved $point}
             if ($Validation -and $trial -and (Test-Path -LiteralPath $marker) -and (Get-Content -LiteralPath $marker -Raw).Trim() -ceq $trial) {
                 Move-Item -LiteralPath $marker -Destination "$saved\failed-validation.id"
             }

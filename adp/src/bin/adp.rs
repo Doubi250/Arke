@@ -87,6 +87,11 @@ enum Cmd {
     Unmount,
     Status,
     Doctor,
+    /// Check a pool index without starting the daemon or changing its format.
+    IndexInfo {
+        #[arg(long)]
+        file: PathBuf,
+    },
     RebuildIndex,
     /// Save and check a private point-in-time copy of the SQLite index and journal.
     BackupIndex,
@@ -487,6 +492,12 @@ fn run(cmd: Cmd) -> Result<Value> {
         Cmd::Unmount => simple("mount.stop"),
         Cmd::Status => simple("pool.status"),
         Cmd::Doctor => simple("doctor"),
+        Cmd::IndexInfo { file } => {
+            let schema = adp::db::inspect_schema(&file)?;
+            Ok(
+                json!({"schema":schema,"maximum":adp::db::SCHEMA,"compatible":schema<=adp::db::SCHEMA}),
+            )
+        }
         Cmd::Cache { action } => match action {
             Cache::Stats => simple("cache.stats"),
             Cache::Clean => simple("cache.clean"),
@@ -518,7 +529,7 @@ fn run(cmd: Cmd) -> Result<Value> {
         Cmd::RebuildIndex => simple("pool.rebuild"),
         Cmd::BackupIndex => {
             let mut result = simple("index.backup")?;
-            if adp::bindings::has_journal(&home)? {
+            if !home.join("validation.id").try_exists()? && adp::bindings::has_journal(&home)? {
                 result["application_backup"] =
                     adp::bindings::command(&home, "binding.backup", &json!({}))?;
             }

@@ -166,6 +166,9 @@ impl Engine {
             writes: (0..127).map(|_| Mutex::new(())).collect(),
             changes: Mutex::default(),
         };
+        // The installer may restore the closed pre-upgrade index only until
+        // recovery can change the cache or any writer can reach this engine.
+        crate::cache::unlink(&home.join("metadata/upgrade.pending"))?;
         pool.recover()?;
         Ok(pool)
     }

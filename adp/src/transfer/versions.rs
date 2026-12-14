@@ -231,3 +231,30 @@ fn hard_exit_during_each_handoff_restarts_twice() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn incompatible_service_stops_before_migration_or_writes() -> Result<()> {
+    let (dir, drive, p) = lab(2)?;
+    let cfg = (*p.config()).clone();
+    let meta = dir.path().join("metadata");
+    let db = meta.join("pool.db");
+    let marker = meta.join("upgrade.pending");
+    fs::write(&marker, "attempt")?;
+    let absent = meta.join("not-there.db");
+    assert!(db::inspect_schema(&absent).is_err());
+    assert!(!absent.exists());
+    assert_eq!(db::inspect_schema(&db)?, db::SCHEMA);
+    p.db.lock()
+        .pragma_update(None, "user_version", db::SCHEMA + 1)?;
+    drop(p);
+    let original = crate::provider::hash_file(&db)?;
+    assert_eq!(db::inspect_schema(&db)?, db::SCHEMA + 1);
+    assert!(Engine::open(dir.path(), cfg.clone(), drive.clone()).is_err());
+    assert_eq!(fs::read_to_string(&marker)?, "attempt");
+    assert_eq!(crate::provider::hash_file(&db)?, original);
+    rusqlite::Connection::open(&db)?.pragma_update(None, "user_version", db::SCHEMA)?;
+    let reopened = Engine::open(dir.path(), cfg, drive)?;
+    assert!(!marker.exists());
+    assert_eq!(db::accounts(&reopened.db.lock())?.len(), 2);
+    Ok(())
+}
