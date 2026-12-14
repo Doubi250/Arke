@@ -11,6 +11,7 @@ adp.accounts:
   ru: "Аккаунты"
   fr: "Comptes"
   ko: "계정"
+  th: "บัญชี"
 adp.transfers:
   en: "Transfers and conflicts"
   zh-CN: "传输与冲突"
@@ -22,6 +23,7 @@ adp.transfers:
   ru: "Передачи и конфликты"
   fr: "Transferts et conflits"
   ko: "전송 및 충돌"
+  th: "การโอนและข้อขัดแย้ง"
 adp.trash:
   en: "Trash"
   zh-CN: "回收站"
@@ -33,6 +35,7 @@ adp.trash:
   ru: "Корзина"
   fr: "Corbeille"
   ko: "휴지통"
+  th: "ถังขยะ"
 adp.snapshots:
   en: "Snapshots"
   zh-CN: "项目快照"
@@ -44,6 +47,7 @@ adp.snapshots:
   ru: "Снимки проектов"
   fr: "Instantanés"
   ko: "프로젝트 스냅샷"
+  th: "สแนปช็อต"
 adp.picker:
   en: "Import Google desktop OAuth client"
   zh-CN: "导入 Google 桌面应用 OAuth 凭据"
@@ -55,6 +59,7 @@ adp.picker:
   ru: "Импорт клиента OAuth Google для ПК"
   fr: "Importer un client OAuth Google pour ordinateur"
   ko: "Google 데스크톱 OAuth 클라이언트 가져오기"
+  th: "นำเข้าไคลเอ็นต์ OAuth สำหรับเดสก์ท็อปของ Google"
 adp.done:
   en: "Done"
   zh-CN: "操作完成"
@@ -66,6 +71,7 @@ adp.done:
   ru: "Готово"
   fr: "Terminé"
   ko: "완료"
+  th: "เสร็จสิ้น"
 adp.copied:
   en: "Copied"
   zh-CN: "已复制"
@@ -77,6 +83,7 @@ adp.copied:
   ru: "Скопировано"
   fr: "Copié"
   ko: "복사됨"
+  th: "คัดลอกแล้ว"
 adp.working:
   en: "Working…"
   zh-CN: "正在处理…"
@@ -88,6 +95,7 @@ adp.working:
   ru: "Обработка…"
   fr: "Traitement…"
   ko: "처리 중…"
+  th: "กำลังดำเนินการ…"
 adp.offline:
   en: "Go offline"
   zh-CN: "切换离线"
@@ -99,6 +107,7 @@ adp.offline:
   ru: "Отключиться"
   fr: "Passer hors connexion"
   ko: "오프라인 전환"
+  th: "ทำงานแบบออฟไลน์"
 adp.online:
   en: "Go online"
   zh-CN: "恢复联网"
@@ -110,6 +119,7 @@ adp.online:
   ru: "Подключиться"
   fr: "Se connecter"
   ko: "온라인 전환"
+  th: "กลับมาออนไลน์"
 adp.free:
   en: "available"
   zh-CN: "可用"
@@ -121,6 +131,7 @@ adp.free:
   ru: "свободно"
   fr: "disponibles"
   ko: "사용 가능"
+  th: "ว่าง"
 adp.largest:
   en: "Largest new file"
   zh-CN: "单文件上限"
@@ -132,6 +143,7 @@ adp.largest:
   ru: "Максимум на файл"
   fr: "Taille maximale par fichier"
   ko: "파일당 최대 크기"
+  th: "ขนาดไฟล์ใหม่สูงสุด"
 adp.sync:
   en: "Sync"
   zh-CN: "同步"
@@ -143,6 +155,7 @@ adp.sync:
   ru: "Синхронизация"
   fr: "Synchroniser"
   ko: "동기화"
+  th: "ซิงค์"
 adp.pending:
   en: "Pending"
   zh-CN: "待处理"
@@ -154,6 +167,7 @@ adp.pending:
   ru: "В очереди"
   fr: "En attente"
   ko: "대기 중"
+  th: "รอดำเนินการ"
 adp.conflicts:
   en: "Conflicts"
   zh-CN: "冲突"
@@ -165,6 +179,7 @@ adp.conflicts:
   ru: "Конфликты"
   fr: "Conflits"
   ko: "충돌"
+  th: "ข้อขัดแย้ง"
 adp.snapshot_note:
   en: "Check your Git history and untracked files for sensitive data before uploading."
   zh-CN: "快照包含 Git 历史和未跟踪文件。上传前请检查敏感内容。"
@@ -176,6 +191,7 @@ adp.snapshot_note:
   ru: "Проверьте историю Git и неотслеживаемые файлы на наличие конфиденциальных данных перед отправкой."
   fr: "Avant l’envoi, vérifiez que l’historique Git et les fichiers non suivis ne contiennent pas de données sensibles."
   ko: "업로드 전에 Git 기록과 추적되지 않는 파일에 민감한 정보가 있는지 확인하세요."
+  th: "ก่อนอัปโหลด ให้ตรวจสอบว่าประวัติ Git และไฟล์ที่ยังไม่ได้ติดตามมีข้อมูลที่ละเอียดอ่อนหรือไม่"
 adp.snapshot_create:
   en: "Create and upload snapshot"
   zh-CN: "创建并上传项目快照"
@@ -187,6 +203,7 @@ adp.snapshot_create:
   ru: "Создать и отправить снимок"
   fr: "Créer et envoyer un instantané"
   ko: "스냅샷 생성 및 업로드"
+  th: "สร้างและอัปโหลดสแนปช็อต"
 adp.web:
   en: "Open in Google"
   zh-CN: "在 Google 中打开"
@@ -198,6 +215,7 @@ adp.web:
   ru: "Открыть в Google"
   fr: "Ouvrir dans Google"
   ko: "Google에서 열기"
+  th: "เปิดใน Google"
 adp.link:
   en: "Copy link"
   zh-CN: "复制链接"
@@ -209,6 +227,7 @@ adp.link:
   ru: "Копировать ссылку"
   fr: "Copier le lien"
   ko: "링크 복사"
+  th: "คัดลอกลิงก์"
 adp.unpin:
   en: "Unpin"
   zh-CN: "取消固定"
@@ -220,6 +239,7 @@ adp.unpin:
   ru: "Открепить"
   fr: "Désépingler"
   ko: "고정 해제"
+  th: "เลิกปักหมุด"
 adp.pin:
   en: "Pin offline"
   zh-CN: "离线固定"
@@ -231,6 +251,7 @@ adp.pin:
   ru: "Сохранить офлайн"
   fr: "Garder hors connexion"
   ko: "오프라인 고정"
+  th: "ปักหมุดไว้ใช้ออฟไลน์"
 adp.release:
   en: "Free space"
   zh-CN: "释放空间"
@@ -242,6 +263,7 @@ adp.release:
   ru: "Освободить место"
   fr: "Libérer de l’espace"
   ko: "공간 확보"
+  th: "เพิ่มพื้นที่ว่าง"
 adp.upload:
   en: "Upload now"
   zh-CN: "立即上传"
@@ -253,6 +275,7 @@ adp.upload:
   ru: "Загрузить сейчас"
   fr: "Envoyer maintenant"
   ko: "지금 업로드"
+  th: "อัปโหลดตอนนี้"
 adp.readonly_suffix:
   en: " · Read only"
   zh-CN: " · 只读"
@@ -264,6 +287,7 @@ adp.readonly_suffix:
   ru: " · Только чтение"
   fr: " · Lecture seule"
   ko: " · 읽기 전용"
+  th: " · อ่านอย่างเดียว"
 adp.cached:
   en: "Cached"
   zh-CN: "缓存"
@@ -275,6 +299,7 @@ adp.cached:
   ru: "В кэше"
   fr: "En cache"
   ko: "캐시"
+  th: "เก็บในแคชแล้ว"
 adp.primary:
   en: " · Primary"
   zh-CN: " · 主账号"
@@ -286,6 +311,7 @@ adp.primary:
   ru: " · Основной"
   fr: " · Principal"
   ko: " · 기본"
+  th: " · บัญชีหลัก"
 adp.pause:
   en: "Pause"
   zh-CN: "暂停"
@@ -297,6 +323,7 @@ adp.pause:
   ru: "Приостановить"
   fr: "Suspendre"
   ko: "일시 중지"
+  th: "หยุดชั่วคราว"
 adp.readonly:
   en: "Read only"
   zh-CN: "只读"
@@ -308,6 +335,7 @@ adp.readonly:
   ru: "Только чтение"
   fr: "Lecture seule"
   ko: "읽기 전용"
+  th: "อ่านอย่างเดียว"
 adp.drain:
   en: "Stop new placements"
   zh-CN: "停止新分配"
@@ -319,6 +347,7 @@ adp.drain:
   ru: "Не добавлять файлы"
   fr: "Bloquer les nouvelles affectations"
   ko: "새 할당 중지"
+  th: "หยุดจัดสรรไฟล์ใหม่"
 adp.resume:
   en: "Resume"
   zh-CN: "恢复"
@@ -330,6 +359,7 @@ adp.resume:
   ru: "Возобновить"
   fr: "Reprendre"
   ko: "다시 시작"
+  th: "ดำเนินการต่อ"
 adp.reauth:
   en: "Reauthorize"
   zh-CN: "重新授权"
@@ -341,6 +371,7 @@ adp.reauth:
   ru: "Войти заново"
   fr: "Réautoriser"
   ko: "다시 인증"
+  th: "ให้สิทธิ์อีกครั้ง"
 adp.bind:
   en: "Bind folder"
   zh-CN: "绑定此目录"
@@ -352,6 +383,7 @@ adp.bind:
   ru: "Привязать папку"
   fr: "Associer le dossier"
   ko: "폴더 연결"
+  th: "เชื่อมโยงโฟลเดอร์"
 adp.migrate:
   en: "Migrate · keep source"
   zh-CN: "迁入并保留源"
@@ -363,6 +395,7 @@ adp.migrate:
   ru: "Перенести, сохранив источник"
   fr: "Migrer et conserver l’original"
   ko: "원본 유지 후 이전"
+  th: "ย้ายข้อมูล · เก็บต้นฉบับไว้"
 adp.available:
   en: "Available"
   zh-CN: "可用"
@@ -374,6 +407,7 @@ adp.available:
   ru: "Свободно"
   fr: "Disponible"
   ko: "사용 가능"
+  th: "ว่าง"
 adp.reserved:
   en: "Reserved"
   zh-CN: "待写预订"
@@ -385,6 +419,7 @@ adp.reserved:
   ru: "Зарезервировано"
   fr: "Réservé"
   ko: "예약됨"
+  th: "สำรองไว้"
 adp.import:
   en: "Import desktop client JSON"
   zh-CN: "导入桌面客户端 JSON"
@@ -396,6 +431,7 @@ adp.import:
   ru: "Импорт JSON клиента"
   fr: "Importer le fichier JSON du client"
   ko: "클라이언트 JSON 가져오기"
+  th: "นำเข้าไฟล์ JSON ของไคลเอ็นต์เดสก์ท็อป"
 adp.add:
   en: "Add Google account"
   zh-CN: "添加 Google 账号"
@@ -407,6 +443,7 @@ adp.add:
   ru: "Добавить аккаунт Google"
   fr: "Ajouter un compte Google"
   ko: "Google 계정 추가"
+  th: "เพิ่มบัญชี Google"
 adp.setup:
   en: "Import a desktop OAuth client with Google Drive API enabled. Sign in to one account at a time."
   zh-CN: "先导入已启用 Google Drive API 的桌面客户端，再在浏览器中逐个授权。"
@@ -418,6 +455,7 @@ adp.setup:
   ru: "Импортируйте клиент OAuth для ПК с включённым Google Drive API. Входите в аккаунты по очереди."
   fr: "Importez un client OAuth pour ordinateur avec l’API Google Drive activée. Connectez chaque compte séparément."
   ko: "Google Drive API가 사용 설정된 데스크톱 OAuth 클라이언트를 가져온 후 계정별로 로그인하세요."
+  th: "นำเข้าไคลเอ็นต์ OAuth สำหรับเดสก์ท็อปที่เปิดใช้ Google Drive API แล้วลงชื่อเข้าใช้ทีละบัญชี"
 adp.empty:
   en: "No items"
   zh-CN: "暂无记录"
@@ -429,6 +467,7 @@ adp.empty:
   ru: "Нет записей"
   fr: "Aucun élément"
   ko: "항목 없음"
+  th: "ไม่มีรายการ"
 adp.retry:
   en: "Retry"
   zh-CN: "重试"
@@ -440,6 +479,7 @@ adp.retry:
   ru: "Повторить"
   fr: "Réessayer"
   ko: "다시 시도"
+  th: "ลองอีกครั้ง"
 adp.both:
   en: "Keep both"
   zh-CN: "保留两份"
@@ -451,6 +491,7 @@ adp.both:
   ru: "Сохранить оба"
   fr: "Conserver les deux"
   ko: "둘 다 유지"
+  th: "เก็บทั้งสองไฟล์"
 adp.restore:
   en: "Restore"
   zh-CN: "还原"
@@ -462,6 +503,7 @@ adp.restore:
   ru: "Восстановить"
   fr: "Restaurer"
   ko: "복원"
+  th: "กู้คืน"
 adp.snapshot_id:
   en: "Copy snapshot ID"
   zh-CN: "复制快照 ID"
@@ -473,6 +515,7 @@ adp.snapshot_id:
   ru: "Копировать ID снимка"
   fr: "Copier l’ID de l’instantané"
   ko: "스냅샷 ID 복사"
+  th: "คัดลอก ID ของสแนปช็อต"
 adp.refresh:
   en: "Refresh"
   zh-CN: "刷新"
@@ -484,6 +527,7 @@ adp.refresh:
   ru: "Обновить"
   fr: "Actualiser"
   ko: "새로 고침"
+  th: "รีเฟรช"
 adp.menu_snapshot:
   en: "Snapshot to Drive Pool…"
   zh-CN: "项目快照到云盘…"
@@ -495,6 +539,7 @@ adp.menu_snapshot:
   ru: "Снимок в Drive Pool…"
   fr: "Créer un instantané dans Drive Pool…"
   ko: "Drive Pool에 스냅샷 저장…"
+  th: "สร้างสแนปช็อตในไดรฟ์รวม…"
 adp.manage:
   en: "Manage Drive Pool"
   zh-CN: "管理统一云盘"
@@ -506,6 +551,7 @@ adp.manage:
   ru: "Управление пулом"
   fr: "Gérer le pool"
   ko: "드라이브 풀 관리"
+  th: "จัดการไดรฟ์รวม"
 adp.starred:
   en: "Starred"
   zh-CN: "星标文件"
@@ -517,6 +563,7 @@ adp.starred:
   ru: "Помеченные"
   fr: "Favoris"
   ko: "별표 표시"
+  th: "ติดดาว"
 adp.recent:
   en: "Recent cloud files"
   zh-CN: "最近使用"
@@ -528,6 +575,7 @@ adp.recent:
   ru: "Недавние"
   fr: "Fichiers récents"
   ko: "최근 파일"
+  th: "ไฟล์บนคลาวด์ล่าสุด"
 adp.pinned:
   en: "Offline files"
   zh-CN: "离线文件"
@@ -539,6 +587,7 @@ adp.pinned:
   ru: "Автономные файлы"
   fr: "Hors connexion"
   ko: "오프라인 파일"
+  th: "ไฟล์ออฟไลน์"
 adp.versions:
   en: "Version history"
   zh-CN: "版本历史"
@@ -550,6 +599,7 @@ adp.versions:
   ru: "История версий"
   fr: "Historique des versions"
   ko: "버전 기록"
+  th: "ประวัติเวอร์ชัน"
 adp.export:
   en: "Export"
   zh-CN: "导出"
@@ -561,6 +611,7 @@ adp.export:
   ru: "Экспорт"
   fr: "Exporter"
   ko: "내보내기"
+  th: "ส่งออก"
 adp.save_copy:
   en: "Save a copy"
   zh-CN: "另存为副本"
@@ -572,6 +623,7 @@ adp.save_copy:
   ru: "Сохранить копию"
   fr: "Enregistrer une copie"
   ko: "사본 저장"
+  th: "บันทึกสำเนา"
 adp.import_copy:
   en: "Import into pool"
   zh-CN: "导入统一云盘"
@@ -583,6 +635,7 @@ adp.import_copy:
   ru: "Импорт в пул"
   fr: "Importer dans le pool"
   ko: "풀로 가져오기"
+  th: "นำเข้าไดรฟ์รวม"
 adp.last_sync:
   en: "Last sync"
   zh-CN: "上次同步"
@@ -594,6 +647,7 @@ adp.last_sync:
   ru: "Синхронизация"
   fr: "Dernière synchro"
   ko: "마지막 동기화"
+  th: "ซิงค์ล่าสุด"
 adp.compare:
   en: "Compare to previous"
   zh-CN: "与上次比较"
@@ -605,6 +659,7 @@ adp.compare:
   ru: "Сравнить с прошлой"
   fr: "Comparer au précédent"
   ko: "이전과 비교"
+  th: "เปรียบเทียบกับเวอร์ชันก่อนหน้า"
 adp.restore_new:
   en: "Restore to new folder"
   zh-CN: "恢复到新目录"
@@ -616,6 +671,7 @@ adp.restore_new:
   ru: "В новую папку"
   fr: "Restaurer dans un nouveau dossier"
   ko: "새 폴더에 복원"
+  th: "กู้คืนไปยังโฟลเดอร์ใหม่"
 adp.delivery:
   en: "Export files only"
   zh-CN: "导出交付包"
@@ -627,6 +683,7 @@ adp.delivery:
   ru: "Только файлы"
   fr: "Exporter les fichiers"
   ko: "파일만 내보내기"
+  th: "ส่งออกเฉพาะไฟล์"
 adp.ready:
   en: "Ready"
   zh-CN: "可用"
@@ -638,6 +695,7 @@ adp.ready:
   ru: "Готово"
   fr: "Disponible"
   ko: "준비됨"
+  th: "พร้อม"
 adp.limited:
   en: "Rate limited"
   zh-CN: "限流等待"
@@ -649,6 +707,7 @@ adp.limited:
   ru: "Ограничение запросов"
   fr: "Débit limité"
   ko: "요청 제한"
+  th: "ถูกจำกัดอัตราการใช้งาน"
 adp.full:
   en: "Quota full"
   zh-CN: "空间已满"
@@ -660,6 +719,7 @@ adp.full:
   ru: "Нет места"
   fr: "Espace épuisé"
   ko: "용량 부족"
+  th: "โควตาเต็ม"
 adp.low:
   en: "Low space"
   zh-CN: "空间不足"
@@ -671,6 +731,7 @@ adp.low:
   ru: "Мало места"
   fr: "Espace faible"
   ko: "공간 부족"
+  th: "พื้นที่ใกล้เต็ม"
 adp.paused:
   en: "Paused"
   zh-CN: "已暂停"
@@ -682,6 +743,7 @@ adp.paused:
   ru: "Остановлено"
   fr: "En pause"
   ko: "일시 정지"
+  th: "หยุดชั่วคราวแล้ว"
 adp.off:
   en: "Offline"
   zh-CN: "离线"
@@ -693,6 +755,7 @@ adp.off:
   ru: "Не в сети"
   fr: "Hors ligne"
   ko: "오프라인"
+  th: "ออฟไลน์"
 adp.auth_needed:
   en: "Sign in again"
   zh-CN: "需重新登录"
@@ -704,6 +767,7 @@ adp.auth_needed:
   ru: "Нужен вход"
   fr: "Reconnectez-vous"
   ko: "다시 로그인"
+  th: "ลงชื่อเข้าใช้อีกครั้ง"
 adp.clean:
   en: "Synced"
   zh-CN: "已同步"
@@ -715,6 +779,7 @@ adp.clean:
   ru: "Синхронизировано"
   fr: "Synchronisé"
   ko: "동기화됨"
+  th: "ซิงค์แล้ว"
 adp.uploading:
   en: "Uploading"
   zh-CN: "正在上传"
@@ -726,6 +791,7 @@ adp.uploading:
   ru: "Отправка"
   fr: "Envoi en cours"
   ko: "업로드 중"
+  th: "กำลังอัปโหลด"
 adp.blocked:
   en: "Needs attention"
   zh-CN: "需处理"
@@ -737,6 +803,7 @@ adp.blocked:
   ru: "Нужна проверка"
   fr: "À vérifier"
   ko: "확인 필요"
+  th: "ต้องตรวจสอบ"
 adp.waiting:
   en: "Retry scheduled"
   zh-CN: "等待重试"
@@ -748,6 +815,7 @@ adp.waiting:
   ru: "Повторная попытка"
   fr: "Nouvel essai prévu"
   ko: "재시도 대기"
+  th: "กำหนดเวลาลองอีกครั้งแล้ว"
 adp.trashed:
   en: "In trash"
   zh-CN: "已移入回收站"
@@ -759,6 +827,7 @@ adp.trashed:
   ru: "В корзине"
   fr: "Corbeille"
   ko: "휴지통"
+  th: "อยู่ในถังขยะ"
 adp.deleting:
   en: "Moving to trash"
   zh-CN: "移入回收站中"
@@ -770,6 +839,7 @@ adp.deleting:
   ru: "Удаление"
   fr: "Suppression"
   ko: "휴지통으로 이동 중"
+  th: "กำลังย้ายไปที่ถังขยะ"
 adp.download:
   en: "Save a local copy"
   zh-CN: "另存到本机"
@@ -781,6 +851,7 @@ adp.download:
   ru: "Сохранить локальную копию"
   fr: "Enregistrer une copie locale"
   ko: "로컬 사본 저장"
+  th: "บันทึกสำเนาในเครื่อง"
 adp.page:
   en: "Cloud drive"
   zh-CN: "云盘"
@@ -792,6 +863,7 @@ adp.page:
   ru: "Облачный диск"
   fr: "Disque cloud"
   ko: "클라우드 드라이브"
+  th: "ไดรฟ์บนคลาวด์"
 adp.overview:
   en: "Status and mounting"
   zh-CN: "状态与挂载"
@@ -803,6 +875,7 @@ adp.overview:
   ru: "Состояние и подключение"
   fr: "État et montage"
   ko: "상태 및 마운트"
+  th: "สถานะและการเมานต์"
 adp.navigation:
   en: "Sidebar shortcuts"
   zh-CN: "侧栏导航"
@@ -814,6 +887,7 @@ adp.navigation:
   ru: "Боковая панель"
   fr: "Barre latérale"
   ko: "사이드바"
+  th: "ทางลัดในแถบด้านข้าง"
 adp.sync_group:
   en: "Storage and sync"
   zh-CN: "分配与同步"
@@ -825,6 +899,7 @@ adp.sync_group:
   ru: "Размещение и синхронизация"
   fr: "Stockage et synchronisation"
   ko: "할당 및 동기화"
+  th: "พื้นที่จัดเก็บและการซิงค์"
 adp.storage:
   en: "Local cache"
   zh-CN: "本地缓存"
@@ -836,6 +911,7 @@ adp.storage:
   ru: "Локальный кеш"
   fr: "Cache local"
   ko: "로컬 캐시"
+  th: "แคชในเครื่อง"
 adp.access:
   en: "Windows access"
   zh-CN: "Windows 访问权限"
@@ -847,6 +923,7 @@ adp.access:
   ru: "Доступ в Windows"
   fr: "Accès Windows"
   ko: "Windows 접근 권한"
+  th: "สิทธิ์เข้าถึงใน Windows"
 adp.status:
   en: "Drive status"
   zh-CN: "云盘状态"
@@ -858,6 +935,7 @@ adp.status:
   ru: "Состояние диска"
   fr: "État du lecteur"
   ko: "드라이브 상태"
+  th: "สถานะไดรฟ์"
 adp.service:
   en: "Windows service"
   zh-CN: "Windows 服务"
@@ -869,6 +947,7 @@ adp.service:
   ru: "Служба Windows"
   fr: "Service Windows"
   ko: "Windows 서비스"
+  th: "บริการ Windows"
 adp.portable:
   en: "Portable"
   zh-CN: "便携模式"
@@ -880,6 +959,7 @@ adp.portable:
   ru: "Переносной режим"
   fr: "Portable"
   ko: "포터블"
+  th: "แบบพกพา"
 adp.connected:
   en: "Online"
   zh-CN: "已联网"
@@ -891,6 +971,7 @@ adp.connected:
   ru: "В сети"
   fr: "En ligne"
   ko: "온라인"
+  th: "ออนไลน์"
 adp.unreachable:
   en: "Drive unavailable. Check installation and the Windows service."
   zh-CN: "云盘后台不可用，请检查安装和 Windows 服务。"
@@ -902,6 +983,7 @@ adp.unreachable:
   ru: "Проверьте установку и службу Windows."
   fr: "Vérifiez l’installation et le service Windows."
   ko: "설치 및 Windows 서비스를 확인하세요."
+  th: "ไดรฟ์ไม่พร้อมใช้งาน โปรดตรวจสอบการติดตั้งและบริการ Windows"
 adp.unmounted:
   en: "Not mounted"
   zh-CN: "未挂载"
@@ -913,6 +995,7 @@ adp.unmounted:
   ru: "Отключён"
   fr: "Démonté"
   ko: "마운트 안 됨"
+  th: "ยังไม่ได้เมานต์"
 adp.unmount:
   en: "Unmount"
   zh-CN: "卸载云盘"
@@ -924,6 +1007,7 @@ adp.unmount:
   ru: "Отключить"
   fr: "Démonter"
   ko: "마운트 해제"
+  th: "ยกเลิกการเมานต์"
 adp.mount:
   en: "Mount"
   zh-CN: "挂载云盘"
@@ -935,6 +1019,7 @@ adp.mount:
   ru: "Подключить"
   fr: "Monter"
   ko: "마운트"
+  th: "เมานต์"
 adp.remount:
   en: "Remount to apply changes"
   zh-CN: "重新挂载以应用更改"
@@ -946,6 +1031,7 @@ adp.remount:
   ru: "Переподключить для применения"
   fr: "Remonter pour appliquer"
   ko: "적용하려면 다시 마운트"
+  th: "เมานต์ใหม่เพื่อใช้การเปลี่ยนแปลง"
 adp.handles:
   en: "Open files"
   zh-CN: "占用中的文件"
@@ -957,6 +1043,7 @@ adp.handles:
   ru: "Открытые файлы"
   fr: "Fichiers ouverts"
   ko: "열린 파일"
+  th: "ไฟล์ที่เปิดอยู่"
 adp.volume_name:
   en: "Drive name"
   zh-CN: "云盘名称"
@@ -968,6 +1055,7 @@ adp.volume_name:
   ru: "Имя диска"
   fr: "Nom du lecteur"
   ko: "드라이브 이름"
+  th: "ชื่อไดรฟ์"
 adp.letter:
   en: "Drive letter"
   zh-CN: "盘符"
@@ -979,6 +1067,7 @@ adp.letter:
   ru: "Буква диска"
   fr: "Lettre du lecteur"
   ko: "드라이브 문자"
+  th: "อักษรระบุไดรฟ์"
 adp.mount_type:
   en: "Display in This PC"
   zh-CN: "在「此电脑」中显示为"
@@ -990,6 +1079,7 @@ adp.mount_type:
   ru: "Отображение в «Этот компьютер»"
   fr: "Affichage dans Ce PC"
   ko: "내 PC 표시 방식"
+  th: "แสดงในพีซีเครื่องนี้"
 adp.disk:
   en: "Devices and drives"
   zh-CN: "设备和驱动器"
@@ -1001,6 +1091,7 @@ adp.disk:
   ru: "Устройства и диски"
   fr: "Périphériques et lecteurs"
   ko: "장치 및 드라이브"
+  th: "อุปกรณ์และไดรฟ์"
 adp.network:
   en: "Network locations"
   zh-CN: "网络位置"
@@ -1012,6 +1103,7 @@ adp.network:
   ru: "Сетевые расположения"
   fr: "Emplacements réseau"
   ko: "네트워크 위치"
+  th: "ตำแหน่งที่ตั้งเครือข่าย"
 adp.icon:
   en: "Drive icon"
   zh-CN: "云盘图标"
@@ -1023,6 +1115,7 @@ adp.icon:
   ru: "Значок диска"
   fr: "Icône du lecteur"
   ko: "드라이브 아이콘"
+  th: "ไอคอนไดรฟ์"
 adp.hard_disk:
   en: "Hard disk"
   zh-CN: "硬盘"
@@ -1034,6 +1127,7 @@ adp.hard_disk:
   ru: "Жёсткий диск"
   fr: "Disque dur"
   ko: "하드 디스크"
+  th: "ฮาร์ดดิสก์"
 adp.system:
   en: "System default"
   zh-CN: "系统默认"
@@ -1045,6 +1139,7 @@ adp.system:
   ru: "По умолчанию"
   fr: "Par défaut"
   ko: "시스템 기본값"
+  th: "ค่าเริ่มต้นของระบบ"
 adp.auto_mount:
   en: "Mount at Windows startup"
   zh-CN: "系统启动时自动挂载"
@@ -1056,6 +1151,7 @@ adp.auto_mount:
   ru: "Подключать при запуске Windows"
   fr: "Monter au démarrage de Windows"
   ko: "Windows 시작 시 마운트"
+  th: "เมานต์เมื่อเริ่ม Windows"
 adp.auto_detail:
   en: "The Windows service runs independently of Arke."
   zh-CN: "由 Windows 服务挂载。退出 Arke 后，其他软件可继续读写。"
@@ -1067,6 +1163,7 @@ adp.auto_detail:
   ru: "Служба работает и после закрытия Arke."
   fr: "Le service reste actif après la fermeture d’Arke."
   ko: "Arke를 종료해도 서비스는 계속 실행됩니다."
+  th: "บริการ Windows ทำงานแยกจาก Arke"
 adp.show_accounts:
   en: "Show accounts separately"
   zh-CN: "分开显示各账号"
@@ -1078,6 +1175,7 @@ adp.show_accounts:
   ru: "Показывать аккаунты отдельно"
   fr: "Afficher les comptes séparément"
   ko: "계정별로 표시"
+  th: "แสดงแต่ละบัญชีแยกกัน"
 adp.views:
   en: "Show read-only account views and @Accounts."
   zh-CN: "同时显示各账号的只读入口和 @Accounts 目录。"
@@ -1089,6 +1187,7 @@ adp.views:
   ru: "Показывать аккаунты и @Accounts для чтения."
   fr: "Afficher les comptes et @Accounts en lecture seule."
   ko: "읽기 전용 계정 및 @Accounts 표시"
+  th: "แสดงมุมมองแบบอ่านอย่างเดียวของแต่ละบัญชีและ @Accounts"
 adp.apply:
   en: "Apply"
   zh-CN: "应用"
@@ -1100,6 +1199,7 @@ adp.apply:
   ru: "Применить"
   fr: "Appliquer"
   ko: "적용"
+  th: "นำไปใช้"
 adp.members:
   en: "Manage account"
   zh-CN: "选择要管理的账号"
@@ -1111,6 +1211,7 @@ adp.members:
   ru: "Выберите аккаунт"
   fr: "Gérer un compte"
   ko: "관리할 계정"
+  th: "จัดการบัญชี"
 adp.full_access:
   en: "Full Drive access"
   zh-CN: "完整读写授权"
@@ -1122,6 +1223,7 @@ adp.full_access:
   ru: "Полный доступ"
   fr: "Accès complet"
   ko: "전체 액세스"
+  th: "สิทธิ์เข้าถึง Drive แบบเต็ม"
 adp.data_use:
   en: "This maps your existing Drive files to Windows. Arke and other apps with access can read, edit and move them. Deletion sends originals to Drive trash. Sync can continue after Arke closes."
   zh-CN: "已有的云端文件会映射到 Windows。Arke 和获准访问的应用可读取、编辑和移动原件。删除会将原件移入 Google Drive 回收站。关闭 Arke 后仍可同步。"
@@ -1133,6 +1235,7 @@ adp.data_use:
   ru: "Файлы Диска появятся в Windows. Arke и приложения с доступом могут читать, изменять и перемещать оригиналы. При удалении они попадут в корзину Диска. Синхронизация может продолжиться после закрытия Arke."
   fr: "Vos fichiers Drive seront accessibles dans Windows. Arke et les applications autorisées pourront lire, modifier ou déplacer les originaux. Les suppressions les envoient dans la corbeille Drive. La synchronisation peut continuer après fermeture."
   ko: "기존 Drive 파일이 Windows에 표시됩니다. Arke와 허용한 앱은 원본을 읽고 수정하고 이동할 수 있습니다. 삭제하면 Drive 휴지통으로 이동하며 Arke를 닫아도 동기화할 수 있습니다."
+  th: "การตั้งค่านี้ทำให้เข้าถึงไฟล์ที่มีอยู่ใน Drive จาก Windows ได้ Arke และแอปอื่นที่มีสิทธิ์เข้าถึงสามารถอ่าน แก้ไข และย้ายไฟล์เหล่านี้ได้ เมื่อลบไฟล์ ระบบจะย้ายต้นฉบับไปที่ถังขยะของ Drive การซิงค์อาจดำเนินต่อไปหลังจากปิด Arke"
 adp.privacy:
   en: "Privacy policy"
   zh-CN: "隐私政策"
@@ -1144,6 +1247,7 @@ adp.privacy:
   ru: "Конфиденциальность"
   fr: "Confidentialité"
   ko: "개인정보처리방침"
+  th: "นโยบายความเป็นส่วนตัว"
 adp.continue_google:
   en: "Agree and continue to Google"
   zh-CN: "同意并前往 Google"
@@ -1155,6 +1259,7 @@ adp.continue_google:
   ru: "Принять и открыть Google"
   fr: "Accepter et ouvrir Google"
   ko: "동의하고 Google로 이동"
+  th: "ยอมรับและไปยัง Google"
 adp.old_scope:
   en: "Limited authorization"
   zh-CN: "授权范围受限"
@@ -1166,6 +1271,7 @@ adp.old_scope:
   ru: "Ограниченный доступ"
   fr: "Accès limité"
   ko: "제한된 권한"
+  th: "สิทธิ์ที่จำกัด"
 adp.set_primary:
   en: "Make primary"
   zh-CN: "设为主账号"
@@ -1177,6 +1283,7 @@ adp.set_primary:
   ru: "Сделать основным"
   fr: "Définir par défaut"
   ko: "기본 계정으로 설정"
+  th: "ตั้งเป็นบัญชีหลัก"
 adp.alias:
   en: "Account alias"
   zh-CN: "账号别名"
@@ -1188,6 +1295,7 @@ adp.alias:
   ru: "Псевдоним"
   fr: "Alias du compte"
   ko: "계정 별칭"
+  th: "ชื่อเรียกบัญชี"
 adp.reserve:
   en: "Reserved space"
   zh-CN: "预留空间"
@@ -1199,6 +1307,7 @@ adp.reserve:
   ru: "Резерв"
   fr: "Espace réservé"
   ko: "예약 공간"
+  th: "พื้นที่สำรอง"
 adp.automatic:
   en: "Automatic"
   zh-CN: "自动"
@@ -1210,6 +1319,7 @@ adp.automatic:
   ru: "Автоматически"
   fr: "Automatique"
   ko: "자동"
+  th: "อัตโนมัติ"
 adp.number:
   en: "Enter a non-negative whole number."
   zh-CN: "请输入非负整数。"
@@ -1221,6 +1331,7 @@ adp.number:
   ru: "Введите целое число от 0."
   fr: "Saisissez un entier positif ou nul."
   ko: "0 이상의 정수를 입력하세요."
+  th: "โปรดป้อนจำนวนเต็มที่ไม่ติดลบ"
 adp.remove:
   en: "Remove account"
   zh-CN: "移除账号"
@@ -1232,6 +1343,7 @@ adp.remove:
   ru: "Отключить аккаунт"
   fr: "Retirer le compte"
   ko: "계정 제거"
+  th: "นำบัญชีออก"
 adp.keep:
   en: "Originals stay in the Google account."
   zh-CN: "移除后，云端原件仍保留在该 Google 账号中。"
@@ -1243,6 +1355,7 @@ adp.keep:
   ru: "Оригиналы останутся в аккаунте Google."
   fr: "Les originaux restent dans le compte Google."
   ko: "원본은 Google 계정에 유지됩니다."
+  th: "ไฟล์ต้นฉบับจะยังอยู่ในบัญชี Google"
 adp.review:
   en: "Review files"
   zh-CN: "预览影响范围"
@@ -1254,6 +1367,7 @@ adp.review:
   ru: "Проверить файлы"
   fr: "Vérifier les fichiers"
   ko: "영향 검토"
+  th: "ตรวจสอบไฟล์"
 adp.files:
   en: "Files"
   zh-CN: "文件"
@@ -1265,6 +1379,7 @@ adp.files:
   ru: "Файлы"
   fr: "Fichiers"
   ko: "파일"
+  th: "ไฟล์"
 adp.unsupported:
   en: "Cannot copy"
   zh-CN: "不可复制"
@@ -1276,6 +1391,7 @@ adp.unsupported:
   ru: "Нельзя скопировать"
   fr: "Non copiables"
   ko: "복사 불가"
+  th: "คัดลอกไม่ได้"
 adp.successor:
   en: "New primary account"
   zh-CN: "新主账号"
@@ -1287,6 +1403,7 @@ adp.successor:
   ru: "Новый основной аккаунт"
   fr: "Nouveau compte principal"
   ko: "새 기본 계정"
+  th: "บัญชีหลักใหม่"
 adp.detach:
   en: "Disconnect only"
   zh-CN: "仅断开账号"
@@ -1298,6 +1415,7 @@ adp.detach:
   ru: "Только отключить"
   fr: "Déconnecter seulement"
   ko: "연결만 해제"
+  th: "ยกเลิกการเชื่อมต่อเท่านั้น"
 adp.evacuate:
   en: "Copy to other accounts first"
   zh-CN: "复制到其他账号后移除"
@@ -1309,6 +1427,7 @@ adp.evacuate:
   ru: "Сначала скопировать в другие аккаунты"
   fr: "Copier d’abord vers les autres comptes"
   ko: "다른 계정에 복사 후 제거"
+  th: "คัดลอกไปยังบัญชีอื่นก่อน"
 adp.unassigned:
   en: "Unassigned"
   zh-CN: "待分配"
@@ -1320,6 +1439,7 @@ adp.unassigned:
   ru: "Не назначено"
   fr: "Non attribué"
   ko: "미할당"
+  th: "ยังไม่ได้จัดสรร"
 adp.target:
   en: "Pending → %{name}"
   zh-CN: "待传至 %{name}"
@@ -1331,6 +1451,7 @@ adp.target:
   ru: "Ожидание → %{name}"
   fr: "En attente → %{name}"
   ko: "대기 중 → %{name}"
+  th: "รอดำเนินการ → %{name}"
 adp.file_actions:
   en: "Drive options"
   zh-CN: "云盘文件操作"
@@ -1342,6 +1463,7 @@ adp.file_actions:
   ru: "Действия с файлом"
   fr: "Actions sur le fichier"
   ko: "파일 작업"
+  th: "ตัวเลือกไดรฟ์"
 adp.placement:
   en: "New file placement"
   zh-CN: "新文件分配策略"
@@ -1353,6 +1475,7 @@ adp.placement:
   ru: "Размещение новых файлов"
   fr: "Placement des fichiers"
   ko: "새 파일 할당"
+  th: "การจัดสรรไฟล์ใหม่"
 adp.primary_first:
   en: "Primary account first"
   zh-CN: "主账号优先"
@@ -1364,6 +1487,7 @@ adp.primary_first:
   ru: "Основной аккаунт первым"
   fr: "Compte principal en premier"
   ko: "기본 계정 우선"
+  th: "ใช้บัญชีหลักก่อน"
 adp.free_first:
   en: "Most space available"
   zh-CN: "剩余空间优先"
@@ -1375,6 +1499,7 @@ adp.free_first:
   ru: "Больше свободного места"
   fr: "Plus d’espace libre"
   ko: "여유 공간 우선"
+  th: "ใช้บัญชีที่มีพื้นที่ว่างมากที่สุดก่อน"
 adp.balanced:
   en: "Balanced"
   zh-CN: "均衡分配"
@@ -1386,6 +1511,7 @@ adp.balanced:
   ru: "Равномерно"
   fr: "Équilibré"
   ko: "균형 할당"
+  th: "กระจายอย่างสมดุล"
 adp.write_mode:
   en: "Write mode"
   zh-CN: "写入模式"
@@ -1397,6 +1523,7 @@ adp.write_mode:
   ru: "Режим записи"
   fr: "Mode d’écriture"
   ko: "쓰기 모드"
+  th: "โหมดการเขียน"
 adp.local:
   en: "Local first"
   zh-CN: "本地落盘优先"
@@ -1408,6 +1535,7 @@ adp.local:
   ru: "Сначала локально"
   fr: "Local en premier"
   ko: "로컬 우선"
+  th: "บันทึกในเครื่องก่อน"
 adp.wait:
   en: "Wait for Drive"
   zh-CN: "等待云端确认"
@@ -1419,6 +1547,7 @@ adp.wait:
   ru: "Ждать подтверждения"
   fr: "Attendre Drive"
   ko: "클라우드 확인 대기"
+  th: "รอ Drive"
 adp.local_detail:
   en: "Save locally and upload in the background."
   zh-CN: "先保存到本机，后台继续上传。"
@@ -1430,6 +1559,7 @@ adp.local_detail:
   ru: "Локальная запись с фоновой загрузкой."
   fr: "Enregistrer localement et envoyer en arrière-plan."
   ko: "로컬에 저장 후 백그라운드로 업로드합니다."
+  th: "บันทึกในเครื่องแล้วอัปโหลดในเบื้องหลัง"
 adp.cloud_detail:
   en: "Explicit flush waits for Drive. Other saves upload in the background."
   zh-CN: "软件主动刷盘时等待云端确认。直接关闭文件时转入后台上传。"
@@ -1441,6 +1571,7 @@ adp.cloud_detail:
   ru: "Явный сброс буфера ждёт Drive. Иначе загрузка фоновая."
   fr: "Attendre Drive en cas de vidage explicite du tampon. Sinon, envoyer en arrière-plan."
   ko: "명시적 플러시는 클라우드 확인을 기다립니다. 그 외에는 백그라운드로 업로드합니다."
+  th: "เมื่อสั่งให้เขียนข้อมูลลงดิสก์ทันที ระบบจะรอการยืนยันจาก Drive การบันทึกแบบอื่นจะอัปโหลดในเบื้องหลัง"
 adp.usage:
   en: "Cache usage"
   zh-CN: "缓存占用"
@@ -1452,6 +1583,7 @@ adp.usage:
   ru: "Объём кеша"
   fr: "Utilisation du cache"
   ko: "캐시 사용량"
+  th: "พื้นที่แคชที่ใช้"
 adp.reclaimable:
   en: "Reclaimable"
   zh-CN: "可清理"
@@ -1463,6 +1595,7 @@ adp.reclaimable:
   ru: "Можно освободить"
   fr: "Libérable"
   ko: "정리 가능"
+  th: "พื้นที่ที่เรียกคืนได้"
 adp.thumbnails:
   en: "Thumbnails"
   zh-CN: "缩略图"
@@ -1474,6 +1607,7 @@ adp.thumbnails:
   ru: "Миниатюры"
   fr: "Miniatures"
   ko: "썸네일"
+  th: "รูปขนาดย่อ"
 adp.clean_cache:
   en: "Clear cache"
   zh-CN: "清理缓存"
@@ -1485,6 +1619,7 @@ adp.clean_cache:
   ru: "Очистить кеш"
   fr: "Vider le cache"
   ko: "캐시 정리"
+  th: "ล้างแคช"
 adp.cache_path:
   en: "Cache folder"
   zh-CN: "缓存目录"
@@ -1496,6 +1631,7 @@ adp.cache_path:
   ru: "Папка кеша"
   fr: "Dossier du cache"
   ko: "캐시 폴더"
+  th: "โฟลเดอร์แคช"
 adp.parent_path:
   en: "New parent folder"
   zh-CN: "新的上级目录"
@@ -1507,6 +1643,7 @@ adp.parent_path:
   ru: "Новая родительская папка"
   fr: "Nouveau dossier parent"
   ko: "새 상위 폴더"
+  th: "โฟลเดอร์หลักใหม่"
 adp.move:
   en: "Move cache"
   zh-CN: "迁移缓存"
@@ -1518,6 +1655,7 @@ adp.move:
   ru: "Переместить кеш"
   fr: "Déplacer le cache"
   ko: "캐시 이동"
+  th: "ย้ายแคช"
 adp.absolute:
   en: "Enter a full path on a local drive."
   zh-CN: "请输入本地磁盘上的完整目录路径。"
@@ -1529,6 +1667,7 @@ adp.absolute:
   ru: "Введите полный локальный путь."
   fr: "Saisissez un chemin local complet."
   ko: "로컬 전체 경로를 입력하세요."
+  th: "ป้อนเส้นทางแบบเต็มบนไดรฟ์ในเครื่อง"
 adp.cache_limit:
   en: "Cache limit (GiB)"
   zh-CN: "缓存上限（GiB）"
@@ -1540,6 +1679,7 @@ adp.cache_limit:
   ru: "Предел кеша (GiB)"
   fr: "Limite du cache (GiB)"
   ko: "캐시 한도 (GiB)"
+  th: "ขนาดแคชสูงสุด (GiB)"
 adp.protected:
   en: "Pinned files and unsent changes are kept."
   zh-CN: "始终保留离线固定文件和未上传的改动。"
@@ -1551,6 +1691,7 @@ adp.protected:
   ru: "Закреплённые файлы и несохранённые в облаке изменения сохраняются."
   fr: "Les fichiers épinglés et les modifications en attente sont conservés."
   ko: "고정 파일과 업로드 대기 중인 변경은 유지합니다."
+  th: "ระบบจะเก็บไฟล์ที่ปักหมุดและการเปลี่ยนแปลงที่ยังไม่ได้ส่งไว้"
 adp.cleanup:
   en: "Automatic cleanup"
   zh-CN: "自动清理策略"
@@ -1562,6 +1703,7 @@ adp.cleanup:
   ru: "Автоочистка"
   fr: "Nettoyage automatique"
   ko: "자동 정리"
+  th: "ล้างแคชอัตโนมัติ"
 adp.lru:
   en: "Least recently used first"
   zh-CN: "优先清理最久未使用的文件"
@@ -1573,6 +1715,7 @@ adp.lru:
   ru: "Давно не открывавшиеся"
   fr: "Moins récents en premier"
   ko: "오래된 항목 우선"
+  th: "ลบรายการที่ไม่ได้ใช้นานที่สุดก่อน"
 adp.week:
   en: "Unused for 7 days"
   zh-CN: "7 天未使用"
@@ -1584,6 +1727,7 @@ adp.week:
   ru: "Без доступа 7 дней"
   fr: "Inutilisés depuis 7 jours"
   ko: "7일 미사용"
+  th: "ไม่ได้ใช้มา 7 วัน"
 adp.month:
   en: "Unused for 30 days"
   zh-CN: "30 天未使用"
@@ -1595,6 +1739,7 @@ adp.month:
   ru: "Без доступа 30 дней"
   fr: "Inutilisés depuis 30 jours"
   ko: "30일 미사용"
+  th: "ไม่ได้ใช้มา 30 วัน"
 adp.manual:
   en: "Manual"
   zh-CN: "手动清理"
@@ -1606,6 +1751,7 @@ adp.manual:
   ru: "Вручную"
   fr: "Manuel"
   ko: "수동"
+  th: "ด้วยตนเอง"
 adp.grants:
   en: "Owner · Full control"
   zh-CN: "本人 · 完全控制"
@@ -1617,6 +1763,7 @@ adp.grants:
   ru: "Владелец · Полный доступ"
   fr: "Propriétaire · Contrôle total"
   ko: "소유자 · 모든 권한"
+  th: "เจ้าของ · ควบคุมทั้งหมด"
 adp.rw:
   en: "Read and write"
   zh-CN: "读写"
@@ -1628,6 +1775,7 @@ adp.rw:
   ru: "Чтение и запись"
   fr: "Lecture et écriture"
   ko: "읽기 및 쓰기"
+  th: "อ่านและเขียน"
 adp.authorized:
   en: "Additional access"
   zh-CN: "已额外授权"
@@ -1639,6 +1787,7 @@ adp.authorized:
   ru: "Дополнительный доступ"
   fr: "Accès supplémentaire"
   ko: "추가 권한"
+  th: "สิทธิ์เพิ่มเติม"
 adp.revoke:
   en: "Revoke"
   zh-CN: "撤销授权"
@@ -1650,6 +1799,7 @@ adp.revoke:
   ru: "Отозвать"
   fr: "Révoquer"
   ko: "권한 취소"
+  th: "เพิกถอน"
 adp.grant:
   en: "Grant access"
   zh-CN: "授权访问"
@@ -1661,6 +1811,7 @@ adp.grant:
   ru: "Разрешить доступ"
   fr: "Autoriser"
   ko: "접근 허용"
+  th: "ให้สิทธิ์เข้าถึง"
 adp.sid:
   en: "Windows user name or SID"
   zh-CN: "Windows 用户名或 SID"
@@ -1672,6 +1823,7 @@ adp.sid:
   ru: "Пользователь Windows или SID"
   fr: "Nom Windows ou SID"
   ko: "Windows 사용자 이름 또는 SID"
+  th: "ชื่อผู้ใช้ Windows หรือ SID"
 adp.uninstall:
   en: "Remove this Arke copy and its Drive service. Keep settings, cache and cloud data."
   zh-CN: "卸载这份 Arke 和云盘服务，保留设置、缓存及云端数据。"
@@ -1683,3 +1835,4 @@ adp.uninstall:
   ru: "Удалить эту копию Arke и службу. Настройки, кеш и данные в облаке сохранятся."
   fr: "Retirer cette copie et son service. Conserver les réglages, le cache et les données cloud."
   ko: "이 Arke 및 서비스를 제거하고 설정, 캐시, 클라우드 데이터는 유지합니다."
+  th: "นำ Arke รุ่นนี้และบริการไดรฟ์ออก เก็บการตั้งค่า แคช และข้อมูลบนคลาวด์ไว้"

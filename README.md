@@ -188,9 +188,13 @@ These come up often and are settled; [the reasons and what to use instead](docs/
 ## Feedback
 
 **Settings › About and updates › Report a problem** fills in an issue with your versions, the main
-settings and the latest log lines, with your account, computer, server and file names taken out. If
-Arke won't start, the log is `%LOCALAPPDATA%\Arke\arke.log`. Ideas and wording corrections are welcome
-as [issues](https://github.com/Koimsurai/Arke/issues) too.
+settings and the latest log lines, with your account, computer, server and file names taken out. On
+Windows it also says how Arke is installed (folder names hidden) and its memory use, the antivirus
+products Windows Security lists and whether they are on, the antivirus file system filters, and each
+drive's type, file system, Dev Drive, BitLocker lock and free space (labels hidden). You see the exact
+text before anything is sent. If Arke won't start, the log is `%LOCALAPPDATA%\Arke\arke.log` (on
+Linux, `~/.local/state/arke/arke.log`). Ideas and wording corrections are welcome as
+[issues](https://github.com/Koimsurai/Arke/issues) too.
 
 ## Building from source
 
