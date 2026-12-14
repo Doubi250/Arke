@@ -49,10 +49,10 @@ pub fn running(pool: &Engine, start: i64) -> Result<()> {
     let matched = mounted && arke_adp_client::verify_volume(cfg.letter, &cfg.pool).is_ok();
     let ready = adp::model::now();
     let marker = pool.home.join("boot-probe.id");
-    // Only an explicitly provisioned, separate lab is allowed to write the
-    // startup probe. The real service records local mount timing only.
+    // A lab's boot marker survives upgrades. A validation mount only accepts
+    // writes in the trial directory, so leave the root probe for activation.
     let mut verified = false;
-    if cfg.demo && matched && marker.try_exists()? {
+    if cfg.demo && matched && !pool.validating() && marker.try_exists()? {
         let token = uuid::Uuid::parse_str(std::fs::read_to_string(marker)?.trim())?;
         let sample = format!(r"{}:\boot-{token}-{}.bin", cfg.letter, uuid::Uuid::new_v4());
         let content = format!("{token} {ready}");

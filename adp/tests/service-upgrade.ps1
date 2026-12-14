@@ -87,12 +87,19 @@ try {
     $savedHash=(Get-FileHash -LiteralPath "$state\config.toml").Hash
     $letter=@('W','X','Y','Z' | Where-Object {$_ -ne $Drive -and !(Test-Path -LiteralPath ($_+':\'))})[0]
     if (!$letter) {throw 'No free test volume for an installed-service trial'}
+    # Simulate an installation originally provisioned with -Lab -BootProbe.
+    [guid]::NewGuid().ToString() | Set-Content -LiteralPath "$state\boot-probe.id" -Encoding utf8NoBOM
     & "$bin\Install-Service.ps1" -Lab -Update -Validation -Drive $letter
     $trial=Invoke-TestPool status
+    $boot=Get-Content -LiteralPath "$state\last-start.json" -Raw | ConvertFrom-Json
+    if (!$boot.verified_volume -or $boot.lab_read_write) {throw 'Root startup probe must wait for activation'}
     if (!$trial.validation_root -or $trial.pool -ne $old.pool -or $trial.volume -ne ($letter+':\') -or (Test-Path -LiteralPath $volume)) {throw 'Test mount mismatch'}
     & "$PSScriptRoot\acceptance.ps1" -Bin $bin -Drive $letter -Phase functional
     & "$PSScriptRoot\acceptance.ps1" -Bin $bin -Drive $letter -Phase cleanup
     & "$bin\Install-Service.ps1" -Lab -Update -Activate
+    $boot=Get-Content -LiteralPath "$state\last-start.json" -Raw | ConvertFrom-Json
+    if (!$boot.verified_volume -or !$boot.lab_read_write) {throw 'Lab startup probe did not resume'}
+    Wait-TestVolume {(Invoke-TestPool status).pending -eq 0}
     $s=Invoke-TestPool status
     if ($s.validation_root -or $s.volume -ne $volume -or $s.pool -ne $old.pool -or (Get-FileHash -LiteralPath "$state\config.toml").Hash -ne $savedHash -or [IO.File]::ReadAllText($queued) -cne 'queued before upgrade') {throw 'Trial changed the permanent mount or previous data'}
     Write-Host 'PASS installed-service acceptance uses a temporary drive and restores the original configuration'
