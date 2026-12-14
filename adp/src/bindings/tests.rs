@@ -56,6 +56,47 @@ fn control(a: &Agent, id: &Value, action: &str) -> Result<Value> {
     Ok(v)
 }
 #[test]
+#[ignore = "requires installed WinFsp and a free W: drive"]
+fn windows_mount_reopen_after_binding_replace() -> Result<()> {
+    let (_pool, _, p) = lab(2)?;
+    let root = PathBuf::from(format!("{}:\\", p.config().letter));
+    ensure!(!root.exists(), "test letter already in use");
+    let mut host = crate::volume::mount(p.clone())?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("synthetic");
+    fs::create_dir(&dir)?;
+    let local = dir.join("reopen.dat");
+    let mounted = root.join("Folder").join("reopen.dat");
+    p.create("/Folder", true)?;
+    let original = p.create("/Folder/reopen.dat", false)?;
+    p.write(&original.id, 0, b"paused-change", false, false)?;
+    flush(&p)?;
+    assert_eq!(fs::read(&mounted)?, b"paused-change");
+    let a = open(&p, temp.path())?;
+    let id = bind(&a, &dir, "sync", "/Folder")?;
+    check_phase(&settle(&p, &a, &id)?, "ready");
+    assert_eq!(fs::read(&mounted)?, b"paused-change");
+    // The binding writes through the service, outside the Windows cache.
+    // Reopen immediately, before the next filesystem notification tick.
+    for bytes in [&b"offline-change"[..], b"short", b"again", b"", b"restored"] {
+        fs::write(&local, bytes)?;
+        check_phase(&settle(&p, &a, &id)?, "ready");
+        assert_eq!(fs::read(&mounted)?, bytes);
+        assert_eq!(
+            fs::File::open(&mounted)?.metadata()?.len(),
+            bytes.len() as u64
+        );
+    }
+    control(&a, &id, "detach")?;
+    assert_eq!(fs::read(&mounted)?, b"restored");
+    host.stop();
+    host.unmount();
+    drop(host);
+    p.mount.cached.wait_released(&original.id)?;
+    Ok(())
+}
+
+#[test]
 fn preview_metadata_only_replay_and_convergence() -> Result<()> {
     let (_pool, _, p) = lab(2)?;
     let temp = tempfile::tempdir()?;
