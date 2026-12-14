@@ -100,11 +100,13 @@ impl Engine {
             v["offline_files"] = json!(ready);
             v["offline_total"] = json!(total);
         }
-        v["cached"] = json!(if self.dirty(&n.id).exists() {
-            n.size
-        } else {
-            self.cache_bytes(n)?
-        });
+        v["cached"] = json!(
+            if self.dirty(&n.id).exists() || self.frozen(&n.id).exists() {
+                n.size
+            } else {
+                self.cache_bytes(n)?
+            }
+        );
         if n.state != "clean" {
             use rusqlite::OptionalExtension;
             let (done,total):(i64,i64)=self.db.lock().query_row("SELECT COALESCE(sum(done),0),count(*) FROM mutations WHERE node=? AND generation=?",rusqlite::params![n.id,n.generation as i64],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -231,7 +233,7 @@ impl Engine {
         )?;
         let missing = missing
             .into_iter()
-            .filter(|n| !self.dirty(&n.id).is_file())
+            .filter(|n| !self.dirty(&n.id).is_file() && !self.frozen(&n.id).is_file())
             .map(|n| n.id)
             .collect::<Vec<_>>();
         Ok(

@@ -127,7 +127,7 @@ pub fn prepare(
     let index = metadata.join("pool.db");
     let copy = backup(&source.join("metadata/pool.db"), &index)?;
     let version = copy.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-    ensure!(version <= 2, "unsupported database");
+    ensure!(version <= 3, "unsupported database");
     let accounts = db::accounts(&copy)?.len();
     let files: i64 = copy.query_row(
         "SELECT count(*) FROM nodes WHERE deleted=0 AND dir=0",
@@ -146,7 +146,12 @@ pub fn prepare(
     )?;
     for node in &changes {
         ensure!(
-            previous.join("dirty").join(&node.id).is_file(),
+            previous.join("dirty").join(&node.id).is_file()
+                || version >= 3
+                    && previous
+                        .join("staging")
+                        .join(format!("frozen-{}", node.id))
+                        .is_file(),
             "missing legacy write data"
         );
     }

@@ -314,6 +314,8 @@ fn explicit_import_tracks_one_task_without_a_redundant_group() -> Result<()> {
 fn lost_pin_block_reopens_only_missing_bytes_and_does_not_advertise_ready() -> Result<()> {
     let (dir, d, p) = members(2)?;
     let n = put(&p, "/recover.bin", b"cached")?;
+    // Drop the whole-file optimization: exercise the legacy block layout.
+    p.release(&n.id)?;
     p.pin(&n.id, true)?;
     let cfg = (*p.config()).clone();
     let block = p.cache_file(&p.get(&n.id)?, 0);

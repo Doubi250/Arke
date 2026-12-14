@@ -2,6 +2,7 @@
 use crate::{
     db,
     engine::{Engine, persist},
+    frozen::WHOLE,
     model::*,
 };
 use anyhow::{Context, Result, ensure};
@@ -163,8 +164,33 @@ impl Engine {
         out: &mut [u8],
         reads: &OpenReads,
     ) -> Result<()> {
+        if let Some(f) = reads.lookup(n, Some(WHOLE)) {
+            return read_at(&f, part * BLOCK + skip, out);
+        }
         if let Some(f) = reads.lookup(n, Some(part)) {
             return read_at(&f, skip, out);
+        }
+        let whole = self.cache_file(n, WHOLE);
+        match fs::File::open(&whole) {
+            Ok(f) if f.metadata()?.len() == n.size => {
+                if !out.is_empty() {
+                    read_at(&f, part * BLOCK + skip, out)?;
+                    reads.remember(n, Some(WHOLE), f);
+                }
+                let touched = now();
+                self.db.lock().prepare_cached("UPDATE blocks SET touched=? WHERE node=? AND version=? AND part=-1 AND touched<?")?
+                    .execute(params![touched,n.id,n.version,touched-30000])?;
+                return Ok(());
+            }
+            Ok(_) => {
+                unlink(&whole)?;
+                self.db.lock().execute(
+                    "DELETE FROM blocks WHERE node=? AND version=? AND part=-1",
+                    params![n.id, n.version],
+                )?;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         // A slow background fill must not block an unrelated file on the same hash stripe.
         let single = {
@@ -559,7 +585,10 @@ impl Engine {
         if count == 0 {
             return Ok(vec![]);
         }
-        if n.state != "clean" || self.cache_file(n, 0).is_file() {
+        if n.state != "clean"
+            || self.cache_file(n, WHOLE).is_file()
+            || self.cache_file(n, 0).is_file()
+        {
             let mut buf = vec![0; count as usize];
             let got = self.read_content(&n.id, 0, &mut buf)?;
             buf.truncate(got);

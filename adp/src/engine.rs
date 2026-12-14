@@ -196,6 +196,7 @@ impl Engine {
             "UPDATE transfer_members SET state='queued' WHERE kind='pin' AND state='running'",
             [],
         )?;
+        self.recover_frozen(&c)?;
         self.recover_pins(&c)?;
         for mut n in db::many::<Node>(
             &c,
@@ -577,6 +578,9 @@ impl Engine {
         }
         self.copy_content(n, temp.as_file_mut())
     }
+    pub(crate) fn has_staged(&self, id: &str) -> bool {
+        self.staged.lock().contains_key(id)
+    }
     fn stage(&self, n: &Node, truncate: bool) -> Result<File> {
         ensure!(!n.dir, io(ErrorKind::IsADirectory));
         self.permit_write(&n.path)?;
@@ -586,7 +590,14 @@ impl Engine {
             let mut temp = tempfile::NamedTempFile::new_in(self.config().cache.join("dirty"))?;
             if !truncate && n.size > 0 {
                 self.space(n.size)?;
-                self.stage_base(n, &mut temp)?;
+                let frozen = self.frozen(&n.id);
+                if n.state != "clean" && frozen.try_exists()? {
+                    let _span = self.metrics.detach(n.size);
+                    let copied = std::io::copy(&mut File::open(frozen)?, temp.as_file_mut())?;
+                    ensure!(copied == n.size, "incomplete working copy");
+                } else {
+                    self.stage_base(n, &mut temp)?;
+                }
             }
             temp.as_file().sync_all()?;
             let c = self.db.lock();
@@ -824,9 +835,23 @@ impl Engine {
         if matches!(
             n.state.as_str(),
             "dirty" | "uploading" | "conflict" | "retry" | "blocked" | "replaced"
-        ) && reads.staged(&n, &self.dirty(id), offset, &mut out[..size])?
-        {
-            return Ok(size);
+        ) {
+            if reads.staged(&n, &self.dirty(id), offset, &mut out[..size])?
+                || reads.staged(&n, &self.frozen(id), offset, &mut out[..size])?
+            {
+                return Ok(size);
+            }
+            // Commit can move the file into the verified cache between
+            // metadata lookup and CreateFile. Never fetch the former remote.
+            let latest = self.get(id)?;
+            if latest.generation == n.generation && latest.state == "clean" {
+                self.read_blocks(&latest, offset, &mut out[..size], reads)?;
+                return Ok(size);
+            }
+            ensure!(
+                latest.generation == n.generation,
+                "file changed during read"
+            );
         }
         if n.remote.is_empty()
             && let Some(path) = db::import_source(&self.db.lock(), id)?

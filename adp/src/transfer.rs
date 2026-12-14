@@ -1,4 +1,6 @@
 //! Durable whole-file placement and write-back. No network calls inside a SQLite transaction.
+#[cfg(test)]
+mod versions;
 use crate::{
     cache::unlink,
     db,
@@ -552,12 +554,20 @@ impl Engine {
                 dirty.metadata()?.len() == n.size,
                 "conflict: local content length changed"
             );
-            self.space(n.size)?;
-            let _stat = self.metrics.snapshot_copy(n.size);
-            fs::copy(dirty, &snapshot)?;
-            Some(snapshot.clone())
+            if n.state == "dirty" && self.freeze(n)? {
+                Some(self.frozen(&n.id))
+            } else {
+                self.space(n.size)?;
+                let _stat = self.metrics.snapshot_copy(n.size);
+                fs::copy(dirty, &snapshot)?;
+                Some(snapshot.clone())
+            }
         };
         let result = self.submit(n, &detail, body.as_deref(), forced);
+        if result.is_err() && n.state == "dirty" && body.as_ref() == Some(&self.frozen(&n.id)) {
+            let _guard = self.writes[bucket(&n.id)].lock();
+            self.settle_frozen(&self.db.lock(), &n.id)?;
+        }
         if snapshot.exists() {
             unlink(&snapshot)?;
         }
@@ -785,9 +795,12 @@ impl Engine {
             updated.state = "clean".into();
             updated.message.clear();
         }
+        let frozen = n.state == "dirty" && body == Some(self.frozen(&n.id).as_path());
+        let keep = n.size <= self.config().cache_max || updated.pinned;
         if same
+            && !frozen
+            && keep
             && let Some(p) = body.or_else(|| staged.as_ref().map(|f| f.path()))
-            && (n.size <= self.config().cache_max || n.pinned)
         {
             let _timer = self.metrics.cache_write(n.size);
             self.cache_upload(&updated, p)?;
@@ -813,6 +826,9 @@ impl Engine {
             account.used = account.used.saturating_add(reserved as u64);
             db::put_account(&tx, &account)?;
             db::save(&tx, &updated)?;
+            if same && frozen {
+                self.register_whole(&tx, &updated, keep)?;
+            }
             tx.execute("DELETE FROM uploads WHERE node=?", [&n.id])?;
             tx.execute("DELETE FROM tickets WHERE node=?", [&n.id])?;
             db::record(&tx, &n.id, "committed", a)?;
@@ -831,11 +847,14 @@ impl Engine {
                 }
             }
             tx.commit()?;
+            if frozen {
+                self.settle_frozen(&c, &n.id)?;
+            }
             if n.state == "migrate" {
                 self.save_members(&c)?;
             }
         }
-        if same && n.state == "dirty" {
+        if same && !frozen && n.state == "dirty" {
             unlink(&self.dirty(&n.id))?;
         }
         if same

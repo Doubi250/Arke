@@ -8,7 +8,19 @@ pub fn open(file: &Path) -> Result<Connection> {
     let c = Connection::open(file)?;
     c.busy_timeout(std::time::Duration::from_secs(8))?;
     let previous = c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-    ensure!(previous <= 2, "this database requires a newer ADP");
+    ensure!(previous <= 3, "this database requires a newer ADP");
+    if matches!(previous, 1 | 2) {
+        // A pre-v3 service must not open a working set containing a frozen
+        // generation. Capture committed WAL contents before changing format.
+        let folder = file.parent().context("missing database folder")?;
+        let temp = tempfile::NamedTempFile::new_in(folder)?.into_temp_path();
+        c.backup(rusqlite::MAIN_DB, &temp, None)?;
+        let copy = Connection::open_with_flags(&temp, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let check: String = copy.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        ensure!(check == "ok", "pre-upgrade database check: {check}");
+        drop(copy);
+        temp.persist_noclobber(folder.join(format!("before-v3-{}.db", uuid())))?;
+    }
     c.execute_batch(r#"
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=FULL;
@@ -53,10 +65,15 @@ pub fn open(file: &Path) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS obj_parent ON objects(account,parent);
         CREATE TABLE IF NOT EXISTS uploads(node TEXT PRIMARY KEY,account TEXT NOT NULL,bytes INTEGER NOT NULL,
             remote TEXT NOT NULL,generation INTEGER NOT NULL,session BLOB,done INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS frozen(node TEXT PRIMARY KEY,generation INTEGER NOT NULL,
+            bytes INTEGER NOT NULL,version TEXT);
         CREATE TABLE IF NOT EXISTS blocks(node TEXT NOT NULL,version TEXT NOT NULL,part INTEGER NOT NULL,
             bytes INTEGER NOT NULL,touched INTEGER NOT NULL,PRIMARY KEY(node,version,part));
         CREATE INDEX IF NOT EXISTS pins ON nodes(account) WHERE pinned=1 AND dir=0 AND deleted=0 AND state='clean';
         CREATE INDEX IF NOT EXISTS block_lru ON blocks(touched);
+        CREATE TRIGGER IF NOT EXISTS refill_missing_whole AFTER INSERT ON blocks WHEN NEW.part>=0 BEGIN
+            DELETE FROM blocks WHERE node=NEW.node AND version=NEW.version AND part=-1;
+        END;
         CREATE TABLE IF NOT EXISTS ops(seq INTEGER PRIMARY KEY AUTOINCREMENT,ts INTEGER,node TEXT,op TEXT,detail TEXT);
         CREATE INDEX IF NOT EXISTS op_history ON ops(node,op,seq);
         CREATE TABLE IF NOT EXISTS tickets(node TEXT PRIMARY KEY,task TEXT NOT NULL);
@@ -142,6 +159,7 @@ pub fn open(file: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS evacuate(account TEXT,source TEXT, target TEXT, completed INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(account,source));
         CREATE INDEX IF NOT EXISTS by_mirror ON nodes(account,remote) WHERE deleted=0 AND key GLOB '/@accounts/*';
+        PRAGMA user_version=3;
         COMMIT;
     "#)?;
     let tx = c.unchecked_transaction()?;
