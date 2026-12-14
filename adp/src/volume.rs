@@ -67,7 +67,7 @@ pub struct Handle {
     writer: Option<u32>,
     cached: bool,
     cleaned: std::sync::atomic::AtomicBool,
-    dirs: DirBuffer,
+    dirs: parking_lot::Mutex<Option<Arc<DirBuffer>>>,
     last_read: std::sync::atomic::AtomicU64,
     prefetched: std::sync::atomic::AtomicU64,
     parts: u64,
@@ -185,7 +185,7 @@ impl Volume {
             } else {
                 0
             },
-            dirs: DirBuffer::new(),
+            dirs: Default::default(),
             reads: crate::cache::OpenReads::new(
                 opt & FILE_SEQUENTIAL_ONLY != 0 && opt & FILE_RANDOM_ACCESS == 0,
             ),
@@ -227,6 +227,28 @@ impl Volume {
         for part in first.max(prev)..tail {
             self.engine.prefetch_next(&h.id, part);
         }
+    }
+    fn build_directory(&self, view: &crate::directory::Listing) -> Result<Arc<DirBuffer>> {
+        let buffer = Arc::new(DirBuffer::new());
+        let lock = buffer.acquire(true, None)?;
+        let mut name = Vec::new();
+        let mut add = |s: &str, n: &Node| -> Result<()> {
+            name.clear();
+            name.extend(s.encode_utf16());
+            let mut entry = DirInfo::<260>::new();
+            entry.set_name_raw(name.as_slice())?;
+            *entry.file_info_mut() = self.file_info(n)?;
+            lock.write(&mut entry)
+        };
+        if let Some([here, above]) = &view.dots {
+            add(".", here)?;
+            add("..", above)?;
+        }
+        for item in view.iter() {
+            add(item.name(), item)?;
+        }
+        drop(lock);
+        Ok(buffer)
     }
     fn stat(&self, h: &Handle) -> Result<Node> {
         self.engine.get(&h.id).map_err(status)
@@ -362,23 +384,28 @@ impl FileSystemContext for Volume {
         marker: DirMarker,
         buf: &mut [u8],
     ) -> Result<u32> {
-        if let Ok(lock) = h.dirs.acquire(marker.is_none(), None) {
-            let dir = self.stat(h)?;
-            let add = |s: &str, n: &Node| -> Result<()> {
-                let mut entry = DirInfo::<260>::new();
-                entry.set_name(s)?;
-                *entry.file_info_mut() = self.file_info(n)?;
-                lock.write(&mut entry)
-            };
-            if dir.id != ROOT {
-                add(".", &dir)?;
-                add("..", &self.engine.stat(parent(&dir.path)).map_err(status)?)?;
-            }
-            for item in self.engine.directory(&dir).map_err(status)?.iter() {
-                add(item.name(), item)?;
-            }
+        // Each handle keeps its own snapshot during continuation reads.
+        let mut held = h.dirs.lock();
+        if !marker.is_none()
+            && let Some(saved) = &*held
+        {
+            return Ok(saved.read(marker, buf));
         }
-        Ok(h.dirs.read(marker, buf))
+        let dir = self.stat(h)?;
+        let view = self.engine.directory(&dir).map_err(status)?;
+        let native = match &view.formatted {
+            None => self.build_directory(&view)?,
+            Some(slot) => match slot.get() {
+                Some(cached) => cached.clone(),
+                None => {
+                    let built = self.build_directory(&view)?;
+                    slot.get_or_init(|| built).clone()
+                }
+            },
+        };
+        let count = native.read(marker, buf);
+        *held = Some(native);
+        Ok(count)
     }
     fn read(&self, h: &Handle, buf: &mut [u8], offset: u64) -> Result<u32> {
         #[cfg(test)]

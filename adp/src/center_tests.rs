@@ -681,6 +681,29 @@ fn loopback_rate_accuracy() -> Result<()> {
 }
 
 #[test]
+fn directory_reuses_only_current_children_and_dot_entries() -> Result<()> {
+    let (_dir, _drive, p) = lab(2)?;
+    let above = p.create("/above", true)?;
+    let here = p.create("/above/here", true)?;
+    let file = p.create("/above/here/item", false)?;
+    let first = p.directory(&here)?;
+    assert!(first.formatted.is_some());
+    p.basic(&above.id, 2, 0, 0)?;
+    let changed = p.directory(&here)?;
+    assert_eq!(changed.dots.as_ref().unwrap()[1].attr, 2);
+    assert!(!Arc::ptr_eq(&first, &changed));
+    p.basic(&here.id, 4, 0, 0)?;
+    let changed = p.directory(&here)?;
+    assert_eq!(changed.dots.as_ref().unwrap()[0].attr, 4);
+    p.pin(&file.id, true)?;
+    assert!(p.directory(&here)?.formatted.is_none());
+    p.pin(&file.id, false)?;
+    assert!(p.directory(&here)?.formatted.is_some());
+    assert!(p.directory(&p.stat("/")?)?.dots.is_none());
+    Ok(())
+}
+
+#[test]
 fn directory_watch_follows_commit_rollback_removal_and_moves() -> Result<()> {
     let (_dir, _drive, p) = lab(2)?;
     let left = p.create("/left", true)?;
