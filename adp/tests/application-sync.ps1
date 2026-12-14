@@ -60,6 +60,15 @@ try {
     if ((Test-Path -LiteralPath $target) -or $preview.delete -or $preview.upload -ne 5){throw 'Preview wrote data'}
     $b=Invoke-ApplicationLab apply @{token=$preview.token}
     $null=Wait-SyncLab $b.id ready {(Test-Path -LiteralPath $cloudFile) -and [IO.File]::ReadAllText($cloudFile) -eq 'start'}
+    $before=(Invoke-PoolLab info $cloudFile).version
+    $policy=Invoke-PoolLab status
+    $null=Invoke-PoolLab call transfer.control (@{pool=$status.pool;revision=$policy.transfer_policy.revision;paused=$true}|ConvertTo-Json -Compress)
+    [IO.File]::WriteAllText($localFile,'changes during background pause')
+    $paused=Wait-SyncLab $b.id background_paused { [IO.File]::ReadAllText($cloudFile) -eq 'start' }
+    if($paused.paused -or (Invoke-PoolLab info $cloudFile).version -ne $before){throw 'Background pause changed the binding or content'}
+    $policy=Invoke-PoolLab status
+    $null=Invoke-PoolLab call transfer.control (@{pool=$status.pool;revision=$policy.transfer_policy.revision;paused=$false}|ConvertTo-Json -Compress)
+    $null=Wait-SyncLab $b.id ready { [IO.File]::ReadAllText($cloudFile) -eq 'changes during background pause' }
     $timer=[Diagnostics.Stopwatch]::StartNew()
     for ($i=1;$i -le 100;$i++) {
         $saving=Join-Path $source "save.tmp"
@@ -114,7 +123,7 @@ try {
     $record=[pscustomobject]@{
         profile='lab-2';worker='no GUI';saves=100;convergence_ms=$settle;restarts=1
         external=$true;restore=$true;clean=$true;cli=(Get-FileHash -LiteralPath $cli).Hash
-        legacy=$compat
+        legacy=$compat;pause_resume=$true
         daemon=(Get-FileHash -LiteralPath "$Bin/adpd.exe").Hash
     }
     $record | ConvertTo-Json | Set-Content -LiteralPath "$out/summary.json"

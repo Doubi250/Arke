@@ -72,6 +72,27 @@ fn ioctl(path: &Path, code: u32, input: &[u8], out: &mut [u8]) -> Result<usize> 
     }
     Ok(count as usize)
 }
+#[test]
+fn a_nested_junction_is_rejected_without_following_its_target() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    let outside = temp.path().join("separate");
+    fs::create_dir(&root)?;
+    fs::create_dir(&outside)?;
+    fs::write(outside.join("foreign"), b"untouched")?;
+    let link = root.join("do-not-follow");
+    for dest in [&root, &outside] {
+        let name = dest.to_str().unwrap();
+        junction(&link, &format!(r"\??\{name}"), name)?;
+        let error = local::scan(&root, &Tree::new(), true, Mode::Sync).unwrap_err();
+        assert!(error.to_string().contains("unsupported link"));
+        assert!(local::plain(&link).is_err());
+        fs::remove_dir(&link)?;
+    }
+    assert_eq!(fs::read(outside.join("foreign"))?, b"untouched");
+    Ok(())
+}
+
 fn junction(path: &Path, target: &str, display: &str) -> Result<()> {
     let sub: Vec<_> = target.encode_utf16().collect();
     let label: Vec<_> = display.encode_utf16().collect();
@@ -248,6 +269,13 @@ impl Agent<'_> {
         Ok(())
     }
     pub fn unmap(&self, b: &mut Binding) -> Result<()> {
+        self.restore_on_volume(b, |path| fs2::available_space(path))
+    }
+    pub(super) fn restore_on_volume(
+        &self,
+        b: &mut Binding,
+        available: impl FnOnce(&Path) -> std::io::Result<u64>,
+    ) -> Result<()> {
         self.check_mapping(b)?;
         let Some(link) = b.mapped.clone() else {
             return Ok(());
@@ -263,7 +291,7 @@ impl Agent<'_> {
         fs::create_dir(&path)?;
         let files = local::scan(&b.local, &Tree::new(), true, Mode::Mapping)?;
         ensure!(
-            fs2::available_space(&path)? >= files.values().map(|e| e.bytes).sum::<u64>(),
+            available(&path)? >= files.values().map(|e| e.bytes).sum::<u64>(),
             "not enough local space"
         );
         for (name, e) in &files {

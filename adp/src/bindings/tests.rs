@@ -75,6 +75,13 @@ fn preview_metadata_only_replay_and_convergence() -> Result<()> {
     check_phase(&settle(&p, &a, &id)?, "ready");
     let n = p.stat("/folder/note")?;
     assert_eq!(n.account, "A");
+    let nested = dir.join("inner");
+    fs::create_dir(&nested)?;
+    for (path, cloud) in [(nested.as_path(), "/other"), (temp.path(), "/parent")] {
+        let preview = a.invoke("binding.preview", &json!({"local":path,"cloud":cloud}));
+        assert!(preview.is_err());
+    }
+    fs::remove_dir(&nested)?;
     for _ in 0..3 {
         check_phase(&settle(&p, &a, &id)?, "ready");
         assert_eq!(p.stat("/folder/note")?.version, n.version);
@@ -91,6 +98,56 @@ fn preview_metadata_only_replay_and_convergence() -> Result<()> {
     assert!(dir.join("note").is_file());
     assert_eq!(p.stat("/folder/note")?.size, 11);
     assert!(a.active()?.is_empty());
+    Ok(())
+}
+#[test]
+fn background_pause_is_distinct_from_disconnect_and_folder_pause() -> Result<()> {
+    let (_pool, _, p) = lab(2)?;
+    let temp = tempfile::tempdir()?;
+    let mut agent = open(&p, temp.path())?;
+    let mut ids = Vec::new();
+    for mode in ["sync", "hana"] {
+        let path = temp.path().join(mode);
+        fs::create_dir(&path)?;
+        fs::write(path.join("data"), b"start")?;
+        let b = bind(&agent, &path, mode, &format!("/{mode}"))?;
+        check_phase(&settle(&p, &agent, &b)?, "ready");
+        ids.push(b);
+    }
+    let before = p.stat("/sync/data")?.version;
+    agent.status["transfer_policy"]["paused"] = json!(true);
+    for mode in ["sync", "hana"] {
+        fs::write(temp.path().join(mode).join("data"), b"local changes")?;
+    }
+    for v in agent.cycle()?["items"].as_array().unwrap() {
+        check_phase(v, "background_paused");
+        assert_eq!(v["paused"], false);
+    }
+    agent.status["online"] = json!(false);
+    for v in agent.cycle()?["items"].as_array().unwrap() {
+        check_phase(v, "offline");
+    }
+    assert_eq!(p.stat("/sync/data")?.version, before);
+    assert_eq!(p.summary()?["pending"], 0);
+    agent.status["online"] = json!(true);
+    agent.status["transfer_policy"]["paused"] = json!(false);
+    for b in &ids {
+        check_phase(&settle(&p, &agent, b)?, "ready");
+    }
+    let current = p.stat("/sync/data")?;
+    assert_eq!(current.size, 13);
+    assert_ne!(current.version, before);
+    for b in &ids {
+        check_phase(&settle(&p, &agent, b)?, "ready");
+    }
+    assert_eq!(p.stat("/sync/data")?.version, current.version);
+    assert_eq!(
+        agent.versions(&agent.one(&ids[1])?)?["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     Ok(())
 }
 #[test]
@@ -238,7 +295,43 @@ fn mapping_pin_remount_wrong_volume_and_restore() -> Result<()> {
     fs::write(dir.join("new.txt"), b"saved")?;
     flush(&p)?;
     assert_eq!(fs::read(drive.join("test-mapping/new.txt"))?, b"saved");
+    let err = a
+        .restore_on_volume(&mut a.one(&id)?, |_| Ok(0))
+        .unwrap_err();
+    assert!(err.to_string().contains("not enough local space"));
+    assert_eq!(fs::read(dir.join("new.txt"))?, b"saved");
+    assert!(a.one(&id)?.mapped.is_some());
+    let previous = p.config().letter;
+    let other_letter = ('T'..='Z')
+        .rev()
+        .find(|ch| {
+            *ch != previous && matches!(Path::new(&format!("{}:\\", ch)).try_exists(), Ok(false))
+        })
+        .context("need a second free drive letter")?;
+    let patch = json!({"letter":other_letter});
+    let preview = p.mount_control("settings.preview", &json!({"patch":patch}))?;
+    assert_eq!(preview["mappings"], args["mappings"]);
+    assert!(
+        p.mount_control("settings.apply", &json!({"patch":patch}))
+            .is_err()
+    );
+    p.mount_control(
+        "settings.apply",
+        &json!({"patch":patch,"mappings":args["mappings"]}),
+    )?;
+    assert!(!drive.try_exists()?);
+    let a = open(&p, temp.path())?;
+    check_phase(&settle(&p, &a, &id)?, "mapped");
+    assert_eq!(fs::read(dir.join("note.txt"))?, b"mapped");
+    fs::write(dir.join("remounted.txt"), b"remounted")?;
+    flush(&p)?;
+    let moved = PathBuf::from(format!("{other_letter}:\\"));
+    assert_eq!(
+        fs::read(moved.join("test-mapping/remounted.txt"))?,
+        b"remounted"
+    );
     control(&a, &id, "detach")?;
+    assert_eq!(fs::read(dir.join("remounted.txt"))?, b"remounted");
     p.shutdown_volume();
     local::plain(&dir)?;
     assert_eq!(fs::read(dir.join("new.txt"))?, b"saved");
@@ -359,6 +452,40 @@ fn fixed_roots_rename_case_rebind_and_account_controls() -> Result<()> {
     assert_eq!(p.stat("/test/nested/Initial.txt")?.id, v.id);
     Ok(())
 }
+#[test]
+fn coalesced_wakes_and_overflow_errors_reconcile_the_complete_folder() -> Result<()> {
+    let (_pool, _, p) = lab(2)?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("documents");
+    fs::create_dir(&dir)?;
+    let a = open(&p, temp.path())?;
+    let b = bind(&a, &dir, "sync", "/overflow")?;
+    check_phase(&settle(&p, &a, &b)?, "ready");
+    let (wake, events) = std::sync::mpsc::sync_channel(1);
+    let signal = watch::on_change(wake);
+    fs::write(dir.join("not-reported.txt"), b"no hint")?;
+    signal(Err(notify::Error::generic("buffer overflow")));
+    for _ in 0..1025 {
+        signal(Ok(notify::Event::default()));
+    }
+    fs::write(dir.join("latest.txt"), b"last")?;
+    events.try_recv()?;
+    assert!(events.try_recv().is_err());
+    check_phase(&settle(&p, &a, &b)?, "ready");
+    let original = p.stat("/overflow/not-reported.txt")?;
+    assert_eq!(original.size, 7);
+    assert_eq!(p.stat("/overflow/latest.txt")?.size, 4);
+    fs::rename(&dir, temp.path().join("removed"))?;
+    signal(Err(notify::Error::generic("root unavailable")));
+    events.try_recv()?;
+    check_phase(&settle(&p, &a, &b)?, "blocked");
+    assert_eq!(
+        p.stat("/overflow/not-reported.txt")?.version,
+        original.version
+    );
+    Ok(())
+}
+
 #[test]
 fn guarded_delivery_and_dual_edit_no_silent_loss() -> Result<()> {
     use std::os::windows::fs::OpenOptionsExt;

@@ -197,10 +197,14 @@ impl<'a> Agent<'a> {
         self.peer.call("binding.report", &args)?;
         Ok(())
     }
-    pub fn ready(&self) -> bool {
-        (self.cfg.demo || self.status["mounted"] == true)
-            && self.status["online"] == true
-            && self.status["transfer_policy"]["paused"] != true
+    pub fn sync_state(&self) -> &'static str {
+        if (!self.cfg.demo && self.status["mounted"] != true) || self.status["online"] != true {
+            "offline"
+        } else if self.status["transfer_policy"]["paused"] == true {
+            "background_paused"
+        } else {
+            "ready"
+        }
     }
     pub fn preview_ticket(&self, record: &impl Serialize, sum: &str) -> Result<String> {
         let token = uuid();

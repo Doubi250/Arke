@@ -371,7 +371,8 @@ impl Agent<'_> {
             return Ok(());
         };
         let mut remote = None;
-        if self.ready() {
+        let state = self.sync_state();
+        if state == "ready" {
             let inventory = self.inventory(b, &keys)?;
             b.cloud.clone_from(&inventory.path);
             if inventory.pending > 0 {
@@ -405,7 +406,7 @@ impl Agent<'_> {
             return Ok(());
         }
         let Some(tree) = remote else {
-            b.phase = "offline".into();
+            b.phase = state.into();
             return Ok(());
         };
         if let Some(mut row) = new
@@ -592,7 +593,7 @@ impl Agent<'_> {
         dest: &Path,
     ) -> Result<(Record, Catalog, String)> {
         ensure!(
-            b.mode == Mode::Hana && self.ready(),
+            b.mode == Mode::Hana && self.sync_state() == "ready",
             "connect the archive before restoring"
         );
         let parent = dest.parent().context("choose a new local folder")?;

@@ -1,5 +1,17 @@
 _version: 2
 # Application folders and encrypted version history
+adp.app_bg_paused:
+  en: "Background sync paused"
+  zh-CN: "后台同步已暂停"
+  zh-TW: "背景同步已暫停"
+  de: "Hintergrundsync pausiert"
+  es: "Sincronización en segundo plano en pausa"
+  pt-BR: "Sincronização em segundo plano pausada"
+  ja: "バックグラウンド同期を一時停止中"
+  ru: "Фоновая синхронизация приостановлена"
+  fr: "Synchronisation en arrière-plan en pause"
+  ko: "백그라운드 동기화 일시 중지됨"
+  th: "หยุดซิงค์เบื้องหลังชั่วคราว"
 adp.app_local:
   en: "Local folder"
   zh-CN: "本地目录"

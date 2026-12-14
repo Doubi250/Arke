@@ -172,11 +172,9 @@ impl Agent<'_> {
         if b.mode == Mode::Hana {
             return self.version_sync(b);
         }
-        if !self.ready() {
-            b.set(
-                "offline",
-                json!({"reason":"background sync paused or offline"}),
-            );
+        let phase = self.sync_state();
+        if phase != "ready" {
+            b.set(phase, json!({}));
             return Ok(());
         }
         if b.mapped.is_some() {

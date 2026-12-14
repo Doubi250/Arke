@@ -14,6 +14,7 @@ pub(crate) mod panel;
 pub(crate) fn binding_phase(phase: &str) -> String {
     use rust_i18n::t;
     match phase {
+        "background_paused" => t!("adp.app_bg_paused"),
         "waiting_app" => t!("adp.app_wait_exit"),
         "waiting_key" => t!("adp.app_wait_key"),
         "missing_member" => t!("adp.app_members"),

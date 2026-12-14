@@ -14,6 +14,16 @@ impl Drop for Watch {
         let _ = self.0.try_send(());
     }
 }
+// Even a dropped batch or an overflow error must schedule a full inventory.
+// One pending wake is enough for all changes since the preceding inventory.
+pub(super) fn on_change(
+    wake: std::sync::mpsc::SyncSender<()>,
+) -> impl Fn(notify::Result<notify::Event>) {
+    move |_| {
+        let _ = wake.try_send(());
+    }
+}
+
 pub fn watch(home: &Path) -> Result<Watch> {
     let dir = state::directory(home)?;
     let db = dir.join("state.sqlite3");
@@ -60,14 +70,8 @@ pub fn watch(home: &Path) -> Result<Watch> {
                             watcher = None;
                             watched.clear();
                             if !roots.is_empty() {
-                                let tx = wake.clone();
-                                let mut changes = notify::recommended_watcher(
-                                    move |_: notify::Result<notify::Event>| {
-                                        // Includes overflow and watcher errors. Authoritative
-                                        // state always comes from the next inventory.
-                                        let _ = tx.try_send(());
-                                    },
-                                )?;
+                                let mut changes =
+                                    notify::recommended_watcher(on_change(wake.clone()))?;
                                 for root in roots {
                                     if changes.watch(&root, RecursiveMode::Recursive).is_ok() {
                                         watched.insert(root);
@@ -86,7 +90,7 @@ pub fn watch(home: &Path) -> Result<Watch> {
                             agent.process(&mut b)?;
                             wait = wait.min(match b.phase.as_str() {
                                 "queued" => 2,
-                                "waiting_app" | "blocked" | "offline" => 5,
+                                "waiting_app" | "blocked" | "offline" | "background_paused" => 5,
                                 "mapped" => 4,
                                 _ => 30,
                             });

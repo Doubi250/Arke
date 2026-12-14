@@ -572,6 +572,7 @@ fn application_folders_follow_capabilities_keyboard_and_display_scale(cx: &mut T
         crate::theme::set_dark(dark);
         for scale in [1., 1.5, 2.] {
             cx.simulate_scale_factor_change(scale);
+            assert_eq!(cx.update(|window, _| window.scale_factor()), scale);
             let width = if scale > 1. { 980. } else { 1200. };
             cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(720.)));
             settle(cx);
