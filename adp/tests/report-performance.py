@@ -22,10 +22,6 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def load(path):
-    return json.loads(path.read_text(encoding="utf-8-sig"))
-
-
 def package(path):
     digest = sha(path.read_bytes())
     require(path.with_name("SHA256SUMS").read_text().splitlines() ==
@@ -90,19 +86,43 @@ def cloud(rows, build):
     return out
 
 
+def writes(groups, build):
+    runs = [local(data, build, False) for data in groups]
+    if len(runs) == 1:
+        return runs[0]
+    require(len({r["MiB"] for r in runs}) == 1, "Write sizes differ")
+    require(len({(g["drive_type"], g["file_options"]) for g in groups}) == 1,
+            "Do not mix write modes")
+    # Warm up once per invocation. Keep every measured pair, not a median of medians.
+    ratios = [100 * r["poolW"] / r["diskW"] for g in groups for r in g["samples"][1:]]
+    return {"MiB": runs[0]["MiB"], **stats(ratios), "batches": runs}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for opt in ("package", "hot", "write", "cloud"):
-        parser.add_argument("--" + opt, type=Path, required=True)
+    parser.add_argument("--package", type=Path, required=True)
+    parser.add_argument("--hot", type=Path, required=True)
+    for opt in ("write", "cloud"):
+        parser.add_argument("--" + opt, type=Path, action="append", required=True,
+                            help="repeat in collection order for additional measurements")
     args = parser.parse_args()
     build = package(args.package)
-    results = {"T1": local(load(args.hot), build, True),
-               "T2": local(load(args.write), build, False),
-               **cloud(load(args.cloud), build)}
+    sources = {}
+
+    def measurement(label, path, index=1):
+        data = path.read_bytes()
+        digest = sha(data)
+        require(digest not in sources.values(), "Duplicate measurement file")
+        sources[label if index == 1 else f"{label}_{index}"] = digest
+        return json.loads(data.decode("utf-8-sig"))
+
+    hot = measurement("hot", args.hot)
+    batches = [measurement("write", path, i) for i, path in enumerate(args.write, 1)]
+    rounds = [row for i, path in enumerate(args.cloud, 1) for row in measurement("cloud", path, i)]
+    results = {"T1": local(hot, build, True), "T2": writes(batches, build), **cloud(rounds, build)}
     passed = all(m["pass"] for m in results.values())
     print(json.dumps({"build": build, "measurements": results, "performance_pass": passed,
-                      "sources": {k: sha(v.read_bytes()) for k, v in vars(args).items()
-                                  if k != "package"}}, indent=2, allow_nan=False))
+                      "sources": sources}, indent=2, allow_nan=False))
     return 0 if passed else 1
 
 
