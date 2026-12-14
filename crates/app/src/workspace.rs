@@ -20,6 +20,7 @@ use gpui::{
 };
 
 use crate::bench::Bench;
+use crate::chrome::ChromeExt as _;
 use crate::explorer::{Explorer, Services, StartClock, kind_icon};
 use crate::palette::LocationPalette;
 use crate::redraw::Stores;
@@ -32,6 +33,7 @@ mod drag_watch;
 mod edit_layout;
 mod events;
 mod follow_rename;
+mod grain;
 mod home_page;
 mod look;
 pub(crate) mod menuprefs;
@@ -334,6 +336,9 @@ enum Startup {
 pub(crate) struct Dividers {
     /// Dragging the sidebar edge: the live width is kept in the theme and saved on release.
     pub(crate) sidebar: bool,
+    /// The sidebar's dragged width (at 100%, 0 for the default) when the drag of its edge began:
+    /// a drag that collapses it keeps that width for when it expands again (#772).
+    sidebar_from: f32,
     /// Dragging the divider between the panes.
     panes: bool,
 }
@@ -420,6 +425,11 @@ pub(crate) struct Workspace {
     pages: pages::Pages,
     /// What this window does once settings load.
     startup: Startup,
+    /// Opened at the default place, before the settings were read: they say where it goes.
+    opened_before_settings: bool,
+    /// Opened on a folder asked for (on the command line, by another program): a first run's
+    /// welcome page opens in a tab beside it instead of over it.
+    opened_on_folder: bool,
     /// Where the title row above the panes was laid out (the active pane draws it).
     title_layout: crate::explorer::TitleLayout,
     /// Mouse buttons pressed in this window, to end presses whose release went elsewhere.
@@ -655,6 +665,8 @@ impl Workspace {
             } else {
                 Startup::Done
             },
+            opened_before_settings: bench.is_none() && !store.read(cx).loaded,
+            opened_on_folder: false,
             dividers: Dividers::default(),
             title_layout: crate::explorer::TitleLayout::default(),
             held_buttons: crate::press_guard::HeldButtons::default(),
@@ -783,7 +795,7 @@ impl Workspace {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("USERPROFILE").map_or_else(|| PathBuf::from("C:\\"), PathBuf::from)
+    crate::platform::paths::home()
 }
 
 /// Window drag area (the system handles double click to maximize); right click opens Arke's window menu.
@@ -818,7 +830,7 @@ fn drag_area_opening(
     let up = ws.clone();
     div()
         .id(id)
-        .window_control_area(WindowControlArea::Drag)
+        .caption_area(WindowControlArea::Drag)
         // Clicking empty title bar space ends path editing without blocking the window drag.
         .on_mouse_down(
             gpui::MouseButton::Left,
