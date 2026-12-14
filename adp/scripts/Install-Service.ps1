@@ -172,8 +172,11 @@ try {
     if ($BootProbe) {[guid]::NewGuid().ToString() | Set-Content -LiteralPath "$state\boot-probe.id" -Encoding utf8NoBOM}
     Set-AdpStorageAcl $state
     Set-AdpStorageAcl $initialized.cache
-    $null=New-Item -ItemType Directory -Path "$state\bridge"
-    & icacls.exe "$state\bridge" /grant ("*"+$owner+':(WD)') ("*"+$owner+':(OI)(IO)M') | Out-Null
+    # Initializing a lab opens the engine and creates this directory first.
+    $bridge=[IO.Directory]::CreateDirectory("$state\bridge")
+    if (($bridge.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        (Get-ChildItem -LiteralPath $bridge.FullName -Force)) {throw 'Expected an empty local bridge directory'}
+    & icacls.exe $bridge.FullName /grant ("*"+$owner+':(WD)') ("*"+$owner+':(OI)(IO)M') | Out-Null
     Start-Service -Name $name
     if ($From -and !$Lab) {
         $clientArgs=@('client','transfer','--from',$From)
