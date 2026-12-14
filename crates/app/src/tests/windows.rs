@@ -991,6 +991,9 @@ fn a_tab_pinned_then_closed_with_the_window_comes_back(cx: &mut TestAppContext) 
         workspaces(cx)[0]
     };
     let window = open(cx, Some(r"C:\a"));
+    // Both listings update Recent when their worker finishes. Establish the first visit
+    // before opening b, so the test is about pin restoration, not which worker wins.
+    loaded_view(cx, window, r"C:\a");
     window
         .update(cx, |ws, window, cx| {
             ws.open_tab(p(r"C:\b"), 1, true, window, cx);
