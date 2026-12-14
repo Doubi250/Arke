@@ -242,6 +242,12 @@ fn manual_pin_survives_pause_disconnect_restart_failed_item_and_cancel() -> Resu
         json!({"operation":"photos","paths":["/Photos",&a.path]}),
     )?;
     assert_eq!(ack["accepted"], 2);
+    let before = p.cache_stats()?;
+    assert_eq!(before["pending_pins"], 11);
+    assert_eq!(
+        before["local_writable"],
+        before["free"].as_u64().unwrap() - 11
+    );
     let folder = p.info(&p.get(&parent.id)?)?;
     assert_eq!(folder["offline_ready"], false);
     assert_eq!(folder["offline_files"], 0);
@@ -278,6 +284,10 @@ fn manual_pin_survives_pause_disconnect_restart_failed_item_and_cancel() -> Resu
     let summary = p.transfer_summary()?;
     assert_eq!(summary["pending"], 0);
     assert_eq!(summary["manual"]["down_bytes"], 11);
+    let after = p.cache_stats()?;
+    assert_eq!(after["pending_pins"], 0);
+    assert_eq!(after["pinned"], 11);
+    assert_eq!(after["local_writable"], after["free"]);
     assert_eq!(p.info(&p.get(&parent.id)?)?["offline_ready"], true);
     assert_eq!(p.search("offline:", 100, &AtomicBool::new(false))?.len(), 3);
     assert_eq!(p.cache_bytes(&a)?, a.size);

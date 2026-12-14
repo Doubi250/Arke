@@ -65,10 +65,44 @@ pub fn validate_destination(path: &Path, cfg: &Config) -> Result<()> {
     );
     Ok(())
 }
+/// Count only the tail of active whole-file copies. The written prefix is
+/// already charged to the volume, even before the file receives its final name.
+#[derive(Default)]
+pub(crate) struct Allocating(parking_lot::Mutex<std::collections::HashMap<PathBuf, u64>>);
+pub(crate) struct CopyClaim<'a> {
+    registry: &'a Allocating,
+    destination: PathBuf,
+}
+impl Drop for CopyClaim<'_> {
+    fn drop(&mut self) {
+        self.registry.0.lock().remove(&self.destination);
+    }
+}
+impl Allocating {
+    pub(crate) fn track(&self, dest: &Path, length: u64) -> CopyClaim<'_> {
+        self.0.lock().insert(dest.to_owned(), length);
+        CopyClaim {
+            registry: self,
+            destination: dest.to_owned(),
+        }
+    }
+    fn remaining(&self) -> Result<u64> {
+        let mut count = 0;
+        for (dest, total) in self.0.lock().iter() {
+            let written = match fs::metadata(dest) {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(e.into()),
+            };
+            count += total.saturating_sub(written);
+        }
+        Ok(count)
+    }
+}
 impl Engine {
     pub fn cache_stats(&self) -> Result<Value> {
         let cfg = self.config();
-        let mut stats = json!({"cache":cfg.cache,"limit":cfg.cache_max,"free":fs2::available_space(&cfg.cache)?,"cleanup":cfg.cleanup});
+        let mut stats = json!({"cache":cfg.cache,"limit":cfg.cache_max,"cleanup":cfg.cleanup});
         let mut used = 0u64;
         for dir in DIRS {
             let bytes = entries(&cfg.cache.join(dir))?
@@ -78,16 +112,40 @@ impl Engine {
             stats[dir] = json!(bytes);
             used += bytes;
         }
-        let c = self.db.lock();
-        let pinned:i64=c.query_row("SELECT COALESCE(sum(bytes),0) FROM blocks b JOIN nodes n ON b.node=n.id WHERE n.pinned=1 AND n.deleted=0 AND b.version=json_extract(n.data,'$.version')",[],|r|r.get(0))?;
+        // Keep retained blocks of edited files in the original pinned total.
+        // Only clean, current files have pending downloads to budget for.
+        let (pinned, remaining) = {
+            let db = self.db.lock();
+            let pinned = db.query_row(
+                "SELECT COALESCE(sum(bytes),0) FROM blocks b JOIN nodes n ON b.node=n.id
+                 WHERE n.pinned=1 AND n.deleted=0 AND b.version=json_extract(n.data,'$.version')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?;
+            let remaining = db.query_row(
+                "SELECT COALESCE(sum(MAX(0, n.size - (SELECT COALESCE(sum(bytes),0) FROM blocks b
+                    WHERE b.node=n.id AND b.version=json_extract(n.data,'$.version')))),0)
+                 FROM nodes n INDEXED BY pins WHERE n.pinned=1 AND n.dir=0 AND n.deleted=0
+                    AND n.state='clean' AND json_extract(n.data,'$.mime') NOT LIKE 'application/vnd.google-apps.%'",
+                [], |r| r.get::<_, i64>(0),
+            )?;
+            (pinned as u64, remaining as u64)
+        };
+        let copies = self.allocating.remaining()?;
+        let free = fs2::available_space(&cfg.cache)?;
+        let reclaimable = stats["clean"].as_u64().unwrap().saturating_sub(pinned)
+            + stats["thumbnails"].as_u64().unwrap();
         stats["total"] = json!(used);
+        stats["free"] = json!(free);
         stats["pinned"] = json!(pinned);
-        stats["reclaimable"] = json!(
-            stats["clean"]
-                .as_u64()
-                .unwrap()
-                .saturating_sub(pinned as u64)
-                + stats["thumbnails"].as_u64().unwrap()
+        stats["reclaimable"] = json!(reclaimable);
+        stats["retained"] = json!(used.saturating_sub(reclaimable));
+        stats["pending_pins"] = json!(remaining);
+        stats["pending_copies"] = json!(copies);
+        stats["local_writable"] = json!(
+            free.saturating_sub(cfg.min_free)
+                .saturating_sub(remaining)
+                .saturating_sub(copies)
         );
         Ok(stats)
     }

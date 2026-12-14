@@ -876,6 +876,26 @@ fn selected_binding(p: &Page<'_>, cx: &Cx<'_>, rows: &mut Vec<AnyElement>) {
             t!("adp.app_last_restore"),
             stamp(p.panel, &status["last_restore"])
         );
+        if status["pending_bytes"].is_u64() {
+            let _ = write!(
+                info,
+                "\n{} {}",
+                t!("adp.app_batch_left"),
+                size(status, "pending_bytes")
+            );
+        }
+        if let Some(start) = status["unprotected_since"].as_u64().filter(|&ms| ms > 0) {
+            let last = std::time::UNIX_EPOCH + Duration::from_millis(start);
+            let seconds = last.elapsed().unwrap_or_default().as_secs();
+            let _ = write!(
+                info,
+                "\n{}  {}:{:02}:{:02}",
+                t!("adp.app_since_copy"),
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            );
+        }
     }
     if let Some(reason) = status["reason"].as_str() {
         info.push('\n');

@@ -150,7 +150,9 @@ impl Engine {
             local.size = original.metadata()?.len();
             self.space(local.size)?;
             let mut temp = tempfile::NamedTempFile::new_in(self.config().cache.join("dirty"))?;
+            let claim = self.allocating.track(temp.path(), local.size);
             std::io::copy(&mut fs::File::open(&original)?, &mut temp)?;
+            drop(claim);
             temp.as_file().sync_all()?;
             local.mark("dirty");
             Some((local, temp))
@@ -507,7 +509,9 @@ impl Engine {
                 self.space(n.size)?;
                 let mut temp =
                     tempfile::NamedTempFile::new_in(self.config().cache.join("staging"))?;
+                let claim = self.allocating.track(temp.path(), n.size);
                 self.copy_content(&n, temp.as_file_mut())?;
+                drop(claim);
                 temp.as_file().sync_all()?;
                 let new = self.create_with(string(args, "to")?, false, None, Some(temp))?;
                 self.info(&new)

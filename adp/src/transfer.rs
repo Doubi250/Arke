@@ -565,7 +565,9 @@ impl Engine {
             } else {
                 self.space(n.size)?;
                 let _stat = self.metrics.snapshot_copy(n.size);
+                let claim = self.allocating.track(&snapshot, n.size);
                 fs::copy(dirty, &snapshot)?;
+                drop(claim);
                 Some(snapshot.clone())
             }
         };
@@ -743,7 +745,9 @@ impl Engine {
                 );
                 self.space(n.size)?;
                 let mut f = tempfile::NamedTempFile::new_in(self.config().cache.join("staging"))?;
+                let claim = self.allocating.track(f.path(), n.size);
                 self.copy_content(n, f.as_file_mut())?;
+                drop(claim);
                 ensure!(
                     hash_file(f.path())? == expected,
                     "conflict: migration bytes do not match source"

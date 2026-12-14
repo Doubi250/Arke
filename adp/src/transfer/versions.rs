@@ -65,7 +65,12 @@ fn editing_frozen_generation_preserves_both_versions_and_receipts() -> Result<()
                 p.truncate(&id, 2)?;
             }
             _ => {
+                let before = p.metrics.snapshot()["space"].clone();
                 p.write(&id, 0, b"+x", true, false)?;
+                let after = p.metrics.snapshot()["space"].clone();
+                // The old four bytes and the two appended bytes must fit together.
+                assert_eq!(after["calls"], before["calls"].as_u64().unwrap() + 1);
+                assert_eq!(after["bytes"], before["bytes"].as_u64().unwrap() + 6);
             }
         }
         assert_eq!(fs::read(&frozen)?, b"V111");

@@ -82,6 +82,7 @@ pub struct Engine {
     pub last_view: AtomicI64,
     pub(crate) handles: Mutex<HashMap<String, u32>>,
     space_budget: Mutex<Option<(std::time::Instant, PathBuf, u64, u64)>>,
+    pub(crate) allocating: crate::cache_move::Allocating,
     staged: Mutex<HashMap<String, (Arc<Stage>, u64)>>,
     pub(crate) active: Mutex<HashSet<String>>,
     pub(crate) synchronizing: Mutex<HashSet<String>>,
@@ -155,6 +156,7 @@ impl Engine {
             last_view: AtomicI64::new(0),
             handles: Mutex::default(),
             space_budget: Mutex::default(),
+            allocating: Default::default(),
             staged: Mutex::default(),
             active: Mutex::default(),
             synchronizing: Mutex::default(),
@@ -639,7 +641,7 @@ impl Engine {
     pub(crate) fn has_staged(&self, id: &str) -> bool {
         self.staged.lock().contains_key(id)
     }
-    fn stage(&self, n: &Node, truncate: bool) -> Result<File> {
+    fn stage(&self, n: &Node, truncate: bool, growth: u64) -> Result<File> {
         ensure!(!n.dir, io(ErrorKind::IsADirectory));
         self.permit_write(&n.path)?;
         {
@@ -648,10 +650,13 @@ impl Engine {
             db::writable(&c, n)?;
         }
         let path = self.dirty(&n.id);
-        if !path.exists() || matches!(n.state.as_str(), "clean" | "rename") {
+        let create = !path.exists() || matches!(n.state.as_str(), "clean" | "rename");
+        let base = if create && !truncate { n.size } else { 0 };
+        self.space(base.saturating_add(growth))?;
+        if create {
             let mut temp = tempfile::NamedTempFile::new_in(self.config().cache.join("dirty"))?;
-            if !truncate && n.size > 0 {
-                self.space(n.size)?;
+            if base > 0 {
+                let _copy = self.allocating.track(temp.path(), base);
                 let frozen = self.frozen(&n.id);
                 if n.state != "clean" && frozen.try_exists()? {
                     let _span = self.metrics.detach(n.size);
@@ -679,12 +684,14 @@ impl Engine {
     /// Windows issues many small paging writes for one application save. The
     /// first dirty generation is committed before any bytes change. The actual
     /// length remains recoverable from the staging file even before Flush.
-    fn stage_open(&self, n: &Node, truncate: bool) -> Result<Arc<Stage>> {
-        if let Some((file, _)) = self.staged.lock().get(&n.id) {
-            return Ok(file.clone());
+    fn stage_open(&self, n: &Node, truncate: bool, growth: u64) -> Result<Arc<Stage>> {
+        let open = self.staged.lock().get(&n.id).map(|(file, _)| file.clone());
+        if let Some(file) = open {
+            self.space(growth)?;
+            return Ok(file);
         }
         let f = Arc::new(Stage {
-            file: self.stage(n, truncate)?,
+            file: self.stage(n, truncate, growth)?,
             direct: Default::default(),
         });
         if n.state == "dirty" {
@@ -719,8 +726,7 @@ impl Engine {
             .checked_add(count as u64)
             .filter(|&v| v <= i64::MAX as u64)
             .context("write beyond volume limit")?;
-        self.space(end.saturating_sub(n.size))?;
-        let f = self.stage_open(&n, false)?;
+        let f = self.stage_open(&n, false, end.saturating_sub(n.size))?;
         let _timer = self.metrics.stage_write(count as u64);
         if (count | offset as usize) & 4095 == 0 {
             let _span = self.metrics.aligned(count as u64);
@@ -736,8 +742,7 @@ impl Engine {
         let _stat = self.metrics.resize(0);
         let _guard = self.writes[bucket(id)].lock();
         let mut n = self.get(id)?;
-        self.space(size.saturating_sub(n.size))?;
-        let f = self.stage_open(&n, size == 0)?;
+        let f = self.stage_open(&n, size == 0, size.saturating_sub(n.size))?;
         f.file.set_len(size)?;
         self.staged.lock().insert(id.to_owned(), (f, size));
         n.size = size;
@@ -791,8 +796,7 @@ impl Engine {
             .checked_add(count as u64)
             .context("write beyond volume limit")?;
         ensure!(end <= i64::MAX as u64, io(ErrorKind::InvalidInput));
-        self.space(end.saturating_sub(n.size))?;
-        let mut f = self.stage(&n, false)?;
+        let mut f = self.stage(&n, false, end.saturating_sub(n.size))?;
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(&bytes[..count])?;
         Ok((count, self.finish_write(id, f.metadata()?.len())?))
@@ -800,8 +804,7 @@ impl Engine {
     pub fn truncate(&self, id: &str, size: u64) -> Result<Node> {
         let _guard = self.writes[bucket(id)].lock();
         let n = self.get(id)?;
-        self.space(size.saturating_sub(n.size))?;
-        let f = self.stage(&n, size == 0)?;
+        let f = self.stage(&n, size == 0, size.saturating_sub(n.size))?;
         f.set_len(size)?;
         self.finish_write(id, size)
     }

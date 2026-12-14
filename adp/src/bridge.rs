@@ -132,7 +132,9 @@ impl Engine {
         );
         self.space(meta.len())?;
         let mut temp = tempfile::NamedTempFile::new_in(self.config().cache.join("staging"))?;
+        let claim = self.allocating.track(temp.path(), meta.len());
         std::io::copy(&mut src, temp.as_file_mut())?;
+        drop(claim);
         temp.as_file().sync_all()?;
         match method {
             "binding.put" => self.application_input(args, temp),
