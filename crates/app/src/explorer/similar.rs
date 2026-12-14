@@ -292,6 +292,8 @@ impl Explorer {
                 self.similar.open = Some(self.query.clone());
                 if self.search.global {
                     self.run_global(cx);
+                } else if let Some(root) = self.pool_search_root() {
+                    self.run_pool_query(Some(root), cx);
                 } else if self.search.root.is_some() {
                     self.search.service.set_parsed(self.search_query());
                 }
@@ -299,7 +301,7 @@ impl Explorer {
             Some((_, SimilarRow::Open)) => {
                 self.similar.open = None;
                 self.drop_similar_hits();
-                if self.search.global {
+                if self.search.global || self.pool_search_root().is_some() {
                     // A query in flight would bring them back.
                     self.pc_query.cancel();
                 } else if self.search.root.is_some() {

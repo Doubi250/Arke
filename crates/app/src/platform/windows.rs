@@ -914,7 +914,10 @@ impl Shell for WinShell {
             kind: PlaceKind::Cloud,
         }));
 
-        let pool = crate::adp::add_places(&mut places);
+        // Insert the pool (and any account shortcuts) in the drive-letter
+        // sequence shared by Home and the sidebar, without probing it twice.
+        let mut pool_places = Vec::new();
+        let pool = crate::adp::add_places(&mut pool_places);
         let mask = listed_drives();
         // Removable drives left out for having no disk, logged when that set changes.
         let mut hidden = 0u32;
@@ -923,7 +926,11 @@ impl Shell for WinShell {
         let mut discs = Vec::new();
         for i in 0..26u8 {
             let letter = char::from(b'A' + i);
-            if mask & (1 << i) == 0 || pool == Some(letter) {
+            if pool == Some(letter) {
+                places.append(&mut pool_places);
+                continue;
+            }
+            if mask & (1 << i) == 0 {
                 continue;
             }
             let started = std::time::Instant::now();

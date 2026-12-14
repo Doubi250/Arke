@@ -607,6 +607,32 @@ fn pin_failure_rolls_back_and_changed_remote_bytes_are_not_cached() -> Result<()
 }
 
 #[test]
+fn native_cloud_search_matches_before_limit_and_never_recalls() -> Result<()> {
+    use serde_json::json;
+    let (_tmp, _d, p) = members(2)?;
+    put(&p, "/unrelated.txt", b"skip")?;
+    let n = put(&p, "/项目报告.txt", b"remote")?;
+    p.release(&n.id)?;
+    let a = std::sync::atomic::AtomicBool::new(false);
+    let search = |text: &str, similar: bool| {
+        p.dispatch(
+            "search.query",
+            &json!({"query":"cloud:", "arke":text, "similar":similar, "limit":1}),
+            &a,
+        )
+    };
+    for text in ["项目报告", "xmbg", "xiangmubaogao", "XMBG ext:txt"] {
+        assert_eq!(search(text, false)?[0]["id"], n.id, "{text}");
+        assert_eq!(search(text, true)?, json!([]));
+    }
+    assert_eq!(search("xmbg ext:pdf", false)?, json!([]));
+    assert_eq!(search("xbg", false)?, json!([]));
+    assert_eq!(search("xbg", true)?[0]["id"], n.id);
+    assert_eq!(p.cache_bytes(&n)?, 0);
+    Ok(())
+}
+
+#[test]
 fn scoped_queries_and_directory_badges_do_not_hydrate_content() -> Result<()> {
     use serde_json::json;
     let (_tmp, _d, p) = members(2)?;

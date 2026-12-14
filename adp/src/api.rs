@@ -73,6 +73,7 @@ impl Engine {
         Ok(
             json!({"volume":format!("{}:\\",self.config().letter),"pool":self.config().pool,"demo":self.config().demo,"online":self.online(),
             "mounted":self.mounted(),"mount_error":self.mount_error(),"service":self.service,"settings": &*self.config(),
+            "arke_search":true,
             "validation_root":self.validation.as_ref().map(|t| self.config().windows_path(&t.root)),
             "owner":self.owner,"evacuate":evacuation,"accounts":rows,"files":count,"pending":pending,"conflicts":conflicts,
             "capacity":accounts.iter().map(|a|a.capacity).sum::<u64>(),
@@ -510,11 +511,27 @@ impl Engine {
                 ensure!(self.online() && !n.deleted, "unavailable");
                 self.drive.revisions(&n.account, &n.remote)
             }
-            "search.query" => Ok(json!(self.search_under(
+            "search.query" => Ok(json!(self.search_filtered(
                 string(args, "query")?,
                 args["limit"].as_u64().unwrap_or(200) as usize,
                 args["root"].as_str(),
                 args["hidden"] != false,
+                args["arke"].as_str().map(|text| {
+                    use arke_core::index_query::{Clock, NameMatch, Query};
+                    let now = jiff::Zoned::now();
+                    let clock = Clock {
+                        now: now.timestamp().as_second(),
+                        utc_offset: i64::from(now.offset().seconds()),
+                    };
+                    Query {
+                        names: if args["similar"] == true {
+                            NameMatch::Similar
+                        } else {
+                            NameMatch::Exact
+                        },
+                        ..Query::parse(text, clock)
+                    }
+                }),
                 cancel
             )?)),
             "transfer.list" => {

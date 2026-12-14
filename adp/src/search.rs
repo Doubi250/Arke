@@ -1,6 +1,7 @@
 //! In-memory file name search. SQLite remains authoritative for display and access decisions.
 use crate::{db, engine::Engine, model::*};
 use anyhow::{Context, Result, ensure};
+use arke_core::{index::PathMatcher, index_query::Query};
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -205,6 +206,17 @@ impl Engine {
         hidden: bool,
         cancel: &AtomicBool,
     ) -> Result<Vec<Hit>> {
+        self.search_filtered(q, limit, root, hidden, None, cancel)
+    }
+    pub(crate) fn search_filtered(
+        &self,
+        q: &str,
+        limit: usize,
+        root: Option<&str>,
+        hidden: bool,
+        native: Option<Query>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Hit>> {
         let prefix = root
             .map(|path| {
                 self.config()
@@ -243,14 +255,25 @@ impl Engine {
         let mut found = Vec::new();
         let mut seen = HashSet::new();
         let mut candidates = vec![];
-        let resolve = |rows: &mut Vec<(i64, u32)>,
-                       out: &mut Vec<Hit>,
-                       seen: &mut HashSet<String>|
+        // Score names in the in-memory catalogue before applying the result limit.
+        // Queries with a parent component also need the full path from SQLite.
+        let mut matcher = native.as_ref().and_then(PathMatcher::new);
+        let mut path_matcher = if native
+            .as_ref()
+            .is_some_and(|q| q.text.contains(['/', '\\']))
+        {
+            matcher.take()
+        } else {
+            None
+        };
+        let mut resolve = |rows: &mut Vec<(i64, u32)>,
+                           out: &mut Vec<Hit>,
+                           seen: &mut HashSet<String>|
          -> Result<()> {
             let c = self.db.lock();
             let mut stmt =
                 c.prepare_cached("SELECT data FROM nodes WHERE rowid=? AND deleted=0")?;
-            for (row, score) in rows.drain(..) {
+            for (row, mut score) in rows.drain(..) {
                 let mut result = stmt.query([row])?;
                 let Some(raw) = result.next()? else { continue };
                 let n: Node = serde_json::from_str(raw.get_ref(0)?.as_str()?)?;
@@ -267,10 +290,20 @@ impl Engine {
                     .is_some_and(|p| !lower(&n.path).starts_with(p))
                     || (!hidden && n.attr & 2 != 0)
                     || !f.matches(&n)
+                    || native.as_ref().is_some_and(|query| {
+                        !query.accepts(n.name(), n.dir, n.size, n.modified / 1000)
+                    })
                     || !f.content.is_empty()
                         && !content.contains(&(n.account.clone(), n.remote.clone()))
                 {
                     continue;
+                }
+                let path = self.config().windows_path(&n.path);
+                if let Some(m) = &mut path_matcher {
+                    let Some((value, _)) = m.matches(std::path::Path::new(&path)) else {
+                        continue;
+                    };
+                    score = value;
                 }
                 if f.star || f.shared {
                     let Some(o) = db::object(&c, &n.account, &n.remote)? else {
@@ -291,7 +324,7 @@ impl Engine {
                         .collect::<rusqlite::Result<_>>()?;
                 }
                 out.push(Hit {
-                    path: self.config().windows_path(&n.path),
+                    path,
                     id: n.id,
                     directory: n.dir,
                     size: n.size,
@@ -326,7 +359,13 @@ impl Engine {
             if idx % 1024 == 0 && cancel.load(Ordering::Relaxed) {
                 return Ok(vec![]);
             }
-            if let Some(score) = f.score(name) {
+            if let Some(mut score) = f.score(name) {
+                if let Some(m) = &mut matcher {
+                    let Some((value, _)) = m.matches(std::path::Path::new(name)) else {
+                        continue;
+                    };
+                    score = value;
+                }
                 candidates.push((*row, score));
                 if candidates.len() >= 128 {
                     resolve(&mut candidates, &mut found, &mut seen)?;

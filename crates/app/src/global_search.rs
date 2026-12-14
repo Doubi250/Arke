@@ -815,27 +815,6 @@ fn query_indexes(
         history,
     } = indexes;
     let mounted = crate::adp::mounted();
-    let cloud = if mounted {
-        let targeted = crate::adp::targeted(query);
-        let hits = crate::adp::search(query, limit, None, false, cancel).unwrap_or_else(|err| {
-            if !cancel.load(Ordering::Relaxed) {
-                log::warn!("ADP search: {err}");
-            }
-            Vec::new()
-        });
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        if targeted {
-            return Some(Found {
-                exact: hits,
-                similar: None,
-            });
-        }
-        hits
-    } else {
-        Vec::new()
-    };
     let signals = rank_signals(history.clone());
     let clock = crate::platform::sys::clock();
     // Top hits from each index, merged and ordered by match quality, then by what the user opens
@@ -857,8 +836,10 @@ fn query_indexes(
         if mounted {
             hits.retain(|hit| !crate::adp::contains(&hit.path));
             extra.retain(|hit| !crate::adp::contains(&hit.path));
-            if names == NameMatch::Exact {
-                hits.extend_from_slice(&cloud);
+            match crate::adp::search(query, limit, None, false, names, cancel) {
+                Ok(cloud) => hits.extend(cloud),
+                Err(_) if cancel.load(Ordering::Relaxed) => return None,
+                Err(err) => log::warn!("ADP search: {err}"),
             }
         }
         let parsed = iq::Query {
@@ -912,13 +893,15 @@ pub(crate) fn search_published(
     cancel: &AtomicBool,
 ) -> Result<Vec<IndexHit>, NotSearchable> {
     if crate::adp::targeted(query) && crate::adp::mounted() {
-        return crate::adp::search(query, limit, None, false, cancel).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                NotSearchable::Cancelled
-            } else {
-                NotSearchable::Off
-            }
-        });
+        return crate::adp::search(query, limit, None, false, NameMatch::Exact, cancel).map_err(
+            |e| {
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    NotSearchable::Cancelled
+                } else {
+                    NotSearchable::Off
+                }
+            },
+        );
     }
     let local = LOCAL_SERVICE.read().upgrade().ok_or(NotSearchable::Off)?;
     if local.status().count.is_none() {
