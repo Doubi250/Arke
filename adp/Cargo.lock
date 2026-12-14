@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "arke-core"
-version = "0.12.3"
+version = "0.13.0"
 dependencies = [
  "aho-corasick",
  "arke-formats",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "arke-formats"
-version = "0.12.3"
+version = "0.13.0"
 dependencies = [
  "jiff",
  "log",
