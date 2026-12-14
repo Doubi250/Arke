@@ -321,6 +321,11 @@ impl Engine {
             | "settings.apply" => self.mount_control(method, args),
             "doctor" => self.doctor(),
             "metrics.snapshot" => Ok(self.metrics.snapshot()),
+            "metrics.db.start" if self.config().demo => {
+                self.db.trace.start();
+                Ok(ok)
+            }
+            "metrics.db.finish" if self.config().demo => Ok(self.db.trace.finish()),
             "cache.stats" => self.cache_stats(),
             "cache.clean" => self.clean_cache(),
             "cache.relocate" => {

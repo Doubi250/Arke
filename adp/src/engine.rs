@@ -3,7 +3,7 @@
 use crate::{db, model::*, provider::Drive};
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -68,7 +68,8 @@ pub struct Engine {
     pub storage: parking_lot::RwLock<()>,
     pub home: PathBuf,
     pub(crate) metrics: crate::metrics::Metrics,
-    pub db: Mutex<Connection>,
+    pub db: crate::database::Database,
+    pub(crate) directory: crate::directory::Directory,
     pub(crate) names: Mutex<crate::search::Names>,
     pub drive: Arc<dyn Drive>,
     pub events: Arc<crate::events::Events>,
@@ -123,6 +124,7 @@ impl Engine {
             fs::create_dir_all(cfg.cache.join(k))?;
         }
         let c = db::open(&home.join("metadata/pool.db"))?;
+        crate::directory::watch(&c)?;
         let online = Arc::new(AtomicBool::new(!home.join("handoff.pending").exists()));
         let stop = Arc::new(AtomicBool::new(false));
         let events = Arc::new(crate::events::Events::default());
@@ -138,7 +140,8 @@ impl Engine {
             cfg: parking_lot::RwLock::new(Arc::new(cfg)),
             home: home.to_owned(),
             metrics: Default::default(),
-            db: Mutex::new(c),
+            db: crate::database::Database::new(c),
+            directory: Default::default(),
             names: Mutex::default(),
             drive,
             events,
@@ -279,7 +282,7 @@ impl Engine {
         }
     }
     pub fn stat(&self, path: &str) -> Result<Node> {
-        let mut n = db::resolve(&self.db.lock(), &self.config().path(path)?)?;
+        let mut n = db::resolve(&self.db.at("lookup"), &self.config().path(path)?)?;
         if let Some((_, size)) = self.staged.lock().get(&n.id) {
             n.size = *size;
         }
@@ -287,7 +290,7 @@ impl Engine {
     }
     pub fn get(&self, id: &str) -> Result<Node> {
         let _stat = self.metrics.node(0);
-        let mut n = db::node(&self.db.lock(), id)?;
+        let mut n = db::node(&self.db.at("node"), id)?;
         if let Some((_, size)) = self.staged.lock().get(id) {
             n.size = *size
         }

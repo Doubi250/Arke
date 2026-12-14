@@ -63,11 +63,11 @@ public sealed class AllocationMeter : IDisposable {
                     throw new IOException("Unexpected sparse or compressed file");
                 // Zero requested access allows metadata queries while CopyFile
                 // owns the exclusive data handle in the old release.
-                using var h = CreateFileW(p,0,7,IntPtr.Zero,3,0,IntPtr.Zero);
+                using var h = CreateFileW(@"\\?\" + Path.GetFullPath(p),0,7,IntPtr.Zero,3,0,IntPtr.Zero);
                 if(h.IsInvalid) {
                     var code = Marshal.GetLastWin32Error();
                     if (code == 2) continue;
-                    throw new Win32Exception(code, $"Metadata open failed for {p}");
+                    throw new Win32Exception(code, $"Metadata open failed ({code}) for {p}");
                 }
                 if (!QueryId(h,18,out FileId id,Marshal.SizeOf<FileId>())) throw new Win32Exception();
                 if (!ids.Add(id)) continue;

@@ -175,8 +175,7 @@ impl Engine {
                 Ok(false) => {}
                 Err(e) => eprintln!("offline batch: {e:#}"),
             }
-            self.pin_wake
-                .wait_for(&mut self.db.lock(), Duration::from_millis(750));
+            self.db.wait(&self.pin_wake, Duration::from_millis(750));
         }
     }
     pub(crate) fn pin_next(&self) -> Result<bool> {

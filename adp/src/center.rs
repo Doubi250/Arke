@@ -73,11 +73,29 @@ fn page<'a>(
         "next":(end<len).then(||json!({"offset":end,"revision":revision}))})
 }
 
-// A single immutable projection per pool. SQLite's change counter includes
-// rollbacks, so a failed write may evict the projection but cannot resurrect
-// an old row. Live rates are intentionally joined only at query time.
+// Only changed identities are projected under the SQL lock. The temporary
+// log participates in rollback and is bounded even when the UI stays hidden.
+type Rows = Arc<Vec<Arc<Task>>>;
 #[derive(Default)]
-pub(crate) struct TaskCache(parking_lot::Mutex<Option<(u64, Arc<Vec<Task>>)>>);
+pub(crate) struct TaskCache(parking_lot::Mutex<Option<Rows>>);
+
+const FULL_REFRESH: usize = 512;
+fn watch_tasks(c: &rusqlite::Connection) -> Result<()> {
+    c.execute_batch("CREATE TEMP TABLE IF NOT EXISTS task_delta(node TEXT PRIMARY KEY)")?;
+    for (table, column) in [
+        ("nodes", "id"),
+        ("uploads", "node"),
+        ("blocks", "node"),
+        ("transfer_members", "node"),
+    ] {
+        for (action, source) in [("INSERT", "NEW"), ("DELETE", "OLD"), ("UPDATE", "NEW")] {
+            c.execute_batch(&format!("CREATE TEMP TRIGGER IF NOT EXISTS watch_{table}_{action}
+                AFTER {action} ON main.{table} WHEN (SELECT count(*) FROM task_delta)<{FULL_REFRESH}
+                BEGIN INSERT INTO task_delta VALUES({source}.{column}) ON CONFLICT(node) DO NOTHING; END;"))?;
+        }
+    }
+    Ok(())
+}
 
 struct Task {
     id: String,
@@ -184,32 +202,62 @@ fn eta(total: u64, done: u64, rate: u64) -> Option<u64> {
     (rate > 0 && total > done).then(|| (total - done).div_ceil(rate))
 }
 impl Engine {
-    fn tasks(&self) -> Result<Arc<Vec<Task>>> {
-        let c = self.db.lock();
-        let revision = c.total_changes();
-        if let Some((rev, items)) = &*self.task_cache.0.lock()
-            && *rev == revision
+    fn tasks(&self) -> Result<Rows> {
+        let mut snapshot = self.task_cache.0.lock();
+        let c = self.db.at("queue");
+        if snapshot.is_none() {
+            watch_tasks(&c)?;
+        }
+        let changed = c
+            .prepare_cached("SELECT node FROM task_delta")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        if changed.is_empty()
+            && let Some(rows) = snapshot.as_ref()
         {
-            return Ok(items.clone());
+            return Ok(rows.clone());
         }
-        let mut items = Self::query_tasks(&c)?;
+        let sql = self.db.trace.time("queue", "sql");
+        let incremental = snapshot.is_some() && changed.len() < FULL_REFRESH;
+        let mut items = Self::query_tasks(&c, incremental)?;
+        c.execute("DELETE FROM task_delta", [])?;
+        drop(sql);
         drop(c);
-        items.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        let items = Arc::new(items);
-        let mut slot = self.task_cache.0.lock();
-        if slot.as_ref().is_none_or(|(rev, _)| *rev <= revision) {
-            *slot = Some((revision, items.clone()));
+        let _sort = self.db.trace.time("queue", "sort");
+        let rows = snapshot.get_or_insert_with(Default::default);
+        let cache = Arc::make_mut(rows);
+        if incremental {
+            cache.retain(|row| !changed.contains(&row.id));
+            cache.append(&mut items);
+        } else {
+            *cache = items;
         }
-        Ok(items)
+        cache.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        Ok(rows.clone())
     }
 
-    fn query_tasks(c: &rusqlite::Connection) -> Result<Vec<Task>> {
+    fn query_tasks(c: &rusqlite::Connection, incremental: bool) -> Result<Vec<Arc<Task>>> {
         // The common case scans outstanding rows and pins, never the entire namespace.
-        let mut sql=c.prepare_cached(r#"
+        let (start, outstanding, members, pins) = if incremental {
+            (
+                "WITH affected AS MATERIALIZED (SELECT n.* FROM task_delta d CROSS JOIN nodes n ON n.id=d.node)",
+                "affected n",
+                "affected n CROSS JOIN transfer_members m ON m.node=n.id",
+                "affected n",
+            )
+        } else {
+            (
+                "",
+                "nodes n INDEXED BY outstanding",
+                "transfer_members m JOIN nodes n ON n.id=m.node",
+                "nodes n INDEXED BY pins",
+            )
+        };
+        let mut sql=c.prepare_cached(&format!(r#"{start}
             SELECT n.id,json_extract(n.data,'$.path'),coalesce(u.account,n.account),json_extract(n.data,'$.generation'),
              'upload',coalesce(m.batch,''),coalesce(m.title,''),n.state,json_extract(n.data,'$.message'),
              n.dir,n.size,coalesce(u.done,0)
-            FROM nodes n INDEXED BY outstanding
+            FROM {outstanding}
             LEFT JOIN uploads u ON u.node=n.id AND u.generation=json_extract(n.data,'$.generation')
             LEFT JOIN transfer_members m ON m.node=n.id AND m.kind='upload'
             WHERE n.state NOT IN ('clean','trashed','removed','replaced')
@@ -217,16 +265,16 @@ impl Engine {
             SELECT n.id,json_extract(n.data,'$.path'),n.account,m.generation,m.kind,m.batch,m.title,m.state,m.error,
              n.dir,n.size,CASE WHEN m.state='done' THEN n.size ELSE
                (SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=n.id AND version=m.version) END
-            FROM transfer_members m JOIN nodes n ON n.id=m.node
+            FROM {members}
             WHERE (m.kind='pin' AND n.state='clean') OR (m.kind='upload' AND m.state='done' AND n.state='clean')
             UNION ALL
             SELECT n.id,json_extract(n.data,'$.path'),n.account,json_extract(n.data,'$.generation'),
              'refill','','','queued','',0,n.size,
              (SELECT coalesce(sum(bytes),0) FROM blocks WHERE node=n.id AND version=json_extract(n.data,'$.version')) cached
-            FROM nodes n INDEXED BY pins WHERE n.pinned=1 AND n.dir=0 AND n.deleted=0 AND n.state='clean'
+            FROM {pins} WHERE n.pinned=1 AND n.dir=0 AND n.deleted=0 AND n.state='clean'
              AND NOT EXISTS(SELECT 1 FROM transfer_members WHERE node=n.id AND kind='pin')
              AND json_extract(n.data,'$.mime') NOT LIKE 'application/vnd.google-apps.%' AND n.size>cached
-        "#)?;
+        "#))?;
         let mut items = vec![];
         let mut rows = sql.query([])?;
         while let Some(r) = rows.next()? {
@@ -234,7 +282,7 @@ impl Engine {
             let generation = r.get::<_, i64>(3)? as u64;
             let kind: String = r.get(4)?;
             let key = format!("{kind}:{id}:{generation}");
-            items.push(Task {
+            items.push(Arc::new(Task {
                 id,
                 key,
                 generation,
@@ -248,11 +296,12 @@ impl Engine {
                 dir: r.get(9)?,
                 size: r.get::<_, i64>(10)? as u64,
                 done: r.get::<_, i64>(11)? as u64,
-            });
+            }));
         }
         Ok(items)
     }
     pub(crate) fn transfer_page(&self, args: &Value) -> Result<Value> {
+        let _total = self.db.trace.time("queue", "total");
         let config = self.config();
         let rates = Rates {
             bg: self.traffic.files(Lane::Background),

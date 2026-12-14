@@ -806,7 +806,7 @@ impl Engine {
             self.cache_upload(&updated, p)?;
         }
         {
-            let c = self.db.lock();
+            let c = self.db.at("upload");
             let tx = c.unchecked_transaction()?;
             if n.state == "migrate" {
                 tx.execute(
@@ -846,7 +846,10 @@ impl Engine {
                     db::save(&tx, &folder)?;
                 }
             }
-            tx.commit()?;
+            {
+                let _span = self.db.trace.time("upload", "commit");
+                tx.commit()?;
+            }
             if frozen {
                 self.settle_frozen(&c, &n.id)?;
             }
