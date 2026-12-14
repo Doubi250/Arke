@@ -54,6 +54,10 @@ $old=Join-Path $env:LOCALAPPDATA 'ArkeDrivePool'
 
 ## 验收安装和回退
 
+已有系统服务可在维护时段从解压并校验的候选包运行 `Install-Service.ps1 -Update -Validation -Drive W`。原盘会暂时撤下。要求空闲测试盘符、两个完整授权的就绪账号、在线、本地优先、后台运行、无文件占用及未传任务。脚本先备份索引、原程序与配置。临时盘符仅在验收会话生效，写入限定在随机验收根，暂停对额外 Windows 用户的授权。
+
+完成[同包验收](testing.md#同包实号验收)后，从同一包执行 `Install-Service.ps1 -Update -Activate`。激活校验两个程序的哈希和清理回执，恢复原盘符与访问配置。中断时先检查服务、回执和待写状态，勿手工删掉验收标记。
+
 维护者可先在同机用空闲盘符和旧版停写副本做受限验收。使用 `Install-Service.ps1 -Validation -From <旧目录> -Drive W`。服务生成随机根，限制盘符写入范围。按[测试手册](testing.md)验证后，必须核对样本已进入回收站、队列已清空，再在设置切回目标盘符，用原包 `Install-Service.ps1 -Update -Activate` 启用正常写入。随后从原包 `Install.ps1 -Service` 安装对应桌面程序。新建的独立服务不能直接覆盖已存在的服务目录。
 
 - 尚未产生新业务写入时，先确认服务没有待处理操作。使用 `Remove-Service.ps1`（已完整安装桌面时用 `Uninstall.ps1`）保留服务资料，确保新后台与自启动均停止。将原用户目录中保留的 `config.pre-service.toml` 恢复为 `config.toml`，配套原缓存、原数据库和旧版程序启动。需要时用原身份重新授权并重新索引。
