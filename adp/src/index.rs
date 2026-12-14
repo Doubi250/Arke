@@ -353,7 +353,7 @@ impl Engine {
                 break;
             }
         }
-        Ok(())
+        self.finish_projections(&a)
     }
     pub fn bind_folder(&self, path: &str, alias: &str) -> Result<()> {
         let c = self.db.lock();

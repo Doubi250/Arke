@@ -121,7 +121,7 @@ fn windows_mount() -> Result<()> {
     Ok(())
 }
 
-fn members(count: usize) -> Result<(tempfile::TempDir, Arc<Lab>, Arc<Engine>)> {
+pub(super) fn members(count: usize) -> Result<(tempfile::TempDir, Arc<Lab>, Arc<Engine>)> {
     let (tmp, d, p) = lab(0)?;
     for i in 0..count {
         let a = ((b'A' + i as u8) as char).to_string();
@@ -131,7 +131,7 @@ fn members(count: usize) -> Result<(tempfile::TempDir, Arc<Lab>, Arc<Engine>)> {
     }
     Ok((tmp, d, p))
 }
-fn put(p: &Engine, path: &str, data: &[u8]) -> Result<Node> {
+pub(super) fn put(p: &Engine, path: &str, data: &[u8]) -> Result<Node> {
     let n = p.create(path, false)?;
     p.write(&n.id, 0, data, false, false)?;
     p.flush(&n.id)?;

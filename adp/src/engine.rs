@@ -288,7 +288,10 @@ impl Engine {
         }
     }
     pub fn stat(&self, path: &str) -> Result<Node> {
-        let mut n = db::resolve(&self.db.at("lookup"), &self.config().path(path)?)?;
+        self.stat_at(&self.db.at("lookup"), path)
+    }
+    pub(crate) fn stat_at(&self, c: &rusqlite::Connection, path: &str) -> Result<Node> {
+        let mut n = db::resolve(c, &self.config().path(path)?)?;
         if let Some((_, size)) = self.staged.lock().get(&n.id) {
             n.size = *size;
         }

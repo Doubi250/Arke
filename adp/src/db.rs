@@ -75,6 +75,9 @@ pub fn open(file: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS objects(account TEXT NOT NULL,remote TEXT NOT NULL,parent TEXT NOT NULL,
             data TEXT NOT NULL,epoch TEXT NOT NULL, PRIMARY KEY(account,remote));
         CREATE INDEX IF NOT EXISTS obj_parent ON objects(account,parent);
+        CREATE TABLE IF NOT EXISTS deferred_projections(
+            account TEXT NOT NULL,remote TEXT NOT NULL,node TEXT NOT NULL,PRIMARY KEY(account,remote),
+            FOREIGN KEY(account,remote) REFERENCES objects(account,remote) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS uploads(node TEXT PRIMARY KEY,account TEXT NOT NULL,bytes INTEGER NOT NULL,
             remote TEXT NOT NULL,generation INTEGER NOT NULL,session BLOB,done INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS frozen(node TEXT PRIMARY KEY,generation INTEGER NOT NULL,
@@ -230,15 +233,48 @@ pub fn account(c: &Connection, alias: &str) -> Result<Account> {
         .find(|a| a.alias.eq_ignore_ascii_case(alias))
         .context("account not registered")
 }
+// CROSS JOIN keeps the handful of registered roots on the outside. Otherwise
+// SQLite can scan the entire live path index on every file open or save.
+const SYNC_FOLDER: &str =
+    "SELECT EXISTS(SELECT 1 FROM app_roots r CROSS JOIN nodes n ON n.id=r.node
+    WHERE r.mode IN ('sync','mapping') AND n.deleted=0
+    AND substr(?1,1,length(n.key)+1)=n.key||'/')";
+const ARCHIVE: &str = "SELECT EXISTS(SELECT 1 FROM app_roots r CROSS JOIN nodes n ON n.id=r.node
+    WHERE r.mode='hana' AND n.deleted=0 AND (?1=n.key OR substr(?1,1,length(n.key)+1)=n.key||'/'))";
+pub(crate) fn in_sync_folder(c: &Connection, path: &str) -> Result<bool> {
+    Ok(c.prepare_cached(SYNC_FOLDER)?
+        .query_row([lower(path)], |r| r.get(0))?)
+}
 /// Bulk imports, legacy clients and filesystem calls share this boundary.
 /// Only the version broker may add new members under an active archive.
 pub(crate) fn ordinary(c: &Connection, path: &str) -> Result<()> {
-    let mut q=c.prepare_cached("SELECT EXISTS(SELECT 1 FROM app_roots r JOIN nodes n ON n.id=r.node
-        WHERE r.mode='hana' AND n.deleted=0 AND (?1=n.key OR substr(?1,1,length(n.key)+1)=n.key||'/'))")?;
     ensure!(
-        !q.query_row([lower(path)], |r| r.get::<_, bool>(0))?,
+        !c.prepare_cached(ARCHIVE)?
+            .query_row([lower(path)], |r| r.get::<_, bool>(0))?,
         std::io::Error::from(std::io::ErrorKind::PermissionDenied)
     );
+    Ok(())
+}
+#[test]
+fn application_root_lookups_do_not_scan_the_namespace() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let c = open(&home.path().join("index.db"))?;
+    for i in 0..128 {
+        save(&c, &Node::new(&format!("/sample{i}"), true))?;
+    }
+    for (key, mode) in [("/sample0", "hana"), ("/sample1", "sync")] {
+        c.execute(
+            "INSERT INTO app_roots SELECT id,'owner',?1,id,id,1,0,'{}' FROM nodes WHERE key=?2",
+            [mode, key],
+        )?;
+    }
+    assert!(ordinary(&c, "/sample0/note").is_err());
+    assert!(in_sync_folder(&c, "/sample1/note")?);
+    for sql in [SYNC_FOLDER, ARCHIVE] {
+        let mut q = c.prepare(sql)?;
+        assert!(!q.query_row(["/sample10/note"], |r| r.get::<_, bool>(0))?);
+        assert!(q.get_status(rusqlite::StatementStatus::FullscanStep) <= 2);
+    }
     Ok(())
 }
 /// A paused or read-only owner remains protected while cached data is offline.
