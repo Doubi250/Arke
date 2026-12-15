@@ -549,6 +549,62 @@ fn an_open_window_keeps_it_waiting(cx: &mut TestAppContext) {
         cx.update(update_quiet::apply_when_idle),
         "the last window closed"
     );
+    cx.run_until_parked();
+    assert_eq!(host.applied(), [(file, Launch::Background)]);
+}
+
+/// The update downloaded while a window was open, which is closed now, with Arke staying in the
+/// background. Nothing has gone in yet.
+fn ready_after_the_last_window(cx: &mut TestAppContext, host: &FakeHost) -> PathBuf {
+    update_quiet::mark_resident(true, false);
+    let window = cx.add_empty_window();
+    let channel =
+        window.update(|_, cx| SettingsStore::global(cx).read(cx).settings.update_channel());
+    window.update(|_, cx| crate::update::checked(channel, Ok(Some(release("99.0.0"))), cx));
+    window.run_until_parked();
+    let file = downloaded("99.0.0");
+    host.report(Report::Done(Ok(file.clone())));
+    window.run_until_parked();
+    window.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(host.applied().is_empty());
+    file
+}
+
+/// Checking the download, copying it and starting it take seconds where security software looks at
+/// each step: a background thread does it, not the turn of the UI thread that decided it.
+#[gpui::test]
+fn a_background_update_doesnt_hold_up_the_ui_thread(cx: &mut TestAppContext) {
+    let host = fake_host_app(cx);
+    let file = ready_after_the_last_window(cx, &host);
+    assert!(cx.update(update_quiet::apply_when_idle));
+    assert!(
+        host.applied().is_empty(),
+        "handed over, not done in the same turn"
+    );
+    cx.run_until_parked();
+    assert_eq!(host.applied(), [(file, Launch::Background)]);
+}
+
+/// A window asked for once the background thread has the update, before it touched anything: the
+/// update stays out of the way and goes in after that window closes.
+#[gpui::test]
+fn a_window_asked_for_meanwhile_keeps_the_update_waiting(cx: &mut TestAppContext) {
+    let host = fake_host_app(cx);
+    let file = ready_after_the_last_window(cx, &host);
+    assert!(cx.update(update_quiet::apply_when_idle));
+    crate::resident::leave();
+    cx.run_until_parked();
+    assert!(host.applied().is_empty(), "a window is about to open");
+    assert!(matches!(
+        cx.update(|cx| UpdateState::get(cx)),
+        UpdateState::Ready(..)
+    ));
+
+    // It opened and closed again.
+    cx.update(update_quiet::last_window_closed);
+    cx.executor().advance_clock(Duration::from_secs(61));
+    cx.run_until_parked();
     assert_eq!(host.applied(), [(file, Launch::Background)]);
 }
 

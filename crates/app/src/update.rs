@@ -670,11 +670,18 @@ pub(crate) fn install(new_exe: &Path) -> Result<PathBuf, UpdateError> {
     if is_setup(new_exe) {
         return Ok(new_exe.to_path_buf());
     }
-    let me = std::env::current_exe()?;
     let checked = check_download(new_exe)?;
-    swap_in(new_exe, &me)?;
+    let me = put_in(new_exe)?;
     drop(checked);
     remove_download(new_exe);
+    Ok(me)
+}
+
+/// The swap of [`install`] alone, for a download that just passed [`check_download`] and is still
+/// held by it. The download stays, so [`roll_back`] undoes all of it. Returns the new exe's path.
+pub(crate) fn put_in(new_exe: &Path) -> Result<PathBuf, UpdateError> {
+    let me = std::env::current_exe()?;
+    swap_in(new_exe, &me)?;
     Ok(me)
 }
 

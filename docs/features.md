@@ -44,7 +44,9 @@ used. Feedback in [issues](https://github.com/Koimsurai/Arke/issues) is welcome.
   and a file from its menu (a row of the list that opens it).
   Drag them to reorder or out to remove them, and rename them without renaming the folder.
   Folders pinned to Quick Access in File Explorer show up in the list too. Their menus (and the
-  drives' and places') open a folder in a tab, a window or a split pane.
+  drives' and places') open a folder in a tab, a window or a split pane, and
+  paste into it. A folder of the tree is cut, renamed and deleted from its menu too, as in the file
+  list.
 - A Home page with your favorites, recent files, drives and network locations, each with its own
   right-click menu (drives get eject, Format, Disk Cleanup and Properties).
 - Spring-loaded folders, and a shelf for collecting files from different folders.
