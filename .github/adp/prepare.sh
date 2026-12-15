@@ -71,14 +71,49 @@ else
     merge_into_candidate "$search_fix" "fix(adp): carry pooled-drive Home and search into $src" no
   fi
   merge_into_candidate "$head" "chore(sync): integrate $src at ${head:0:12}" yes
-  # The daemon now uses the same two local crates as the desktop. Mirror
-  # upstream's workspace version bump without unlocking registry dependencies.
+  # Follow the two path packages in Arke's own lock. Since v0.13.1 they
+  # omit the package version (Cargo records 0.0.0), unlike app and indexd.
   if git merge-base --is-ancestor "$search_fix" HEAD 2>/dev/null; then
-    workspace=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml | head -1)
-    [[ "$workspace" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 6
-    sed -i -E '/^name = "arke-(core|formats)"$/{n;s/^version = "[0-9.]+"$/version = "'"$workspace"'"/;}' adp/Cargo.lock
+    # Keep this in the trusted script. Never import or execute merged code.
+    python3 -I - <<'PY'
+import json
+import re
+import tomllib
+from pathlib import Path
+
+main = Path("Cargo.lock")
+adp = Path("adp/Cargo.lock")
+if any(p.is_symlink() for p in (main, adp.parent, adp)):
+    raise SystemExit("Expected regular Cargo lock files")
+
+def local(records, name, lock):
+    matches = [p for p in records if p["name"] == name and "source" not in p]
+    if len(matches) != 1:
+        raise SystemExit(f"{lock.as_posix()}: expected one local {name}")
+    return matches[0]
+
+upstream = tomllib.loads(main.read_text(encoding="utf-8"))["package"]
+raw = adp.read_bytes().decode("utf-8")
+expected = tomllib.loads(raw)
+# Only replace a local package's version line. Preserve registry entries,
+# comments, line endings and dependency records byte for byte.
+parts = re.split(r"(?m)(?=^\[\[package\]\]\r?$)", raw)
+for name in ("arke-core", "arke-formats"):
+    version = local(upstream, name, main)["version"]
+    item = local(expected["package"], name, adp)
+    if item["version"] == version:
+        continue
+    index = expected["package"].index(item) + 1
+    parts[index] = re.sub(r'(?m)^version = "[^"\r\n]+"', lambda _: "version = " + json.dumps(version), parts[index], count=1)
+    item["version"] = version
+updated = "".join(parts)
+if tomllib.loads(updated) != expected:
+    raise SystemExit("Unexpected Cargo.lock layout, review the local dependency versions")
+if updated != raw:
+    adp.write_bytes(updated.encode("utf-8"))
+PY
     if ! git diff --quiet -- adp/Cargo.lock; then
-      git -c core.hooksPath=/dev/null commit -q -m "chore(adp): align local crates with $workspace" -- adp/Cargo.lock
+      git -c core.hooksPath=/dev/null commit -q -m "chore(adp): align path versions with Cargo.lock" -- adp/Cargo.lock
     fi
   fi
 fi
