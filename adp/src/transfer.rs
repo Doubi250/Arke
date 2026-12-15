@@ -1053,8 +1053,6 @@ impl Engine {
         );
         let digest = hash_file(source)?;
         let size = source.metadata()?.len();
-        let n = self.create_with(dest, false, Some((source, size, &digest)), None)?;
-        self.notify(&n.path);
-        Ok(n)
+        self.create_with(dest, false, Some((source, size, &digest)), None)
     }
 }

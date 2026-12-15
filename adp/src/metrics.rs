@@ -61,5 +61,6 @@ series!(
     cache_write,
     placement,
     listing,
-    aligned
+    aligned,
+    notification_overflow
 );

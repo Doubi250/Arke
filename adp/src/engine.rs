@@ -110,7 +110,7 @@ pub struct Engine {
     pub(crate) prefetch: Mutex<std::collections::VecDeque<(String, u64)>>,
     pub(crate) readers: parking_lot::Condvar,
     pub(crate) writes: Vec<Mutex<()>>,
-    pub(crate) changes: Mutex<Vec<String>>,
+    pub(crate) changes: Mutex<crate::changes::Queue>,
 }
 fn io(kind: ErrorKind) -> anyhow::Error {
     std::io::Error::from(kind).into()
@@ -200,14 +200,7 @@ impl Engine {
         self.online.load(Ordering::Relaxed)
     }
     pub fn notify(&self, path: &str) {
-        self.events.publish(
-            "change",
-            serde_json::json!({"path":self.config().windows_path(path)}),
-        );
-        let mut events = self.changes.lock();
-        if events.len() < 4096 {
-            events.push(path.to_owned());
-        }
+        self.announce(&[crate::changes::Change::modified(path, 0x1f)]);
     }
     pub fn dirty(&self, id: &str) -> PathBuf {
         self.config().cache.join("dirty").join(id)
@@ -346,7 +339,14 @@ impl Engine {
         import: Option<(&Path, u64, &str)>,
         staged: Option<tempfile::NamedTempFile>,
     ) -> Result<Node> {
-        self.create_input(input, dir, import, staged, None)
+        self.create_input(
+            input,
+            dir,
+            import,
+            staged,
+            None,
+            crate::changes::Origin::Service,
+        )
     }
     pub(crate) fn create_input(
         &self,
@@ -355,6 +355,7 @@ impl Engine {
         import: Option<(&Path, u64, &str)>,
         staged: Option<tempfile::NamedTempFile>,
         archive: Option<&str>,
+        origin: crate::changes::Origin,
     ) -> Result<Node> {
         let path = self.config().path(input)?;
         self.permit_write(&path)?;
@@ -431,7 +432,11 @@ impl Engine {
         }
         db::record(&tx, &n.id, "create", "")?;
         tx.commit()?;
-        self.notify(&n.path);
+        if origin == crate::changes::Origin::Kernel {
+            self.path_event(&n.path)
+        } else {
+            self.announce(&[crate::changes::Change::name(&n.path, n.dir, 1)])
+        }
         Ok(n)
     }
     pub fn confirm_delete(&self, id: &str) -> Result<()> {
@@ -451,9 +456,14 @@ impl Engine {
         Ok(())
     }
     pub fn delete(&self, id: &str) -> Result<()> {
-        self.delete_if_current(id, None)
+        self.delete_if_current(id, None, crate::changes::Origin::Service)
     }
-    pub(crate) fn delete_if_current(&self, id: &str, expected: Option<&Node>) -> Result<()> {
+    pub(crate) fn delete_if_current(
+        &self,
+        id: &str,
+        expected: Option<&Node>,
+        origin: crate::changes::Origin,
+    ) -> Result<()> {
         let _guard = self.writes[bucket(id)].lock();
         self.commit_staged(id)?;
         self.confirm_delete(id)?;
@@ -475,7 +485,11 @@ impl Engine {
         db::save(&tx, &n)?;
         db::record(&tx, id, "delete", &n.path)?;
         tx.commit()?;
-        self.notify(&n.path);
+        if origin == crate::changes::Origin::Kernel {
+            self.path_event(&n.path)
+        } else {
+            self.announce(&[crate::changes::Change::name(&n.path, n.dir, 2)])
+        }
         Ok(())
     }
     fn check_expected(n: &Node, expected: Option<&Node>) -> Result<()> {
@@ -494,7 +508,7 @@ impl Engine {
         Ok(())
     }
     pub fn rename(&self, id: &str, input: &str, replace: bool) -> Result<Node> {
-        self.rename_if_current(id, input, replace, None)
+        self.rename_if_current(id, input, replace, None, crate::changes::Origin::Service)
     }
     pub(crate) fn rename_if_current(
         &self,
@@ -502,6 +516,7 @@ impl Engine {
         input: &str,
         replace: bool,
         expected: Option<&Node>,
+        origin: crate::changes::Origin,
     ) -> Result<Node> {
         let _guard = self.writes[bucket(id)].lock();
         self.commit_staged(id)?;
@@ -582,8 +597,12 @@ impl Engine {
         }
         db::record(&tx, id, "rename", &old)?;
         tx.commit()?;
-        self.notify(&old);
-        self.notify(&dest);
+        if origin == crate::changes::Origin::Kernel {
+            self.path_event(&old);
+            self.path_event(&dest);
+        } else {
+            self.announce_move(&old, &dest, n.dir);
+        }
         Ok(n)
     }
     pub fn basic(&self, id: &str, attributes: u32, creation: i64, modified: i64) -> Result<Node> {

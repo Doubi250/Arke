@@ -251,6 +251,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "winfsp",
+ "winfsp-sys",
  "winreg",
  "zeroize",
  "zip",

@@ -7,6 +7,7 @@ mod bridge;
 pub mod cache;
 pub mod cache_move;
 mod center;
+mod changes;
 pub mod database;
 pub mod db;
 mod directory;

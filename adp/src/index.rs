@@ -294,10 +294,12 @@ impl Engine {
             for batch in stale.chunks(128) {
                 let c = self.db.lock();
                 let tx = c.unchecked_transaction()?;
+                let mut events = crate::changes::Batch::default();
                 for f in batch {
-                    self.removed(&tx, &a, &f.id)?;
+                    self.removed(&tx, &a, &f.id, &mut events)?;
                 }
                 tx.commit()?;
+                events.publish(self);
             }
             let mut row = 0i64;
             loop {
@@ -312,17 +314,20 @@ impl Engine {
                     break;
                 }
                 let tx = c.unchecked_transaction()?;
+                let mut events = crate::changes::Batch::default();
                 for (i, id) in batch {
                     row = i;
-                    self.materialize(&tx, &a, &id, &mut HashSet::new())?;
+                    self.materialize(&tx, &a, &id, &mut HashSet::new(), &mut events)?;
                 }
                 tx.commit()?;
+                events.publish(self);
             }
         }
         loop {
             let batch = self.drive.changes(alias, &cursor)?;
             let c = self.db.lock();
             let tx = c.unchecked_transaction()?;
+            let mut events = crate::changes::Batch::default();
             let mut modified = vec![];
             for change in batch.rows {
                 if let Some(f) = change.file {
@@ -334,9 +339,9 @@ impl Engine {
                         continue;
                     }
                 }
-                self.removed(&tx, &a, &change.id)?;
+                self.removed(&tx, &a, &change.id, &mut events)?;
             }
-            self.project_delta(&tx, &a, modified)?;
+            self.project_delta(&tx, &a, modified, &mut events)?;
             let mut current = db::account(&tx, alias)?;
             cursor = if batch.next.is_empty() {
                 batch.cursor
@@ -349,6 +354,7 @@ impl Engine {
             current.personal_root = a.personal_root.clone();
             db::put_account(&tx, &current)?;
             tx.commit()?;
+            events.publish(self);
             if batch.next.is_empty() {
                 break;
             }

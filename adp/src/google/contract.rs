@@ -389,8 +389,14 @@ fn immediate_cold_read(managed: bool) -> Result<()> {
         let c = pool.db.lock();
         db::put_object(&c, "A", &file, "local")?;
         let account = db::account(&c, "A")?;
-        pool.materialize(&c, &account, &file.id, &mut Default::default())?
-            .unwrap()
+        pool.materialize(
+            &c,
+            &account,
+            &file.id,
+            &mut Default::default(),
+            &mut Default::default(),
+        )?
+        .unwrap()
     };
     assert_eq!(pool.cache_bytes(&node)?, 0);
     let mut data = [0; 3];

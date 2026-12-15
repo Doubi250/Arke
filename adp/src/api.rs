@@ -166,6 +166,7 @@ impl Engine {
             next.state == "conflict" && next.generation == n.generation,
             "conflict changed"
         );
+        let mut events = crate::changes::Batch::default();
         let mut retained = None;
         if let Some((mut local, temp)) = backup {
             local.account = db::accounts(&tx)?
@@ -203,7 +204,13 @@ impl Engine {
             db::save(&tx, &next)?;
             db::put_object(&tx, &n.account, &item, "resolved")?;
             next = self
-                .materialize(&tx, &a, &item.id, &mut std::collections::HashSet::new())?
+                .materialize(
+                    &tx,
+                    &a,
+                    &item.id,
+                    &mut std::collections::HashSet::new(),
+                    &mut events,
+                )?
                 .context("failed to resolve the current cloud object")?;
         } else {
             next.deleted = true;
@@ -212,6 +219,7 @@ impl Engine {
         }
         db::record(&tx, id, "resolved", retained.as_deref().unwrap_or(""))?;
         tx.commit()?;
+        events.publish(self);
         drop(c);
         if retained.is_some() {
             fs::rename(
