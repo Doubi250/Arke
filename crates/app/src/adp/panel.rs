@@ -1,8 +1,15 @@
 //! The cloud page inside an Arke workspace. File operations keep their original
 //! broker and object-level permission checks.
+mod content;
 mod controller;
 mod dashboard;
+mod duplicates;
+#[cfg(windows)]
+mod holders;
 mod queue;
+mod shortcuts;
+mod usage;
+mod work;
 use controller::Route;
 pub(crate) use controller::{CenterEvent, Memory, Panel};
 use std::io;
@@ -102,6 +109,13 @@ impl View {
 #[derive(Clone)]
 enum Action {
     Load,
+    Quota(String),
+    Report(duplicates::Command),
+    FolderUsage,
+    Content(content::Command),
+    Shortcut(shortcuts::Command),
+    #[cfg(windows)]
+    Holders,
     Tab(View),
     Go(Route),
     Rpc(&'static str, Value),
@@ -112,7 +126,16 @@ enum Action {
 
 fn perform(action: Action) -> io::Result<String> {
     match action {
-        Action::Load | Action::Tab(_) | Action::Go(_) => return Ok(String::new()),
+        Action::Load
+        | Action::Content(_)
+        | Action::Shortcut(_)
+        | Action::FolderUsage
+        | Action::Report(_)
+        | Action::Quota(_)
+        | Action::Tab(_)
+        | Action::Go(_) => {
+            return Ok(String::new());
+        }
         Action::Rpc(method, args) => {
             let reply = if matches!(method, "pin.enqueue" | "transfer.retryItems") {
                 let reply = super::batch_call(method, &args)?;
@@ -158,6 +181,8 @@ fn perform(action: Action) -> io::Result<String> {
                 return Ok(path.to_owned());
             }
         }
+        #[cfg(windows)]
+        Action::Holders => return Err(io::ErrorKind::InvalidInput.into()),
         Action::Copy(_) | Action::Open(_) | Action::Save(..) => {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -434,7 +459,24 @@ impl Panel {
             ));
         }
         let v = self.data.selected.as_ref()?;
-        let buttons = Self::file_actions(path, v, cx);
+        let buttons = self.link_actions(Self::file_actions(path, v, cx), v, cx);
+        #[cfg(windows)]
+        let buttons = buttons.when(
+            path.parent().is_some() && self.data.usage["capabilities"]["local_holders_v1"] == 1,
+            |b| {
+                b.child(button(
+                    "holders".into(),
+                    if self.holders_active() {
+                        t!("adp.recheck")
+                    } else {
+                        t!("adp.holders")
+                    }
+                    .into_owned(),
+                    Action::Holders,
+                    cx,
+                ))
+            },
+        );
         let readonly = if v["readonly"] == true {
             t!("adp.readonly_suffix").into_owned()
         } else {
@@ -520,6 +562,25 @@ impl Panel {
                 ));
             }
         }
+        let detail = self.data.usage["capabilities"]["quota_detail_v1"] == 1;
+        let open = detail && self.quota_open.as_deref() == Some(name);
+        if detail {
+            buttons = buttons.child(button(
+                format!("usage-{name}"),
+                if open {
+                    t!("adp.collapse")
+                } else {
+                    t!("adp.quota_details")
+                }
+                .into_owned(),
+                Action::Quota(name.to_owned()),
+                cx,
+            ));
+        }
+        card(self.account_usage(a, buttons, open))
+    }
+    fn account_usage(&self, a: &Value, buttons: gpui::Div, open: bool) -> gpui::Div {
+        let name = text(a, "alias");
         let total = a["capacity"].as_f64().unwrap_or(0.);
         let used = a["used"].as_f64().unwrap_or(0.);
         #[expect(
@@ -554,41 +615,114 @@ impl Panel {
             t!("adp.reserved"),
             a["reserved"]
         );
-        card(
-            div()
-                .child(buttons)
-                .child(bar)
-                .child(
-                    div()
-                        .id(gpui::SharedString::from(format!("quota-{name}")))
-                        .tooltip(crate::workspace::tooltip(exact))
-                        .child(hint(format!(
-                            "{} / {}    ·    {} {}    ·    {} {}    ·    {} {}",
-                            bytes(a, "used"),
-                            bytes(a, "capacity"),
-                            t!("adp.available").into_owned(),
-                            bytes(a, "available"),
-                            t!("adp.reserve"),
-                            bytes(a, "reserve"),
-                            t!("adp.reserved").into_owned(),
-                            bytes(a, "reserved")
-                        ))),
-                )
-                .when(!text(a, "message").is_empty(), |e| {
-                    e.child(hint(text(a, "message")))
-                }),
+        div()
+            .child(buttons)
+            .child(bar)
+            .child(
+                div()
+                    .id(gpui::SharedString::from(format!("quota-{name}")))
+                    .tooltip(crate::workspace::tooltip(exact))
+                    .child(hint(format!(
+                        "{} / {}    ·    {} {}    ·    {} {}    ·    {} {}",
+                        bytes(a, "used"),
+                        bytes(a, "capacity"),
+                        t!("adp.available").into_owned(),
+                        bytes(a, "available"),
+                        t!("adp.reserve"),
+                        bytes(a, "reserve"),
+                        t!("adp.reserved").into_owned(),
+                        bytes(a, "reserved")
+                    ))),
+            )
+            .when(open, |e| self.quota_breakdown(a, e))
+            .when(!text(a, "message").is_empty(), |e| {
+                e.child(hint(text(a, "message")))
+            })
+    }
+    fn quota_breakdown(&self, a: &Value, e: gpui::Div) -> gpui::Div {
+        let sample = &a["quota"];
+        let value = |key: &str| {
+            sample[key]
+                .as_u64()
+                .map_or_else(|| t!("adp.unknown").into_owned(), format_size)
+        };
+        let status = if sample["consistent"] == true {
+            format!(
+                "{}  {}",
+                t!("adp.quota_checked"),
+                text(sample, "checked_at")
+            )
+        } else {
+            t!("adp.quota_wait").into_owned()
+        };
+        let e = e.child(
+            row()
+                .child(hint(format!(
+                    "{}  {}",
+                    t!("adp.total_used"),
+                    bytes(a, "used")
+                )))
+                .child(hint(format!("Drive  {}", value("drive"))))
+                .child(hint(format!(
+                    "{}  {}",
+                    t!("adp.trash_part"),
+                    value("trash")
+                )))
+                .child(hint(format!(
+                    "{}  {}",
+                    t!("adp.other_services"),
+                    value("other")
+                ))),
+        );
+        e.child(
+            row()
+                .when(self.data.usage["online"] != true, |d| {
+                    d.child(dashboard::badge(t!("adp.off").into_owned(), true))
+                })
+                .child(hint(status)),
         )
     }
-    fn accounts(&self, cx: &Context<Self>) -> gpui::Div {
+    fn accounts(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let rows = self.data.usage["accounts"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
         let mut view = div().flex().flex_col().gap(theme::s_12());
         if let Some(selected) = self.selected(cx) {
             view = view.child(selected);
+            if let Some(detail) = self.link_details(window, cx) {
+                view = view.child(card(detail));
+            }
+            if self.data.usage["capabilities"]["directory_usage_v1"] == 1
+                && self
+                    .data
+                    .selected
+                    .as_ref()
+                    .is_some_and(|v| v["dir"] == true && !v["index_activity"].is_null())
+            {
+                view = view.child(card(self.folder_totals(cx)));
+            }
+            #[cfg(windows)]
+            if self.holders_active() {
+                let dir = self
+                    .data
+                    .selected
+                    .as_ref()
+                    .is_some_and(|v| v["dir"] == true);
+                view = view.child(card(self.holder_details(dir)));
+            }
         }
         for a in rows {
             view = view.child(self.account(a, cx));
+        }
+        if self.pos.path.is_some()
+            && self.data.usage["capabilities"]["duplicate_report_v1"] == 1
+            && self
+                .data
+                .selected
+                .as_ref()
+                .is_some_and(|v| v["dir"] == true && !v["index_activity"].is_null())
+        {
+            view = view.child(card(self.duplicate_report(cx)));
         }
         view
     }
@@ -633,18 +767,45 @@ impl Panel {
                     .and_then(Path::file_name)
                     .unwrap_or_default()
                     .to_string_lossy();
-                tools = row()
-                    .child(hint(format!("v{id}    {}", text(item, "modifiedTime"))))
-                    .child(button(
+                let verified = self.data.usage["capabilities"]["revision_save_v1"] == 1;
+                let state = if verified {
+                    text(item, "availability")
+                } else if item["keepForever"] == true {
+                    "kept"
+                } else {
+                    "unknown"
+                };
+                let label = match state {
+                    "current" => t!("adp.rev_now"),
+                    "kept" => t!("adp.rev_kept"),
+                    "not_kept" => t!("adp.rev_unkept"),
+                    "sync" => t!("adp.rev_sync"),
+                    "restricted" => t!("adp.rev_denied"),
+                    "export" => t!("adp.export"),
+                    _ => t!("adp.unknown"),
+                };
+                let size = text(item, "size")
+                    .parse::<u64>()
+                    .map_or_else(|_| t!("adp.unknown").into_owned(), format_size);
+                let when = text(item, "modifiedTime");
+                tools = row().child(hint(format!("v{id}   {when}   ·   {size}   ·   {label}")));
+                if matches!(state, "current" | "kept") && (!verified || item["canSave"] == true) {
+                    let mut args = json!({"path":self.pos.path,"revision":id});
+                    if verified {
+                        args["object"] = item["object"].clone();
+                    }
+                    let method = if state == "current" {
+                        "file.download"
+                    } else {
+                        "file.revision"
+                    };
+                    tools = tools.child(button(
                         format!("rev-{id}"),
                         t!("adp.save_copy").into_owned(),
-                        Action::Save(
-                            "file.revision",
-                            json!({"path":self.pos.path,"revision":id}),
-                            format!("v{id}-{named}"),
-                        ),
+                        Action::Save(method, args, format!("v{id}-{named}")),
                         cx,
                     ));
+                }
             }
             if self.pos.view == View::Snapshots {
                 tools = self.snapshot_actions(tools, index, item, cx);
@@ -693,6 +854,14 @@ mod tests {
         assert!(cx.debug_bounds("place-B").is_none());
         assert!(cx.debug_bounds("account.pause-A").is_none());
         assert!(cx.debug_bounds("auth-A").is_none());
+        assert!(cx.debug_bounds("usage-A").is_none());
+        panel.update(cx, |p, cx| {
+            p.data.usage["capabilities"]["quota_detail_v1"] = json!(1);
+            p.quota_open = Some("A".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-A").is_some());
         panel.update(cx, |p, cx| {
             p.data.usage["accounts"][1]["status"] = json!("ready");
             cx.notify();
@@ -715,6 +884,23 @@ mod tests {
         cx.simulate_resize(size(px(640.), px(410.)));
         cx.run_until_parked();
         assert!(cx.debug_bounds("conflict.resolve-one").is_some());
+        panel.update(cx, |p, cx| {
+            p.pos.view = View::Versions;
+            p.data.usage["capabilities"]["revision_save_v1"] = json!(1);
+            p.data.items = vec![
+                json!({"id":"3","availability":"current","canSave":true,"size":"4096"}),
+                json!({"id":"2","availability":"kept","canSave":true}),
+                json!({"id":"1","availability":"not_kept","canSave":false}),
+                json!({"id":"unknown"}),
+            ];
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(970.), px(880.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rev-3").is_some());
+        assert!(cx.debug_bounds("rev-2").is_some());
+        assert!(cx.debug_bounds("rev-1").is_none());
+        assert!(cx.debug_bounds("rev-unknown").is_none());
     }
 
     #[gpui::test]

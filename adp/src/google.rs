@@ -14,14 +14,18 @@ use std::{
     time::Duration,
 };
 use url::Url;
+mod connect;
+mod download;
 mod payload;
+mod shortcuts;
 
 const API: &str = "https://www.googleapis.com/drive/v3";
 const MEDIA: &str = "https://www.googleapis.com/upload/drive/v3";
 const FIELDS: &str = "id,name,mimeType,size,version,headRevisionId,modifiedTime,createdTime,parents,appProperties,trashed,starred,isAppAuthorized,ownedByMe,webViewLink,sha256Checksum,capabilities(canEdit,canModifyContent,canTrash,canDownload,canAddChildren,canRename,canCopy,canMoveItemWithinDrive)";
 
 pub struct Google {
-    pub auth: Auth,
+    pub auth: std::sync::Arc<Auth>,
+    reads: download::Settings,
     http: Client,
     payload: payload::Transport,
     api: String,
@@ -124,7 +128,8 @@ impl Google {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
-            auth: Auth::new(home, http.clone()),
+            auth: Auth::new(home, http.clone()).into(),
+            reads: Default::default(),
             payload: payload::Transport::new()?,
             http,
             api: API.into(),
@@ -183,23 +188,6 @@ impl Google {
             self.http.post(format!("{}/files", self.api))
         };
         Ok((req.query(&[("fields", FIELDS)]), value))
-    }
-    fn media_request(&self, a: &str, object: &Remote) -> Result<Response> {
-        let stream = checked(
-            self.send(
-                a,
-                self.http
-                    .get(self.file(&object.id)?)
-                    .query(&[("alt", "media")])
-                    .timeout(Duration::from_secs(1200)),
-            )?,
-        )?;
-        ensure!(
-            stream.status() == StatusCode::OK
-                && stream.content_length().is_none_or(|n| n == object.size()),
-            "invalid full response size"
-        );
-        Ok(stream)
     }
     fn session_url(&self, url: &str) -> Result<Url> {
         #[cfg(test)]
@@ -305,9 +293,10 @@ impl Drive for Google {
     fn quota(&self, a: &str) -> Result<Quota> {
         let v = self.json(
             a,
-            self.http
-                .get(format!("{}/about", self.api))
-                .query(&[("fields", "storageQuota(limit,usage)")]),
+            self.http.get(format!("{}/about", self.api)).query(&[(
+                "fields",
+                "storageQuota(limit,usage,usageInDrive,usageInDriveTrash)",
+            )]),
         )?;
         let q = &v["storageQuota"];
         Ok(Quota {
@@ -315,6 +304,8 @@ impl Drive for Google {
                 .parse()
                 .context("no individual account limit")?,
             used: string(q, "usage").parse()?,
+            drive: string(q, "usageInDrive").parse().ok(),
+            trash: string(q, "usageInDriveTrash").parse().ok(),
         })
     }
     fn generate(&self, a: &str) -> Result<String> {
@@ -326,6 +317,18 @@ impl Drive for Google {
             )),
         )?;
         Ok(id(v["ids"][0].as_str().context("no generated ID")?)?.into())
+    }
+    fn shortcut_id(&self, alias: &str) -> Result<String> {
+        self.reserve_shortcut(alias)
+    }
+    fn shortcut_info(&self, alias: &str, remote: &str, key: &str) -> Result<Option<LinkInfo>> {
+        self.lookup_shortcut(alias, remote, key)
+    }
+    fn create_shortcut(&self, dest: &Target, original: &str) -> Result<()> {
+        self.post_shortcut(dest, original)
+    }
+    fn permission_digest(&self, alias: &str, remote: &str) -> Result<String> {
+        self.sample_permissions(alias, remote)
     }
     fn start(&self, a: &str) -> Result<String> {
         let v = self.json(
@@ -451,35 +454,45 @@ impl Drive for Google {
         })
     }
     fn sequential(&self, a: &str, object: &Remote) -> Result<Option<crate::media::Media>> {
+        let waiting = std::time::Instant::now();
         let Some(permit) = self.downloads.stream() else {
             return Ok(None);
         };
-        let response = self.media_request(a, object)?;
-        let reader =
-            crate::media::Media::open(crate::traffic::measured(response, false), object, permit)?;
-        // Issue this GET after Drive has selected the media for the active
-        // response. No bytes can reach the cache before the identity check.
-        let current = self
-            .stat(a, &object.id)?
-            .context("remote file no longer available")?;
-        ensure!(
-            !current.trashed && current.version_key() == object.version_key(),
-            "file changed before sequential read"
-        );
-        Ok(Some(reader))
+        self.reads.metrics.permit(waiting);
+        let (body, cancel) = download::Reader::open(self, a, object, true)?;
+        let mut stream =
+            crate::media::Media::open(crate::traffic::measured(body, false), object, permit)?;
+        stream.cancel = Some(cancel);
+        Ok(Some(stream))
     }
     fn download_full(&self, a: &str, object: &Remote, out: &mut File) -> Result<()> {
+        let waiting = std::time::Instant::now();
         let _permit = self.downloads.enter();
-        let stream = self.media_request(a, object)?;
+        self.reads.metrics.permit(waiting);
+        let (body, _cancel) = download::Reader::open(self, a, object, false)?;
         let bytes = std::io::copy(
             &mut std::io::BufReader::with_capacity(
                 1024 * 1024,
-                crate::traffic::measured(stream, false).take(object.size() + 1),
+                crate::traffic::measured(body, false).take(object.size() + 1),
             ),
             out,
         )?;
         ensure!(bytes == object.size(), "incomplete direct download");
         Ok(())
+    }
+    fn download_metrics(&self) -> Option<Value> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut media = self.reads.metrics.snapshot();
+        let connections = &self.payload.connections.0;
+        let verifier = &self.payload.verifier_connections.0;
+        let checks = verifier.attempts.load(Relaxed);
+        media["identity_connections"] = json!(checks);
+        media["connections"] = json!(connections.attempts.load(Relaxed) + checks);
+        media["connect_us"] =
+            json!(connections.micros.load(Relaxed) + verifier.micros.load(Relaxed));
+        media["upload_body"] = json!(self.payload.meter.bytes.load(Relaxed));
+        media["upload_first_ms"] = json!(self.payload.meter.first_ms.load(Relaxed));
+        Some(media)
     }
     fn put(
         &self,
@@ -590,7 +603,7 @@ impl Drive for Google {
                 .get(format!("{}/revisions", self.file(remote)?))
                 .query(&[(
                     "fields",
-                    "nextPageToken,revisions(id,modifiedTime,size,keepForever)",
+                    "nextPageToken,revisions(id,modifiedTime,size,keepForever,md5Checksum)",
                 )]);
             if !page.is_empty() {
                 req = req.query(&[("pageToken", &page)])
@@ -605,6 +618,15 @@ impl Drive for Google {
             }
         }
         Ok(Value::Array(items))
+    }
+    fn revision_info(&self, a: &str, remote: &str, rev: &str) -> Result<Value> {
+        let url = format!("{}/revisions/{}", self.file(remote)?, id(rev)?);
+        self.json(
+            a,
+            self.http
+                .get(url)
+                .query(&[("fields", "id,modifiedTime,size,keepForever,md5Checksum")]),
+        )
     }
     fn revision(&self, a: &str, remote: &str, rev: &str, out: &mut File) -> Result<()> {
         let _permit = self.downloads.enter();

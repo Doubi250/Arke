@@ -1,5 +1,6 @@
 //! A projection is keyed by account and remote ID. Only a user operation may
 //! write to multiple accounts. Changes received here always affect one origin.
+use crate::changes::{Batch, Entry};
 use crate::{db, engine::Engine, index::stamp, model::*};
 use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -91,19 +92,30 @@ fn mergeable(c: &Connection, a: &Account, o: &Remote, n: &Node) -> Result<bool> 
     Ok(true)
 }
 impl Engine {
-    fn save_projection(&self, c: &Connection, n: &mut Node, path: &str) -> Result<()> {
+    fn save_projection(
+        &self,
+        c: &Connection,
+        n: &mut Node,
+        path: &str,
+        old: Option<Entry>,
+        events: &mut Batch,
+    ) -> Result<()> {
         if !n.path.is_empty() && n.path != path {
-            let old = n.path.clone();
             db::relocate(c, n, path)?;
-            self.notify(&old);
         } else {
             n.path = path.into();
             db::save(c, n)?;
         }
-        self.notify(path);
+        events.record(old, n);
         Ok(())
     }
-    pub(crate) fn project_source(&self, c: &Connection, a: &Account, o: &Remote) -> Result<()> {
+    pub(crate) fn project_source(
+        &self,
+        c: &Connection,
+        a: &Account,
+        o: &Remote,
+        events: &mut Batch,
+    ) -> Result<()> {
         let id = shadow(a, &o.id);
         let parent_id = shadow(a, o.parent());
         let dir = db::get(c, &parent_id)?
@@ -122,12 +134,21 @@ impl Engine {
         if n.version != o.version_key() && !n.dir && !n.version.is_empty() {
             self.drop_cached_content(c, &n)?;
         }
+        let old = Entry::visible(&n);
         populate(&mut n, o, a, true);
-        self.save_projection(c, &mut n, &dest)?;
+        self.save_projection(c, &mut n, &dest, old, events)?;
         Ok(())
     }
     /// Detach one origin. Keep other origins, and preserve any unsynced local bytes.
-    fn detach_origin(&self, c: &Connection, a: &Account, id: &str, n: &mut Node) -> Result<()> {
+    fn detach_origin(
+        &self,
+        c: &Connection,
+        a: &Account,
+        id: &str,
+        n: &mut Node,
+        events: &mut Batch,
+    ) -> Result<()> {
+        let old = Entry::visible(n);
         if !matches!(n.state.as_str(), "clean" | "removed" | "trashed") {
             if n.state != "delete" && !n.deleted {
                 db::set_error(c, &n.id, "conflict", "source removed or permission revoked")?;
@@ -153,10 +174,16 @@ impl Engine {
             self.drop_cached_content(c, n)?;
         }
         db::save(c, n)?;
-        self.notify(&n.path);
+        events.record(old, n);
         Ok(())
     }
-    pub(crate) fn removed(&self, c: &Connection, a: &Account, id: &str) -> Result<()> {
+    pub(crate) fn removed(
+        &self,
+        c: &Connection,
+        a: &Account,
+        id: &str,
+        events: &mut Batch,
+    ) -> Result<()> {
         if id == a.root {
             bail!("managed root is no longer available")
         }
@@ -170,17 +197,18 @@ impl Engine {
             if let Some(mut n) = db::bound(c, &a.alias, &remote)?
                 && n.state != "trashed"
             {
-                self.detach_origin(c, a, &remote, &mut n)?;
+                self.detach_origin(c, a, &remote, &mut n, events)?;
             }
             if let Some(mut mirror) = db::get(c, &shadow(a, &remote))?
                 && source(&mirror.path)
                 && !mirror.deleted
             {
+                let before = Entry::visible(&mirror);
                 mirror.deleted = true;
                 mirror.state = "removed".into();
                 self.drop_cached_content(c, &mirror)?;
                 db::save(c, &mirror)?;
-                self.notify(&mirror.path);
+                events.record(before, &mirror);
             }
         }
         c.execute(
@@ -194,6 +222,7 @@ impl Engine {
         c: &Connection,
         a: &Account,
         modified: Vec<String>,
+        events: &mut Batch,
     ) -> Result<()> {
         let mut pending = VecDeque::from(modified);
         let mut visited = HashSet::new();
@@ -202,7 +231,7 @@ impl Engine {
                 continue;
             }
             let before = db::bound(c, &a.alias, &id)?;
-            let after = self.materialize(c, a, &id, &mut HashSet::new())?;
+            let after = self.materialize(c, a, &id, &mut HashSet::new(), events)?;
             if let Some(folder) = after
                 && folder.dir
                 && folder.id != ROOT
@@ -240,16 +269,18 @@ impl Engine {
         self.mount.cached.wait_released(&closing);
         let c = self.db.lock();
         let tx = c.unchecked_transaction()?;
+        let mut events = Batch::default();
         for (remote, id) in pending {
             if !self.mount.cached.contains(&id) {
                 tx.execute(
                     "DELETE FROM deferred_projections WHERE account=? AND remote=?",
                     params![a.alias, remote],
                 )?;
-                self.materialize(&tx, a, &remote, &mut HashSet::new())?;
+                self.materialize(&tx, a, &remote, &mut HashSet::new(), &mut events)?;
             }
         }
         tx.commit()?;
+        events.publish(self);
         Ok(())
     }
     pub(crate) fn materialize(
@@ -258,6 +289,7 @@ impl Engine {
         a: &Account,
         id: &str,
         seen: &mut HashSet<String>,
+        events: &mut Batch,
     ) -> Result<Option<Node>> {
         if id == a.root || id == a.personal_root {
             return Ok(Some(db::node(c, ROOT)?));
@@ -309,13 +341,13 @@ impl Engine {
         let par = if o.parent().is_empty() || o.parent() == a.root || o.parent() == a.personal_root
         {
             db::node(c, ROOT)?
-        } else if let Some(n) = self.materialize(c, a, o.parent(), seen)? {
+        } else if let Some(n) = self.materialize(c, a, o.parent(), seen, events)? {
             n
         } else {
             // Shared-with-me and orphaned items have no traversable parent.
             db::node(c, ROOT)?
         };
-        self.project_source(c, a, &o)?;
+        self.project_source(c, a, &o, events)?;
         let retained = !o.dir()
             && c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM retained WHERE account=? AND remote=?)",
@@ -376,15 +408,17 @@ impl Engine {
             && o.dir()
             && (target.is_some() || (old.path != desired && db::bindings(c, &old.id)?.len() > 1))
         {
-            self.detach_origin(c, a, id, old)?;
+            self.detach_origin(c, a, id, old, events)?;
             current = None;
         }
         if let Some(mut n) = target {
             db::bind(c, &n.id, &a.alias, id)?;
             remember(c, &a.alias, &o, &n.path)?;
             if n.readonly && o.can_write(a.full_scope) {
+                let before = Entry::visible(&n);
                 n.readonly = false;
                 db::save(c, &n)?;
+                events.record(before, &n);
             }
             return Ok(Some(n));
         }
@@ -436,8 +470,9 @@ impl Engine {
             }
             self.drop_cached_content(c, &n)?;
         }
+        let old = Entry::visible(&n);
         populate(&mut n, &o, a, readonly);
-        self.save_projection(c, &mut n, &path)?;
+        self.save_projection(c, &mut n, &path, old, events)?;
         db::bind(c, &n.id, &a.alias, id)?;
         remember(c, &a.alias, &o, &path)?;
         Ok(Some(n))

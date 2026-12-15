@@ -330,7 +330,14 @@ impl FileSystemContext for Volume {
         }
         let n = self
             .engine
-            .create(&name(p)?, opt & 1 != 0)
+            .create_input(
+                &name(p)?,
+                opt & 1 != 0,
+                None,
+                None,
+                None,
+                crate::changes::Origin::Kernel,
+            )
             .map_err(status)?;
         let n = self.engine.basic(&n.id, attr, 0, 0).map_err(status)?;
         self.handle(&self.engine.db.lock(), &n, opt, access, out)
@@ -358,7 +365,9 @@ impl FileSystemContext for Volume {
         }
         self.engine.close(&h.id);
         if flags & 1 != 0
-            && let Err(e) = self.engine.delete(&h.id)
+            && let Err(e) =
+                self.engine
+                    .delete_if_current(&h.id, None, crate::changes::Origin::Kernel)
         {
             eprintln!("deferred delete failed for {}: {e}", h.id);
         }
@@ -518,7 +527,13 @@ impl FileSystemContext for Volume {
     }
     fn rename(&self, h: &Handle, _old: &U16CStr, new: &U16CStr, replace: bool) -> Result<()> {
         self.engine
-            .rename(&h.id, &name(new)?, replace)
+            .rename_if_current(
+                &h.id,
+                &name(new)?,
+                replace,
+                None,
+                crate::changes::Origin::Kernel,
+            )
             .map_err(status)?;
         Ok(())
     }
@@ -529,25 +544,71 @@ impl FileSystemContext for Volume {
         Ok(())
     }
 }
-impl NotifyingFileSystemContext<Vec<String>> for Volume {
-    fn should_notify(&self) -> Option<Vec<String>> {
-        let mut q = self.engine.changes.lock();
-        if q.is_empty() {
-            None
-        } else {
-            Some(std::mem::take(&mut *q))
+impl NotifyingFileSystemContext<()> for Volume {
+    fn should_notify(&self) -> Option<()> {
+        self.engine.changes.lock().pending().then_some(())
+    }
+    fn notify(&self, _: (), notifier: &Notifier) {
+        // NotifyBegin can be busy during rename. Drain only once it succeeded.
+        let batch = self.engine.changes.lock().drain();
+        if !send_notifications(notifier, &batch) {
+            drop(
+                self.engine
+                    .metrics
+                    .notification_overflow(batch.len() as u64),
+            );
+            let mut q = self.engine.changes.lock();
+            q.refresh(&batch);
         }
     }
-    fn notify(&self, items: Vec<String>, notifier: &Notifier) {
-        for path in items {
-            let mut event = NotifyInfo::<2048>::new();
-            if event.set_name(path.replace('/', "\\")).is_ok() {
-                event.action = 3;
-                event.filter = 0x1f;
-                notifier.notify(&event);
+}
+
+// WinFsp queues one independent system work item per notify call. Sending
+// two separate records can lose the old name (including case-only renames).
+// Use the official packed buffer API for each bounded group.
+fn send_notifications(notifier: &Notifier, batch: &[crate::changes::Change]) -> bool {
+    use winfsp_sys::{FSP_FILE_SYSTEM, FspFileSystemNotify};
+    #[repr(align(8))]
+    struct Aligned([u8; 16384]);
+    let mut buf = Aligned([0; 16384]);
+    // SAFETY: winfsp 0.13.2's Notifier has exactly one *mut FSP_FILE_SYSTEM
+    // field. It occupies the full pointer-sized, pointer-aligned object, so its
+    // offset is zero. Only borrow that pointer during this NotifyBegin callback.
+    // Recheck the wrapper before changing the exact pin in Cargo.toml.
+    const {
+        assert!(size_of::<Notifier>() == size_of::<*mut FSP_FILE_SYSTEM>());
+        assert!(align_of::<Notifier>() == align_of::<*mut FSP_FILE_SYSTEM>());
+    }
+    let fs = unsafe {
+        std::ptr::from_ref(notifier)
+            .cast::<*mut FSP_FILE_SYSTEM>()
+            .read()
+    };
+    let send = |buf: &mut Aligned, size: u32| {
+        // SAFETY: the aligned buffer contains size bytes of packed notify
+        // records. The synchronous call copies them before returning.
+        size == 0 || unsafe { FspFileSystemNotify(fs, buf.0.as_mut_ptr().cast(), size.into()) } >= 0
+    };
+    let mut cursor = 0;
+    for change in batch {
+        // Reserve enough space for both halves before appending an old name.
+        let reserve = if change.action == 4 { 8224 } else { 4112 };
+        if buf.0.len() - (cursor as usize) < reserve {
+            if !send(&mut buf, cursor) {
+                return false;
             }
+            cursor = 0;
+        }
+        let mut event = NotifyInfo::<2048>::new();
+        event.action = change.action;
+        event.filter = change.filter;
+        if event.set_name(change.path.replace('/', "\\")).is_err()
+            || !event.append_to_buffer(&mut buf.0, &mut cursor)
+        {
+            return false;
         }
     }
+    send(&mut buf, cursor)
 }
 pub fn mount(engine: Arc<Engine>) -> anyhow::Result<FileSystemHost<Volume>> {
     let _init = winfsp::winfsp_init()
@@ -578,9 +639,8 @@ pub fn mount(engine: Arc<Engine>) -> anyhow::Result<FileSystemHost<Volume>> {
         .pass_query_directory_pattern(false);
     let mut opts = FileSystemParams::default_params(params);
     opts.use_dir_info_by_name = true;
-    let mut host =
-        FileSystemHost::<Volume>::new_with_timer::<Vec<String>, 500>(opts, Volume { engine, sd })
-            .map_err(|e| anyhow::anyhow!("create WinFsp volume: {e:?}"))?;
+    let mut host = FileSystemHost::<Volume>::new_with_timer::<(), 500>(opts, Volume { engine, sd })
+        .map_err(|e| anyhow::anyhow!("create WinFsp volume: {e:?}"))?;
     host.mount(&format!("{letter}:"))
         .map_err(|e| anyhow::anyhow!("mount {letter}: {e:?}"))?;
     host.start()
@@ -596,6 +656,7 @@ fn cached_reader_defers_only_its_own_remote_change_across_restart() -> anyhow::R
     let first = put(&p, "/first", b"one")?;
     let second = put(&p, "/second", b"two")?;
     p.sync_account("A", false)?;
+    p.changes.lock().drain();
     assert!(p.mount.cached.acquire(&p.db.lock(), &first, false)?);
     p.hold(&first.id);
     for (n, name) in [
@@ -617,6 +678,22 @@ fn cached_reader_defers_only_its_own_remote_change_across_restart() -> anyhow::R
             })
     };
     assert_eq!(queued(&p)?, 1);
+    let volume = Volume {
+        engine: p.clone(),
+        sd: Vec::new(),
+    };
+    // A busy NotifyBegin skips notify() after should_notify().
+    assert_eq!(volume.should_notify(), Some(()));
+    assert_eq!(volume.should_notify(), Some(()));
+    drop(volume);
+    use crate::changes::Change;
+    assert_eq!(
+        p.changes.lock().drain(),
+        vec![
+            Change::name("/second", false, 4),
+            Change::name("/other", false, 5)
+        ]
+    );
     let cfg = p.config().as_ref().clone();
     drop(p);
     let restarted = Engine::open(home.path(), cfg, drive)?;
@@ -624,5 +701,12 @@ fn cached_reader_defers_only_its_own_remote_change_across_restart() -> anyhow::R
     assert_eq!(restarted.stat("/latest")?.id, first.id);
     assert!(restarted.stat("/intermediate").is_err());
     assert_eq!(queued(&restarted)?, 0);
+    assert_eq!(
+        restarted.changes.lock().drain(),
+        vec![
+            Change::name("/first", false, 4),
+            Change::name("/latest", false, 5)
+        ]
+    );
     Ok(())
 }

@@ -22,11 +22,11 @@ function Invoke-BenchAdp {
 }
 function Measure-DiskSample([string]$File,[int]$pass,[string]$kind) {
     $sw=[Diagnostics.Stopwatch]::StartNew()
-    $writeTime=$beforeFlush=$null
+    $writeTime=$beforeFlush=$writeFirst=$null
     if (!$HotOnly -or $pass -eq 0) {
         $f=[IO.FileStream]::new($File,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read,1,$options)
         try {
-            for ($i=0;$i -lt $MiB;$i++) {[BitConverter]::GetBytes([int]$i).CopyTo($chunk,0); $f.Write($chunk,0,$chunk.Length)}
+            for ($i=0;$i -lt $MiB;$i++) {[BitConverter]::GetBytes([int]$i).CopyTo($chunk,0); $f.Write($chunk,0,$chunk.Length);if(!$i){$writeFirst=$sw.Elapsed.TotalMilliseconds}}
             $beforeFlush=$sw.Elapsed.TotalSeconds
             $f.Flush($true)
         } finally {$f.Dispose()}
@@ -49,13 +49,13 @@ function Measure-DiskSample([string]$File,[int]$pass,[string]$kind) {
     foreach ($phase in 1,2) {
         $sw.Restart()
         $f=[IO.FileStream]::new($File,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1,$options)
-        try {for ($i=0;$i -lt $MiB;$i++) {$f.ReadExactly($sample,0,$sample.Length)}} finally {$f.Dispose()}
+        try {for ($i=0;$i -lt $MiB;$i++) {$f.ReadExactly($sample,0,$sample.Length);if(!$i){$readFirst=$sw.Elapsed.TotalMilliseconds}}} finally {$f.Dispose()}
         $readTime=$sw.Elapsed.TotalSeconds
         if ($phase -eq 1) {$firstRead=$readTime}
     }
     $meters=if ($kind -eq 'pool') {Invoke-BenchAdp call metrics.snapshot}
     if ($meters -and $meters.download.calls -ne $downloadCount){throw 'Unexpected download during local read'}
-    [pscustomobject]@{pass=$pass;type=$kind;size=$MiB;beforeFlush=$beforeFlush;flushSec=$writeTime-$beforeFlush;firstSec=$firstRead;meters=$meters;write=$(if ($writeTime){[math]::Round($MiB/$writeTime,2)});read=[math]::Round($MiB/$readTime,2);hash=(Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash}
+    [pscustomobject]@{pass=$pass;type=$kind;size=$MiB;beforeFlush=$beforeFlush;flushSec=$writeTime-$beforeFlush;firstSec=$firstRead;firstMiBReadMs=$readFirst;firstMiBWriteMs=$writeFirst;readSec=$readTime;writeSec=$writeTime;meters=$meters;write=$(if ($writeTime){[math]::Round($MiB/$writeTime,2)});read=[math]::Round($MiB/$readTime,2);hash=(Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash}
 }
 try {
     $null=Invoke-BenchAdp init --drive $Drive --lab 2
@@ -81,7 +81,7 @@ try {
             $counters[$m]=[pscustomobject]@{calls=($pool.meters.$m.calls-$prior.$m.calls);bytes=($pool.meters.$m.bytes-$prior.$m.bytes);ms=[math]::Round(($pool.meters.$m.ns-$prior.$m.ns)/1e6,3)}
         }
         if (!$Pinned -and $counters.download.calls -ne 0) {throw 'Unexpected download during local profiling'}
-        [pscustomobject]@{timings=$counters;diskFlush=$raw.flushSec;poolFlush=$pool.flushSec;diskFirst=$raw.firstSec;poolFirst=$pool.firstSec;trial=$i;warmup=$i -eq 0;mib=$MiB;diskW=$raw.write;diskR=$raw.read;poolW=$pool.write;poolR=$pool.read;T1=[math]::Round($pool.read/$raw.read,4);T2=$(if ($raw.write){[math]::Round($pool.write/$raw.write,4)});sha256=$pool.hash}
+        [pscustomobject]@{timings=$counters;diskReadMs=$raw.firstMiBReadMs;poolReadMs=$pool.firstMiBReadMs;diskWriteMs=$raw.firstMiBWriteMs;poolWriteMs=$pool.firstMiBWriteMs;diskReadSec=$raw.readSec;poolReadSec=$pool.readSec;diskWriteSec=$raw.writeSec;poolWriteSec=$pool.writeSec;diskFlush=$raw.flushSec;poolFlush=$pool.flushSec;diskFirst=$raw.firstSec;poolFirst=$pool.firstSec;trial=$i;warmup=$i -eq 0;mib=$MiB;diskW=$raw.write;diskR=$raw.read;poolW=$pool.write;poolR=$pool.read;T1=[math]::Round($pool.read/$raw.read,4);T2=$(if ($raw.write){[math]::Round($pool.write/$raw.write,4)});sha256=$pool.hash}
     }
     [pscustomobject]@{at=[datetimeoffset]::Now;binary=(Get-FileHash -LiteralPath $cli).Hash;drive_type=[IO.DriveInfo]::new($volume).DriveType.ToString();mode=$(if($Pinned){'pinned blocks'}else{'staged files'});daemon=(Get-FileHash (Join-Path $Bin "adpd.exe")).Hash;hot_only=[bool]$HotOnly;file_options=$options.ToString();pinned=[bool]$Pinned;online=[bool]$Online;samples=$samples} | ConvertTo-Json -Depth 7
 } finally {

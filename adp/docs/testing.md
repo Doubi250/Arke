@@ -139,3 +139,29 @@ cargo test --manifest-path adp/Cargo.toml --locked --release --lib -- --ignored 
 ```
 
 检查退出码、测试执行数和每组结果。窗口测量使用可交互会话，`benchmark-center.ps1 -TransferIO` 额外记录进度到界面帧的时间。每项预热后取 30 次，万项筛选 P95 ≤50 ms，进度 P95 ≤150 ms。目录刷新两侧 P95 差值 ≤20 ms。常规关闭后不再编辑时，1、10、30 GiB 文件对应的本地分配空间峰值分别不超过原文件的 1.10 倍，重读与重启后不得新增云端下载。进程中止恢复与虚拟机断电、模拟账号与实号、同一身份新日志与独立 Windows 身份恢复分别记录。不要用真实应用目录或生产盘运行故障注入。
+
+## 格式 3 之间的复核
+
+[云盘文件与空间检查](drive-inspection.md)沿用现有协议，以下示例用当前版本和上一版格式 3 包，按顺序独占空闲的 W 盘。
+
+```powershell
+$legacy=@{bindings_v1=1;revision_save_v1=0;quota_detail_v1=0;duplicate_report_v1=0;local_holders_v1=0;directory_usage_v1=0;content_search_v1=0;shortcut_resolve_v1=0;shortcut_create_v1=0}
+$current=$legacy.Clone()
+foreach($k in $legacy.Keys){$current[$k]=1}
+$matrix=@{old=$legacy;new=$current}|ConvertTo-Json -Compress
+./adp/tests/compatibility.ps1 -Bin $Bin -LegacyBin $Old -CapabilityMatrix $matrix -OutputFolder "$Out/combos"
+./adp/tests/rollback-current.ps1 -Bin $Bin -LegacyBin $Old -OutputFolder "$Out/back"
+./adp/tests/benchmark-desktop.ps1 -Bin $Bin -OutputFolder "$Out/list" -RefreshBudget
+./adp/tests/benchmark-center.ps1 -Bin $Bin -OutputFolder "$Out/panel" -TransferIO -ConcurrentScan
+./adp/tests/holders.ps1 -Bin $Bin -Probe $AppTest
+```
+
+- `$AppTest` 是该提交下 `cargo test -p arke-app --lib --locked --no-run` 生成的测试程序。占用测试在 NTFS 与隔离卷用已知外部进程打开文件、文件夹和工作目录，释放后复查。格式 3 往返会验证旧固定缓存和暂停队列，保留新写入并用旧程序重开同一数据库。请勿传入实际用户状态目录。
+- `-RefreshBudget` 在空载及并发查重两种状态下各交替测四轮，保存两侧各 120 个原始刷新时间。查重负载另记完成次数和运行时长，任何一次工作任务异常都会使测试失败。`-TransferIO` 会验证窗口的筛选和上传、下载反馈门槛。
+- 受限实号会话可先执行 `-Phase inspection`，再在 Google 网页核对本人创建的两个链接和原件。等待云端检索可见后以 `-Phase content` 复查。依次执行一次 `functional`、所需 `benchmark` 和一次 `cleanup`。也可在一次性模拟服务使用 `all`。实际 ID 和本机路径只留在受保护的本地验收目录，公开报告仅包含汇总值和散列。
+- `metrics.snapshot.media` 是 Google 数据面进程级累计计数，计时按相邻采样作差。配对测试期间保持其他媒体任务空闲。逐次记录首段到达、连接等待、网络读等待、调用方间隔、重连与重传、缓存写入及完成耗时。失败轮和单侧样本另列。吞吐按同尺寸、同账号配对报告中位比，并用总字节除以总时长计算累计比。
+- 长时间和资源测试单独运行，常规 CI 会跳过标为 ignored 的测试。查阅 `cargo test --manifest-path adp/Cargo.toml --lib -- --list --ignored`，只运行目标测试。切勿在实际用户电脑批量执行所有忽略项。
+
+```powershell
+cargo test --release --locked --manifest-path adp/Cargo.toml --lib -- --ignored --test-threads=1 --nocapture real_stalled_download healthy_long_read read_benchmark hot_revisit_trace
+```

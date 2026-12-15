@@ -322,9 +322,19 @@ impl Engine {
                         let n = self.checked_application_node(&path, args)?;
                         if args["action"] == "move" {
                             let target = child(&root.path, relative(argument(args, "target")?)?);
-                            self.rename_if_current(&n.id, &target, false, Some(&n))?;
+                            self.rename_if_current(
+                                &n.id,
+                                &target,
+                                false,
+                                Some(&n),
+                                crate::changes::Origin::Service,
+                            )?;
                         } else {
-                            self.delete_if_current(&n.id, Some(&n))?;
+                            self.delete_if_current(
+                                &n.id,
+                                Some(&n),
+                                crate::changes::Origin::Service,
+                            )?;
                         }
                     }
                     "pin" => {
@@ -378,6 +388,7 @@ impl Engine {
                 None,
                 Some(temp),
                 (mode == Mode::Hana).then_some(root.id.as_str()),
+                crate::changes::Origin::Service,
             )?
         } else {
             let old = self.checked_application_node(&path, args)?;

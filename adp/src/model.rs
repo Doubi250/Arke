@@ -604,6 +604,15 @@ mod tests {
             file.app_properties.clear();
         }
         let key = file.version_key();
+        // Recorded with the format-3 adp-v0.13.0-2 reader.
+        assert_eq!(
+            key,
+            if managed {
+                "revision:29f1f752ee004746db62a9dfcee0cf78a6ecd9f2235a5c37048784defe148e49"
+            } else {
+                "revision:cf69f21694a3cb7a566caeb7a2f7dd01b19b77e79329f024fb61d4c730d5103d"
+            }
+        );
         assert!(file.matches_version("12"));
         let mut later = file.clone();
         later.version = "14".into();

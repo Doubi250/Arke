@@ -7,12 +7,15 @@ use http_body::{Body, Frame, SizeHint};
 use std::{
     convert::Infallible,
     pin::Pin,
-    sync::OnceLock,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
+    },
     task::{Context as TaskContext, Poll},
 };
 use tokio::{runtime::Runtime, sync::watch, time::timeout};
 
-fn runtime() -> Result<&'static Runtime> {
+pub(super) fn runtime() -> Result<&'static Runtime> {
     static IO: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
     IO.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -25,8 +28,18 @@ fn runtime() -> Result<&'static Runtime> {
     .map_err(|e| anyhow::anyhow!("data runtime: {e}"))
 }
 
+#[derive(Default)]
+pub(super) struct UploadMeter {
+    pub(super) bytes: AtomicU64,
+    pub(super) first_ms: AtomicI64,
+}
+
 pub(super) struct Transport {
-    client: reqwest::Client,
+    pub(super) meter: Arc<UploadMeter>,
+    pub(super) client: reqwest::Client,
+    pub(super) verifier: reqwest::Client,
+    pub(super) connections: super::connect::Connections,
+    pub(super) verifier_connections: super::connect::Connections,
     pub(super) send_idle: Duration,
     pub(super) response_idle: Duration,
 }
@@ -36,6 +49,8 @@ pub(super) enum Receipt {
     Complete(Box<Remote>),
 }
 struct Frames {
+    upload: Arc<UploadMeter>,
+    first: bool,
     remaining: Bytes,
     demand: watch::Sender<usize>,
     meter: Box<dyn Fn(u64) + Send + Sync>,
@@ -52,6 +67,11 @@ impl Body for Frames {
         }
         let size = self.remaining.len().min(64 * 1024);
         let frame = self.remaining.split_to(size);
+        if self.first {
+            self.upload.first_ms.store(now(), Relaxed);
+            self.first = false;
+        }
+        self.upload.bytes.fetch_add(size as u64, Relaxed);
         (self.meter)(size as u64);
         self.demand.send_replace(self.remaining.len());
         Poll::Ready(Some(Ok(Frame::data(frame))))
@@ -66,16 +86,28 @@ impl Body for Frames {
 
 impl Transport {
     pub(super) fn new() -> Result<Self> {
-        let builder = reqwest::Client::builder()
-            .user_agent("ArkeDrivePool/0.1")
-            .connect_timeout(Duration::from_secs(12))
-            .http2_initial_stream_window_size(BLOCK as u32)
-            .http2_initial_connection_window_size(4 * BLOCK as u32)
-            .redirect(reqwest::redirect::Policy::none());
-        #[cfg(test)]
-        let builder = builder.no_proxy();
+        let connections = super::connect::Connections::default();
+        let verifier_connections = super::connect::Connections::default();
+        let build = |counter: super::connect::Connections| {
+            let builder = reqwest::Client::builder()
+                .connector_layer(counter)
+                .user_agent("ArkeDrivePool/0.1")
+                .connect_timeout(Duration::from_secs(12))
+                .http2_initial_stream_window_size(BLOCK as u32)
+                .http2_initial_connection_window_size(4 * BLOCK as u32)
+                .redirect(reqwest::redirect::Policy::none());
+            #[cfg(test)]
+            let builder = builder.no_proxy();
+            builder.build()
+        };
         Ok(Self {
-            client: builder.build()?,
+            meter: Arc::default(),
+            client: build(connections.clone())?,
+            // Do not let queued HTTP/2 DATA block a revision check that must
+            // finish before we can drain the media stream.
+            verifier: build(verifier_connections.clone())?,
+            connections,
+            verifier_connections,
             send_idle: Duration::from_secs(45),
             response_idle: Duration::from_secs(90),
         })
@@ -92,6 +124,8 @@ impl Transport {
         let count = bytes.len() as u64;
         let (tx, mut rx) = watch::channel(bytes.len());
         let body = Frames {
+            first: sent == 0,
+            upload: self.meter.clone(),
             remaining: bytes.into(),
             demand: tx,
             meter: Box::new(crate::traffic::meter(true)),

@@ -145,7 +145,13 @@ fn measure(e: &Arc<Engine>, a: &Account, size: u64, scratch: &Path) -> Result<()
         db::save(&c, &crate::recovery::source_root(a))?;
         for item in [&folder, &file] {
             db::put_object(&c, alias, item, "control")?;
-            e.materialize(&c, a, &item.id, &mut Default::default())?;
+            e.materialize(
+                &c,
+                a,
+                &item.id,
+                &mut Default::default(),
+                &mut Default::default(),
+            )?;
         }
     }
     let mut host = volume::mount(e.clone())?;

@@ -81,8 +81,10 @@ fn disk_write_survives_restart() -> Result<()> {
 }
 #[path = "center_tests.rs"]
 mod center;
+mod heat;
 #[path = "v2_tests.rs"]
 mod v2;
+mod watch;
 #[test]
 #[ignore = "requires installed WinFsp and a free W: drive"]
 fn windows_mount() -> Result<()> {
@@ -131,7 +133,11 @@ fn windows_mount() -> Result<()> {
     host.unmount();
     drop(host);
     ensure!(!root.exists(), "volume left behind");
-    Ok(())
+    ensure!(
+        !pool.changes.lock().pending(),
+        "kernel operation announced twice"
+    );
+    watch::remote_windows_notifications()
 }
 
 pub(super) fn members(count: usize) -> Result<(tempfile::TempDir, Arc<Lab>, Arc<Engine>)> {

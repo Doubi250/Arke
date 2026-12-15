@@ -7,6 +7,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
+mod heat;
+pub(crate) use heat::Heat;
 use std::{fs, io::ErrorKind, path::PathBuf};
 
 /// A file context is bound to one node. Keep only its last two sources so that
@@ -17,6 +19,7 @@ use std::{fs, io::ErrorKind, path::PathBuf};
 pub(crate) struct OpenReads {
     sources: parking_lot::Mutex<std::collections::VecDeque<Source>>,
     sequential: bool,
+    foreground: Option<heat::Position>,
     media: parking_lot::Mutex<Option<crate::media::Media>>,
 }
 struct Source {
@@ -29,6 +32,7 @@ impl OpenReads {
     pub(crate) fn new(sequential: bool) -> Self {
         Self {
             sequential,
+            foreground: Some(Default::default()),
             ..Default::default()
         }
     }
@@ -275,7 +279,10 @@ impl Engine {
                 !current.deleted && current.version == n.version && current.remote == n.remote,
                 "file changed during read, refresh the folder"
             );
-            persist(&path, &data)?;
+            {
+                let _record = self.metrics.cache_fill(count);
+                persist(&path, &data)?;
+            }
             out.copy_from_slice(&data[skip as usize..skip as usize + out.len()]);
         }
         // Bound LRU write amplification on the hot path.
@@ -349,6 +356,14 @@ impl Engine {
             let len = (out.len() - copied).min((BLOCK - skip) as usize);
             self.read_block(n, pos / BLOCK, skip, &mut out[copied..copied + len], reads)?;
             copied += len;
+        }
+        if !out.is_empty()
+            && n.state == "clean"
+            && let Some(position) = &reads.foreground
+            && position.starts(&n.version, offset, out.len() as u64)
+            && !crate::traffic::background()
+        {
+            self.heat.lock().record(n, std::time::Instant::now());
         }
         Ok(())
     }
@@ -542,7 +557,7 @@ impl Engine {
             return Ok(());
         }
         let mut stmt=c.prepare("SELECT node,version,part,bytes,touched FROM blocks JOIN nodes ON nodes.id=blocks.node WHERE nodes.state NOT IN ('dirty','uploading','conflict','blocked','retry') AND (pinned=0 OR deleted=1 OR blocks.version != json_extract(nodes.data,'$.version')) ORDER BY touched")?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -553,6 +568,12 @@ impl Engine {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if minimum == 0 && config.cleanup == "lru" {
+            let heat = self.heat.lock();
+            let now = std::time::Instant::now();
+            // Stable ordering preserves SQL's LRU order at each frequency.
+            rows.sort_by_cached_key(|(id, version, ..)| heat.priority(id, version, now));
+        }
         for (id, version, part, bytes, touched) in rows {
             if need == 0 && touched >= cutoff {
                 break;

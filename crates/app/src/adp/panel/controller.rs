@@ -182,7 +182,11 @@ impl Data {
             if super::super::drive(p) == super::super::drive(Path::new(text(&data.usage, "volume")))
             {
                 if data.usage["mounted"] == true {
-                    data.selected = Some(get("file.status", &json!({"path":p}))?);
+                    let mut request = json!({"path":p});
+                    if data.usage["capabilities"]["directory_usage_v1"] == 1 {
+                        request["inspect"] = Value::Bool(true);
+                    }
+                    data.selected = Some(get("file.status", &request)?);
                 }
             } else {
                 data.local_file = p.is_file();
@@ -225,6 +229,13 @@ pub(crate) struct Panel {
     pub(super) notice: String,
     pub(super) failed: bool,
     pub(super) busy: bool,
+    #[cfg(windows)]
+    pub(super) holders: holders::Check,
+    pub(super) content: Option<content::Search>,
+    pub(super) link: Option<shortcuts::State>,
+    pub(super) usage: usage::Usage,
+    pub(super) report: duplicates::Report,
+    pub(super) quota_open: Option<String>,
     pub(super) activity: Option<u64>,
     pub(super) filter: Option<FilterKind>,
     pub(super) inspecting: Option<Value>,
@@ -299,6 +310,13 @@ impl Panel {
             data: Data::default(),
             back: vec![],
             busy: false,
+            #[cfg(windows)]
+            holders: holders::Check::default(),
+            content: None,
+            link: None,
+            usage: usage::Usage::default(),
+            report: duplicates::Report::default(),
+            quota_open: None,
             notice: String::new(),
             failed: false,
             activity: None,
@@ -307,6 +325,16 @@ impl Panel {
             selected: std::collections::BTreeMap::new(),
             refresh: None,
             fetch: Fetch::default(),
+        }
+    }
+    fn reset_inspections(&mut self) {
+        self.content = None;
+        self.link = None;
+        self.usage = usage::Usage::default();
+        self.report = duplicates::Report::default();
+        #[cfg(windows)]
+        {
+            self.holders = holders::Check::default();
         }
     }
     fn remember(&self) {
@@ -347,6 +375,7 @@ impl Panel {
                 && self.pos.query.batch.is_empty();
             self.request(cx);
         } else {
+            self.reset_inspections();
             self.refresh = None;
             self.remember();
         }
@@ -506,7 +535,15 @@ impl Panel {
             self.selected.clear();
             self.inspecting = None;
         }
+        if self.pos.view != View::Files
+            || self.data.usage["pool"] != snapshot.usage["pool"]
+            || self.data.selected.as_ref().map(|v| &v["id"])
+                != snapshot.selected.as_ref().map(|v| &v["id"])
+        {
+            self.reset_inspections();
+        }
         self.data = snapshot;
+        self.refresh_usage(false, cx);
         self.start_watch(cx);
         self.remember();
         if changed {
@@ -553,6 +590,7 @@ impl Panel {
         self.replace(pos, cx);
     }
     fn replace(&mut self, pos: Position, cx: &mut Context<Self>) {
+        self.reset_inspections();
         self.pos = pos;
         self.filter = None;
         self.inspecting = None;
@@ -734,6 +772,16 @@ impl Panel {
                     },
                     cx,
                 );
+            }
+            #[cfg(windows)]
+            Action::Holders => self.check_holders(cx),
+            Action::Content(cmd) => self.content_command(cmd, window, cx),
+            Action::Shortcut(cmd) => self.shortcut_command(cmd, window, cx),
+            Action::FolderUsage => self.refresh_usage(true, cx),
+            Action::Report(cmd) => self.duplicate_command(cmd, cx),
+            Action::Quota(alias) => {
+                self.quota_open = (self.quota_open.as_ref() != Some(&alias)).then_some(alias);
+                cx.notify();
             }
             Action::Load => self.request(cx),
             _ if self.busy => {}

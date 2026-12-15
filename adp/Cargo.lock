@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "arke-core"
-version = "0.13.0"
+version = "0.0.0"
 dependencies = [
  "aho-corasick",
  "arke-formats",
@@ -233,6 +233,7 @@ dependencies = [
  "http-body",
  "ico",
  "jiff",
+ "md-5",
  "memchr",
  "notify",
  "parking_lot",
@@ -247,10 +248,12 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
+ "tower",
  "url",
  "uuid",
  "windows-sys 0.61.2",
  "winfsp",
+ "winfsp-sys",
  "winreg",
  "zeroize",
  "zip",
@@ -258,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "arke-formats"
-version = "0.13.0"
+version = "0.0.0"
 dependencies = [
  "jiff",
  "log",

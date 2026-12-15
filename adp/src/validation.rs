@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use rand::RngCore;
 #[cfg(test)]
 mod desktop;
+mod links;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -193,6 +194,9 @@ impl Trial {
                 Some(&path),
             )?;
             Self::refresh(e, alias)?;
+            // Take one explicit quota sample for each member of the trial, even
+            // when the prior installation recently checked its account.
+            e.quota(alias)?;
         }
         let root = e.stat(&self.root)?;
         let bindings = db::bindings(&e.db.lock(), &root.id)?;
@@ -227,6 +231,12 @@ impl Engine {
             .as_ref()
             .context("not an acceptance profile")?;
         ensure!(self.online(), "offline");
+        if method == "accept.inspectSample" {
+            return t.inspect_sample(self, args);
+        }
+        if method == "accept.trashShortcuts" {
+            return t.trash_links(self);
+        }
         if method == "accept.receipt" {
             let node = if let Some(id) = args["id"].as_str() {
                 self.get(id)?
@@ -370,12 +380,13 @@ impl Engine {
                         .any(|r| r.account == alias && r.parent == base && r.name == name),
                     "use an unused trial index"
                 );
+                let epoch = now();
                 let started = Instant::now();
                 let object = t.create(self, &mut rows, alias, &base, &name, Some(&payload))?;
                 let seconds = started.elapsed().as_secs_f64();
                 Trial::refresh(self, alias)?;
                 Ok(
-                    json!({"path":path,"id":object.id,"bytes":object.size(),"sha256":object.sha256_checksum,"seconds":seconds}),
+                    json!({"path":path,"id":object.id,"bytes":object.size(),"sha256":object.sha256_checksum,"seconds":seconds,"epoch":epoch}),
                 )
             }
             "accept.download" => {
