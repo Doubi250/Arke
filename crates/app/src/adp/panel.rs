@@ -102,6 +102,7 @@ impl View {
 #[derive(Clone)]
 enum Action {
     Load,
+    Quota(String),
     Tab(View),
     Go(Route),
     Rpc(&'static str, Value),
@@ -112,7 +113,9 @@ enum Action {
 
 fn perform(action: Action) -> io::Result<String> {
     match action {
-        Action::Load | Action::Tab(_) | Action::Go(_) => return Ok(String::new()),
+        Action::Load | Action::Quota(_) | Action::Tab(_) | Action::Go(_) => {
+            return Ok(String::new());
+        }
         Action::Rpc(method, args) => {
             let reply = if matches!(method, "pin.enqueue" | "transfer.retryItems") {
                 let reply = super::batch_call(method, &args)?;
@@ -520,6 +523,21 @@ impl Panel {
                 ));
             }
         }
+        let detail = self.data.usage["capabilities"]["quota_detail_v1"] == 1;
+        let open = detail && self.quota_open.as_deref() == Some(name);
+        if detail {
+            buttons = buttons.child(button(
+                format!("usage-{name}"),
+                if open {
+                    t!("adp.collapse")
+                } else {
+                    t!("adp.quota_details")
+                }
+                .into_owned(),
+                Action::Quota(name.to_owned()),
+                cx,
+            ));
+        }
         let total = a["capacity"].as_f64().unwrap_or(0.);
         let used = a["used"].as_f64().unwrap_or(0.);
         #[expect(
@@ -574,6 +592,50 @@ impl Panel {
                             bytes(a, "reserved")
                         ))),
                 )
+                .when(open, |e| {
+                    let sample = &a["quota"];
+                    let value = |key: &str| {
+                        sample[key]
+                            .as_u64()
+                            .map(format_size)
+                            .unwrap_or_else(|| t!("adp.unknown").into_owned())
+                    };
+                    let status = if sample["consistent"] == true {
+                        format!(
+                            "{}  {}",
+                            t!("adp.quota_checked"),
+                            text(sample, "checked_at")
+                        )
+                    } else {
+                        t!("adp.quota_wait").into_owned()
+                    };
+                    let e = e.child(
+                        row()
+                            .child(hint(format!(
+                                "{}  {}",
+                                t!("adp.total_used"),
+                                bytes(a, "used")
+                            )))
+                            .child(hint(format!("Drive  {}", value("drive"))))
+                            .child(hint(format!(
+                                "{}  {}",
+                                t!("adp.trash_part"),
+                                value("trash")
+                            )))
+                            .child(hint(format!(
+                                "{}  {}",
+                                t!("adp.other_services"),
+                                value("other")
+                            ))),
+                    );
+                    e.child(
+                        row()
+                            .when(self.data.usage["online"] != true, |d| {
+                                d.child(dashboard::badge(t!("adp.off").into_owned(), true))
+                            })
+                            .child(hint(status)),
+                    )
+                })
                 .when(!text(a, "message").is_empty(), |e| {
                     e.child(hint(text(a, "message")))
                 }),
@@ -721,6 +783,14 @@ mod tests {
         assert!(cx.debug_bounds("place-B").is_none());
         assert!(cx.debug_bounds("account.pause-A").is_none());
         assert!(cx.debug_bounds("auth-A").is_none());
+        assert!(cx.debug_bounds("usage-A").is_none());
+        panel.update(cx, |p, cx| {
+            p.data.usage["capabilities"]["quota_detail_v1"] = json!(1);
+            p.quota_open = Some("A".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-A").is_some());
         panel.update(cx, |p, cx| {
             p.data.usage["accounts"][1]["status"] = json!("ready");
             cx.notify();

@@ -291,9 +291,10 @@ impl Drive for Google {
     fn quota(&self, a: &str) -> Result<Quota> {
         let v = self.json(
             a,
-            self.http
-                .get(format!("{}/about", self.api))
-                .query(&[("fields", "storageQuota(limit,usage)")]),
+            self.http.get(format!("{}/about", self.api)).query(&[(
+                "fields",
+                "storageQuota(limit,usage,usageInDrive,usageInDriveTrash)",
+            )]),
         )?;
         let q = &v["storageQuota"];
         Ok(Quota {
@@ -301,6 +302,8 @@ impl Drive for Google {
                 .parse()
                 .context("no individual account limit")?,
             used: string(q, "usage").parse()?,
+            drive: string(q, "usageInDrive").parse().ok(),
+            trash: string(q, "usageInDriveTrash").parse().ok(),
         })
     }
     fn generate(&self, a: &str) -> Result<String> {

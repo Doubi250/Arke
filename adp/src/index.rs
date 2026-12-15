@@ -169,6 +169,7 @@ impl Engine {
         db::bind(&tx, ROOT, alias, &a.root)?;
         db::save(&tx, &crate::recovery::source_root(&a))?;
         tx.commit()?;
+        self.quotas.lock().record(&a, quota);
         self.save_members(&c)?;
         self.events.publish("account", crate::api::identity(&a));
         self.notify(SOURCES);
@@ -195,13 +196,12 @@ impl Engine {
         Ok(())
     }
     pub fn quota(&self, alias: &str) -> Result<()> {
-        ensure!(
-            !db::account(&self.db.lock(), alias)?.rate_limited(),
-            "account rate limited, retry later"
-        );
+        let before = db::account(&self.db.lock(), alias)?;
+        ensure!(!before.rate_limited(), "account rate limited, retry later");
         let q = self.drive.quota(alias)?;
         let c = self.db.lock();
         let mut a = db::account(&c, alias)?;
+        ensure!(a.sub == before.sub, "account changed during quota refresh");
         a.used = q.used;
         a.capacity = q.capacity;
         a.checked = now();
@@ -216,6 +216,7 @@ impl Engine {
             a.health(status, "");
         }
         db::put_account(&c, &a)?;
+        self.quotas.lock().record(&a, q);
         self.events.publish("capacity", crate::api::identity(&a));
         Ok(())
     }

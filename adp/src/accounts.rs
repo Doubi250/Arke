@@ -329,6 +329,7 @@ impl Engine {
                 select_primary(&tx, next)?;
             }
             tx.commit()?;
+            self.quotas.lock().forget(a);
             events.publish(self);
             self.save_members(&c)?;
         }

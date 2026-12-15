@@ -29,6 +29,7 @@ mod mutation;
 #[cfg_attr(not(test), allow(dead_code))] // Reserved provider contract, not a shipped integration.
 mod protection;
 pub mod provider;
+mod quota;
 pub mod recovery;
 mod revisions;
 pub mod search;

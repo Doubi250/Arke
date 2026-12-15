@@ -472,7 +472,9 @@ fn sequential_media_stops_on_seek_revision_and_early_eof() -> Result<()> {
 #[test]
 fn pages_removals_quota_capabilities_and_byte_ranges() -> Result<()> {
     let r = Rig::authorized(vec![
-        ok(r#"{"storageQuota":{"limit":"5000000000000","usage":"12345"}}"#),
+        ok(
+            r#"{"storageQuota":{"limit":"5000000000000","usage":"12345","usageInDrive":"8020","usageInDriveTrash":"112"}}"#,
+        ),
         ok(r#"{"startPageToken":"t0"}"#),
         ok(r#"{"files":[],"nextPageToken":"more"}"#),
         ok(r#"{"files":[{"id":"a","name":"α.docx","size":"2048"}]}"#),
@@ -493,6 +495,7 @@ fn pages_removals_quota_capabilities_and_byte_ranges() -> Result<()> {
     let g = &r.google;
     let q = g.quota("A")?;
     assert_eq!((q.capacity, q.used), (5_000_000_000_000, 12345));
+    assert_eq!((q.drive, q.trash), (Some(8020), Some(112)));
     assert_eq!(g.start("A")?, "t0");
     let start = g.files("A", "", "trashed=false")?;
     assert_eq!(start.next, "more");

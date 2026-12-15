@@ -37,6 +37,8 @@ pub struct Change {
 pub struct Quota {
     pub capacity: u64,
     pub used: u64,
+    pub drive: Option<u64>,
+    pub trash: Option<u64>,
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Target {
@@ -244,7 +246,12 @@ impl Drive for Lab {
             .map(|v| v as u64)
             .unwrap_or(5 * 1024 * GIB);
         let used = self.files(a, "", "")?.rows.iter().map(Remote::size).sum();
-        Ok(Quota { capacity, used })
+        Ok(Quota {
+            capacity,
+            used,
+            drive: Some(used),
+            trash: Some(0),
+        })
     }
     fn start(&self, a: &str) -> Result<String> {
         self.check(a)?;

@@ -225,6 +225,7 @@ pub(crate) struct Panel {
     pub(super) notice: String,
     pub(super) failed: bool,
     pub(super) busy: bool,
+    pub(super) quota_open: Option<String>,
     pub(super) activity: Option<u64>,
     pub(super) filter: Option<FilterKind>,
     pub(super) inspecting: Option<Value>,
@@ -299,6 +300,7 @@ impl Panel {
             data: Data::default(),
             back: vec![],
             busy: false,
+            quota_open: None,
             notice: String::new(),
             failed: false,
             activity: None,
@@ -734,6 +736,10 @@ impl Panel {
                     },
                     cx,
                 );
+            }
+            Action::Quota(alias) => {
+                self.quota_open = (self.quota_open.as_ref() != Some(&alias)).then_some(alias);
+                cx.notify();
             }
             Action::Load => self.request(cx),
             _ if self.busy => {}
