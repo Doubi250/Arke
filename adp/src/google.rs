@@ -484,8 +484,12 @@ impl Drive for Google {
         use std::sync::atomic::Ordering::Relaxed;
         let mut media = self.reads.metrics.snapshot();
         let connections = &self.payload.connections.0;
-        media["connections"] = json!(connections.attempts.load(Relaxed));
-        media["connect_us"] = json!(connections.micros.load(Relaxed));
+        let verifier = &self.payload.verifier_connections.0;
+        let checks = verifier.attempts.load(Relaxed);
+        media["identity_connections"] = json!(checks);
+        media["connections"] = json!(connections.attempts.load(Relaxed) + checks);
+        media["connect_us"] =
+            json!(connections.micros.load(Relaxed) + verifier.micros.load(Relaxed));
         media["upload_body"] = json!(self.payload.meter.bytes.load(Relaxed));
         media["upload_first_ms"] = json!(self.payload.meter.first_ms.load(Relaxed));
         Some(media)

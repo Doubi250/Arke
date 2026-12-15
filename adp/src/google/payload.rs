@@ -37,7 +37,9 @@ pub(super) struct UploadMeter {
 pub(super) struct Transport {
     pub(super) meter: Arc<UploadMeter>,
     pub(super) client: reqwest::Client,
+    pub(super) verifier: reqwest::Client,
     pub(super) connections: super::connect::Connections,
+    pub(super) verifier_connections: super::connect::Connections,
     pub(super) send_idle: Duration,
     pub(super) response_idle: Duration,
 }
@@ -85,19 +87,27 @@ impl Body for Frames {
 impl Transport {
     pub(super) fn new() -> Result<Self> {
         let connections = super::connect::Connections::default();
-        let builder = reqwest::Client::builder()
-            .connector_layer(connections.clone())
-            .user_agent("ArkeDrivePool/0.1")
-            .connect_timeout(Duration::from_secs(12))
-            .http2_initial_stream_window_size(BLOCK as u32)
-            .http2_initial_connection_window_size(4 * BLOCK as u32)
-            .redirect(reqwest::redirect::Policy::none());
-        #[cfg(test)]
-        let builder = builder.no_proxy();
+        let verifier_connections = super::connect::Connections::default();
+        let build = |counter: super::connect::Connections| {
+            let builder = reqwest::Client::builder()
+                .connector_layer(counter)
+                .user_agent("ArkeDrivePool/0.1")
+                .connect_timeout(Duration::from_secs(12))
+                .http2_initial_stream_window_size(BLOCK as u32)
+                .http2_initial_connection_window_size(4 * BLOCK as u32)
+                .redirect(reqwest::redirect::Policy::none());
+            #[cfg(test)]
+            let builder = builder.no_proxy();
+            builder.build()
+        };
         Ok(Self {
             meter: Arc::default(),
-            client: builder.build()?,
+            client: build(connections.clone())?,
+            // Do not let queued HTTP/2 DATA block a revision check that must
+            // finish before we can drain the media stream.
+            verifier: build(verifier_connections.clone())?,
             connections,
+            verifier_connections,
             send_idle: Duration::from_secs(45),
             response_idle: Duration::from_secs(90),
         })

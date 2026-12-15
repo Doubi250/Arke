@@ -15,6 +15,7 @@ enum Fault {
     None,
     Cut(u64),
     Stall(Duration),
+    StallIdentity,
     Throttle(Duration),
     Status(u16),
     WrongRange,
@@ -126,6 +127,7 @@ fn setup(size: u64, faults: Vec<Fault>) -> Result<(Rig, Remote, Server)> {
     };
     thread::spawn(move || -> Result<()> {
         let mut actions = faults.into_iter();
+        let mut stall_identity = false;
         while !stop.load(Ordering::Acquire) {
             let mut socket = match listener.accept() {
                 Ok((s, _)) => s,
@@ -139,6 +141,7 @@ fn setup(size: u64, faults: Vec<Fault>) -> Result<(Rig, Remote, Server)> {
             let (media, start) = receive(&socket)?;
             if media {
                 let fault = actions.next().unwrap_or_default();
+                stall_identity = matches!(fault, Fault::StallIdentity);
                 offsets.lock().push(start.unwrap_or(0));
                 if matches!(fault, Fault::Deleted) {
                     file.trashed = true;
@@ -148,6 +151,9 @@ fn setup(size: u64, faults: Vec<Fault>) -> Result<(Rig, Remote, Server)> {
                 }
                 thread::spawn(move || serve(socket, size, start, fault));
             } else {
+                if stall_identity {
+                    thread::sleep(Duration::from_secs(2));
+                }
                 let body = serde_json::to_string(&file)?;
                 write!(
                     socket,
@@ -206,7 +212,13 @@ fn resumes_interrupted_body_at_contiguous_offset() -> Result<()> {
             assert_eq!(stats["bytes"], obj.size());
             assert_eq!(stats["resumed_bytes"], obj.size() - split);
             assert_eq!(stats["retries"], 1);
-            assert!(stats["connections"].as_u64().unwrap() >= 2);
+            let checks = if streaming { 2 } else { 1 };
+            // The fixture closes each response. Both initial verification and
+            // continuation checks must use the independent verifier pool.
+            assert_eq!(stats["identity_checks"], checks);
+            assert_eq!(stats["identity_connections"], checks);
+            assert_eq!(stats["identity_stalls"], 0);
+            assert_eq!(stats["connections"], 2 + checks);
             println!("stream={streaming} offset={split} digest=ok {stats}");
         }
     }
@@ -263,6 +275,27 @@ fn network_idle_is_not_total_time_or_consumer_pause() -> Result<()> {
     reader.read_to_end(&mut bytes)?;
     assert_eq!(bytes, vec![b'x'; 8192]);
     assert_eq!(*s.offsets.lock(), [0]);
+    Ok(())
+}
+
+#[test]
+fn stalled_identity_releases_no_unverified_bytes() -> Result<()> {
+    let (mut r, object, s) = setup(8192, vec![Fault::StallIdentity])?;
+    r.google.reads.idle = Duration::from_millis(400);
+    let err = download(&r.google, &object, true).unwrap_err();
+    assert!(
+        err.to_string().contains("identity check stalled"),
+        "{err:#}"
+    );
+    assert_eq!(*s.offsets.lock(), [0]);
+    let stats = r.google.download_metrics().unwrap();
+    assert_eq!(stats["identity_checks"], 1);
+    assert_eq!(stats["identity_connections"], 1);
+    assert_eq!(stats["identity_stalls"], 1);
+    assert!(stats["identity_us"].as_u64().unwrap() >= 390_000);
+    assert_eq!(stats["bytes"], 0);
+    assert_eq!(stats["retries"], 0);
+    assert_eq!(stats["stalls"], 0);
     Ok(())
 }
 

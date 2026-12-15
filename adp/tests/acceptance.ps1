@@ -219,6 +219,11 @@ function Get-AcceptMedia($Before,$After,$Epoch=$null) {
     foreach($key in 'opens','bytes','retries','stalls','first_byte_us','waiting_us','headers_ms','connections','connect_us','permit_us','resumed_bytes','downstream_us','upload_body'){
         $data[$key]=$After.media.$key-$Before.media.$key
     }
+    if ($null -ne $After.media.identity_checks) {
+        foreach ($key in 'identity_checks','identity_stalls','identity_us','identity_connections') {
+            $data[$key]=$After.media.$key-$Before.media.$key
+        }
+    }
     if ($data.opens -gt 0) {
         $data.last_gap_us=$After.media.last_gap_us
         $data.cache_ms=($After.cache_fill.ns-$Before.cache_fill.ns)/1e6
