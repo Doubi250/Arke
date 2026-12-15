@@ -1,5 +1,6 @@
 //! The cloud page inside an Arke workspace. File operations keep their original
 //! broker and object-level permission checks.
+mod content;
 mod controller;
 mod dashboard;
 mod duplicates;
@@ -110,6 +111,7 @@ enum Action {
     Quota(String),
     Report(duplicates::Command),
     FolderUsage,
+    Content(content::Command),
     #[cfg(windows)]
     Holders,
     Tab(View),
@@ -123,6 +125,7 @@ enum Action {
 fn perform(action: Action) -> io::Result<String> {
     match action {
         Action::Load
+        | Action::Content(_)
         | Action::FolderUsage
         | Action::Report(_)
         | Action::Quota(_)

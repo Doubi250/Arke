@@ -709,3 +709,25 @@ fn revision_metadata_and_blob_only_use_get() -> Result<()> {
     assert_eq!(req[4].field("alt"), "media");
     Ok(())
 }
+
+#[test]
+fn full_text_query_is_url_encoded_once_and_incomplete_listing_is_not_empty() -> Result<()> {
+    let r = Rig::authorized(vec![
+        ok(r#"{"files":[],"nextPageToken":"more"}"#),
+        ok(r#"{"files":[{"id":"doc"}]}"#),
+        ok(r#"{"incompleteSearch":true}"#),
+    ])?;
+    let query = crate::search::content::expression(r"中文 foo'bar \new account:B");
+    let page = r.google.files("A", "", &query)?;
+    let more = r.google.files("A", &page.next, &query)?;
+    assert_eq!(more.rows[0].id, "doc");
+    assert!(r.google.files("A", "", &query).is_err());
+    let requests = r.requests()?;
+    assert_eq!(
+        requests[2].field("q"),
+        r#"trashed=false and fullText contains '"中文 foo\'bar \\new account:B"'"#
+    );
+    assert_eq!(requests[3].field("pageToken"), "more");
+    assert!(!requests[4].path.contains("alt=media"));
+    Ok(())
+}

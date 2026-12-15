@@ -218,6 +218,20 @@ impl Panel {
                 });
             tabs = tabs.child(control);
         }
+        if self.pos.view == View::Files && self.data.usage["capabilities"]["content_search_v1"] == 1
+        {
+            tabs = tabs.child(quiet(
+                "content-toggle",
+                if self.content.is_some() {
+                    t!("adp.collapse")
+                } else {
+                    t!("adp.content_search")
+                },
+                Icon::Search,
+                Action::Content(content::Command::Toggle),
+                cx,
+            ));
+        }
         if self.pos.view == View::Versions {
             tabs = tabs.child(heading(View::Versions.name()));
         }
@@ -267,10 +281,15 @@ impl Panel {
         }
         t!("adp.idle").into_owned()
     }
-    fn overview(&self, cx: &Context<Self>) -> gpui::Div {
+    fn overview(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let stats = &self.data.summary;
         let issues = number(stats, "issues");
         let mut body = div().flex().flex_col().gap(theme::s_12());
+        if let Some(search) = self.content.as_ref()
+            && self.data.usage["capabilities"]["content_search_v1"] == 1
+        {
+            body = body.child(self.content_card(search, window, cx));
+        }
         if self.pos.path.is_some() {
             return body.child(self.accounts(cx));
         }
@@ -607,7 +626,7 @@ impl Render for Panel {
             let body = if let Some(item) = &self.inspecting {
                 self.details(item, cx)
             } else if self.pos.view == View::Files {
-                self.overview(cx)
+                self.overview(window, cx)
             } else if self.pos.view == View::Issues {
                 self.issues(cx)
             } else {

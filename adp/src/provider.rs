@@ -288,7 +288,13 @@ impl Drive for Lab {
             .strip_prefix("trashed=false and fullText contains '")
             .and_then(|s| s.strip_suffix('\''))
         {
-            rows.retain(|o| lower(&o.name).contains(&lower(term)));
+            let term = term
+                .strip_prefix('"')
+                .and_then(|t| t.strip_suffix('"'))
+                .unwrap_or(term)
+                .replace("\\'", "'")
+                .replace("\\\\", "\\");
+            rows.retain(|o| lower(&o.name).contains(&lower(&term)));
         } else if !q.is_empty() && !q.starts_with("trashed=") {
             rows.retain(|o| lower(&o.name).contains(&lower(q)))
         }
