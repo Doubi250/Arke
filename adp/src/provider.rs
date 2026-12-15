@@ -118,6 +118,13 @@ pub trait Drive: Send + Sync {
     fn revisions(&self, _a: &str, _id: &str) -> Result<serde_json::Value> {
         bail!("no revision history")
     }
+    fn revision_info(&self, a: &str, remote: &str, rev: &str) -> Result<serde_json::Value> {
+        self.revisions(a, remote)?
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == rev))
+            .cloned()
+            .ok_or_else(crate::db::missing)
+    }
     fn revision(&self, _a: &str, _id: &str, _rev: &str, _out: &mut File) -> Result<()> {
         bail!("no old revision")
     }
@@ -419,7 +426,7 @@ impl Drive for Lab {
             "SELECT meta FROM events WHERE a=? AND id=? ORDER BY seq DESC",
             params![a, id],
         )?;
-        Ok(serde_json::json!(rows.into_iter().map(|r|serde_json::json!({"id":r.version,"size":r.size,"modifiedTime":r.modified_time})).collect::<Vec<_>>()))
+        Ok(serde_json::json!(rows.into_iter().map(|r|serde_json::json!({"id":r.version,"size":r.size,"modifiedTime":r.modified_time,"keepForever":true,"sha256Checksum":r.sha256_checksum})).collect::<Vec<_>>()))
     }
     fn revision(&self, a: &str, id: &str, rev: &str, out: &mut File) -> Result<()> {
         let mut f = File::open(self.base.join(stable(&format!("{a}:{id}:{rev}"))))?;

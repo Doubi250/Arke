@@ -233,6 +233,7 @@ dependencies = [
  "http-body",
  "ico",
  "jiff",
+ "md-5",
  "memchr",
  "notify",
  "parking_lot",

@@ -633,18 +633,46 @@ impl Panel {
                     .and_then(Path::file_name)
                     .unwrap_or_default()
                     .to_string_lossy();
-                tools = row()
-                    .child(hint(format!("v{id}    {}", text(item, "modifiedTime"))))
-                    .child(button(
+                let verified = self.data.usage["capabilities"]["revision_save_v1"] == 1;
+                let state = if verified {
+                    text(item, "availability")
+                } else if item["keepForever"] == true {
+                    "kept"
+                } else {
+                    "unknown"
+                };
+                let label = match state {
+                    "current" => t!("adp.rev_now"),
+                    "kept" => t!("adp.rev_kept"),
+                    "not_kept" => t!("adp.rev_unkept"),
+                    "sync" => t!("adp.rev_sync"),
+                    "restricted" => t!("adp.rev_denied"),
+                    "export" => t!("adp.export"),
+                    _ => t!("adp.unknown"),
+                };
+                let size = text(item, "size")
+                    .parse::<u64>()
+                    .map(format_size)
+                    .unwrap_or_else(|_| t!("adp.unknown").into_owned());
+                let when = text(item, "modifiedTime");
+                tools = row().child(hint(format!("v{id}   {when}   ·   {size}   ·   {label}")));
+                if matches!(state, "current" | "kept") && (!verified || item["canSave"] == true) {
+                    let mut args = json!({"path":self.pos.path,"revision":id});
+                    if verified {
+                        args["object"] = item["object"].clone();
+                    }
+                    let method = if state == "current" {
+                        "file.download"
+                    } else {
+                        "file.revision"
+                    };
+                    tools = tools.child(button(
                         format!("rev-{id}"),
                         t!("adp.save_copy").into_owned(),
-                        Action::Save(
-                            "file.revision",
-                            json!({"path":self.pos.path,"revision":id}),
-                            format!("v{id}-{named}"),
-                        ),
+                        Action::Save(method, args, format!("v{id}-{named}")),
                         cx,
                     ));
+                }
             }
             if self.pos.view == View::Snapshots {
                 tools = self.snapshot_actions(tools, index, item, cx);
@@ -715,6 +743,23 @@ mod tests {
         cx.simulate_resize(size(px(640.), px(410.)));
         cx.run_until_parked();
         assert!(cx.debug_bounds("conflict.resolve-one").is_some());
+        panel.update(cx, |p, cx| {
+            p.pos.view = View::Versions;
+            p.data.usage["capabilities"]["revision_save_v1"] = json!(1);
+            p.data.items = vec![
+                json!({"id":"3","availability":"current","canSave":true,"size":"4096"}),
+                json!({"id":"2","availability":"kept","canSave":true}),
+                json!({"id":"1","availability":"not_kept","canSave":false}),
+                json!({"id":"unknown"}),
+            ];
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(970.), px(880.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rev-3").is_some());
+        assert!(cx.debug_bounds("rev-2").is_some());
+        assert!(cx.debug_bounds("rev-1").is_none());
+        assert!(cx.debug_bounds("rev-unknown").is_none());
     }
 
     #[gpui::test]

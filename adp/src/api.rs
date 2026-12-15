@@ -74,7 +74,7 @@ impl Engine {
             json!({"volume":format!("{}:\\",self.config().letter),"pool":self.config().pool,"demo":self.config().demo,"online":self.online(),
             "mounted":self.mounted(),"mount_error":self.mount_error(),"service":self.service,"settings": &*self.config(),
             "arke_search":true,"bindings":crate::bindings::summaries(self,&c)?,
-            "capabilities":{"transfer_center":1,"transfer_events":1,"bindings_v1":u8::from(self.validation.is_none()),"directory_mapping_v1":1,"version_sync_v1":1},"transfer_policy":self.traffic.policy(),
+            "capabilities":{"transfer_center":1,"transfer_events":1,"bindings_v1":u8::from(self.validation.is_none()),"directory_mapping_v1":1,"version_sync_v1":1,"revision_save_v1":1},"transfer_policy":self.traffic.policy(),
             "validation_root":self.validation.as_ref().map(|t| self.config().windows_path(&t.root)),
             "owner":self.owner,"evacuate":evacuation,"accounts":rows,"files":count,"pending":pending,"conflicts":conflicts,
             "capacity":accounts.iter().map(|a|a.capacity).sum::<u64>(),
@@ -539,9 +539,19 @@ impl Engine {
                 let path = local_file(args, "to")?;
                 let mut temp =
                     tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
-                if method == "file.download" {
+                if method == "file.revision"
+                    || (method == "file.download" && args.get("revision").is_some())
+                {
+                    self.save_revision(
+                        &n,
+                        args,
+                        method == "file.download",
+                        temp.as_file_mut(),
+                        cancel,
+                    )?;
+                } else if method == "file.download" {
                     self.copy_content(&n, temp.as_file_mut())?;
-                } else if method == "file.export" {
+                } else {
                     let mime = match string(args, "format")? {
                         "pdf" => "application/pdf",
                         "docx" => {
@@ -557,22 +567,18 @@ impl Engine {
                     };
                     use std::io::Write;
                     temp.write_all(&self.drive.export(&n.account, &n.remote, mime)?)?;
-                } else {
-                    self.drive.revision(
-                        &n.account,
-                        &n.remote,
-                        string(args, "revision")?,
-                        temp.as_file_mut(),
-                    )?;
                 }
+                ensure!(
+                    !cancel.load(std::sync::atomic::Ordering::Relaxed),
+                    "cancelled"
+                );
                 temp.as_file().sync_all()?;
                 temp.persist_noclobber(&path)?;
                 Ok(json!({"path":path}))
             }
             "file.revisions" => {
                 let n = pick()?;
-                ensure!(self.online() && !n.deleted, "unavailable");
-                self.drive.revisions(&n.account, &n.remote)
+                self.revision_list(&n)
             }
             "search.query" => Ok(json!(self.search_filtered(
                 string(args, "query")?,

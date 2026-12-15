@@ -682,3 +682,27 @@ fn stalled_request_times_out_without_exposing_the_url() -> Result<()> {
     assert_eq!(rig.requests()?.len(), 2);
     Ok(())
 }
+
+#[test]
+fn revision_metadata_and_blob_only_use_get() -> Result<()> {
+    let r = Rig::authorized(vec![
+        ok(r#"{"revisions":[{"id":"v1","size":"3","keepForever":true}]}"#),
+        ok(
+            r#"{"id":"v1","size":"3","keepForever":true,"md5Checksum":"f97c5d29941bfb1b2fdab0874906ab82"}"#,
+        ),
+        ok("one"),
+    ])?;
+    assert_eq!(r.google.revisions("A", "doc")?[0]["id"], "v1");
+    assert_eq!(
+        r.google.revision_info("A", "doc", "v1")?["keepForever"],
+        true
+    );
+    let mut out = tempfile::tempfile()?;
+    r.google.revision("A", "doc", "v1", &mut out)?;
+    let req = r.requests()?;
+    assert!(req[2..].iter().all(|r| r.method == "GET"));
+    assert!(req[2].field("fields").contains("md5Checksum"));
+    assert!(req[3].path.contains("/doc/revisions/v1?"));
+    assert_eq!(req[4].field("alt"), "media");
+    Ok(())
+}

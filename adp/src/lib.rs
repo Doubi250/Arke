@@ -30,6 +30,7 @@ mod mutation;
 mod protection;
 pub mod provider;
 pub mod recovery;
+mod revisions;
 pub mod search;
 pub mod security;
 pub mod settings;

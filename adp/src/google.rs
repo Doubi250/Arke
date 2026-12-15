@@ -571,7 +571,7 @@ impl Drive for Google {
                 .get(format!("{}/revisions", self.file(remote)?))
                 .query(&[(
                     "fields",
-                    "nextPageToken,revisions(id,modifiedTime,size,keepForever)",
+                    "nextPageToken,revisions(id,modifiedTime,size,keepForever,md5Checksum)",
                 )]);
             if !page.is_empty() {
                 req = req.query(&[("pageToken", &page)])
@@ -586,6 +586,15 @@ impl Drive for Google {
             }
         }
         Ok(Value::Array(items))
+    }
+    fn revision_info(&self, a: &str, remote: &str, rev: &str) -> Result<Value> {
+        let url = format!("{}/revisions/{}", self.file(remote)?, id(rev)?);
+        self.json(
+            a,
+            self.http
+                .get(url)
+                .query(&[("fields", "id,modifiedTime,size,keepForever,md5Checksum")]),
+        )
     }
     fn revision(&self, a: &str, remote: &str, rev: &str, out: &mut File) -> Result<()> {
         let _permit = self.downloads.enter();
