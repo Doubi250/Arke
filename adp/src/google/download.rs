@@ -1,0 +1,275 @@
+//! One reader per Drive response. The cursor counts delivered bytes, never
+//! HTTP frames. Only a verified continuation can join an existing prefix.
+use super::*;
+use bytes::Bytes;
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Instant,
+};
+use tokio::sync::oneshot;
+
+#[derive(Default)]
+pub(super) struct Stats {
+    opens: AtomicU64,
+    retries: AtomicU64,
+    stalled: AtomicU64,
+    bytes: AtomicU64,
+    headers_ms: AtomicU64,
+    max_gap_ms: AtomicU64,
+    first_byte_ms: AtomicU64,
+}
+impl Stats {
+    pub(super) fn snapshot(&self) -> Value {
+        json!({"opens":self.opens.load(Relaxed),"retries":self.retries.load(Relaxed),
+            "stalls":self.stalled.load(Relaxed),"bytes":self.bytes.load(Relaxed),
+            "headers_ms":self.headers_ms.load(Relaxed),"first_byte_ms":self.first_byte_ms.load(Relaxed),
+            "max_gap_ms":self.max_gap_ms.load(Relaxed)})
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Settings {
+    pub(super) metrics: Arc<Stats>,
+    pub(super) idle: Duration,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            metrics: Arc::default(),
+            idle: Duration::from_secs(30),
+        }
+    }
+}
+
+pub(super) struct Reader {
+    client: reqwest::Client,
+    auth: Arc<Auth>,
+    alias: String,
+    url: String,
+    expected: Remote,
+    settings: Settings,
+    cancel: oneshot::Receiver<()>,
+    response: Option<reqwest::Response>,
+    pending: Bytes,
+    offset: u64,
+    retries: u8,
+    start: Instant,
+}
+
+impl Reader {
+    pub(super) fn open(
+        google: &Google,
+        alias: &str,
+        file: &Remote,
+        verify: bool,
+    ) -> Result<(Self, oneshot::Sender<()>)> {
+        let (tx, cancel) = oneshot::channel();
+        let mut reader = Self {
+            client: google.payload.client.clone(),
+            auth: google.auth.clone(),
+            alias: alias.into(),
+            url: google.file(&file.id)?,
+            expected: file.clone(),
+            settings: google.reads.clone(),
+            cancel,
+            response: None,
+            pending: Bytes::new(),
+            offset: 0,
+            retries: 0,
+            start: Instant::now(),
+        };
+        reader.settings.metrics.opens.fetch_add(1, Relaxed);
+        reader.connect(verify)?;
+        Ok((reader, tx))
+    }
+
+    fn retry(&mut self) -> Result<()> {
+        ensure!(self.retries < 2, "retry: download recovery exhausted");
+        ensure!(
+            self.offset == 0
+                || (!self.expected.head_revision_id.is_empty()
+                    && self.expected.version_key().starts_with("revision:")),
+            "cannot resume unverified media"
+        );
+        self.response = None;
+        self.retries += 1;
+        self.settings.metrics.retries.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
+    fn connect(&mut self, verify: bool) -> Result<()> {
+        let rt = payload::runtime()?;
+        loop {
+            ensure!(
+                matches!(
+                    self.cancel.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ),
+                "media cancelled"
+            );
+            let token = self.auth.token(&self.alias)?;
+            let mut request = self
+                .client
+                .get(&self.url)
+                .bearer_auth(&token)
+                .query(&[("alt", "media")]);
+            if self.offset > 0 {
+                request = request.header(header::RANGE, format!("bytes={}-", self.offset));
+            }
+            let started = Instant::now();
+            let headers = rt.block_on(async {
+                tokio::select! {
+                    _=&mut self.cancel=>bail!("media cancelled"),
+                    v=tokio::time::timeout(self.settings.idle,request.send())=>Ok(v)
+                }
+            })?;
+            let stats = &self.settings.metrics;
+            stats
+                .headers_ms
+                .fetch_add(started.elapsed().as_millis() as u64, Relaxed);
+            let response = match headers {
+                Ok(Ok(res)) => res,
+                Ok(Err(e)) if self.retries >= 2 => return Err(e.without_url().into()),
+                other => {
+                    if other.is_err() {
+                        stats.stalled.fetch_add(1, Relaxed);
+                    }
+                    self.retry()?;
+                    continue;
+                }
+            };
+            let code = response.status();
+            if !code.is_success() {
+                if code == StatusCode::UNAUTHORIZED {
+                    self.auth.invalidate(&self.alias);
+                }
+                let err = rt
+                    .block_on(async {
+                        tokio::time::timeout(self.settings.idle, response.json()).await
+                    })
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                return Err(drive_error(code, err));
+            }
+            let size = self.expected.size();
+            if self.offset == 0 {
+                ensure!(code == StatusCode::OK, "unexpected initial media status");
+            } else {
+                let range = format!("bytes {}-{}/{size}", self.offset, size - 1);
+                ensure!(
+                    code == StatusCode::PARTIAL_CONTENT
+                        && response
+                            .headers()
+                            .get(header::CONTENT_RANGE)
+                            .is_some_and(|h| h == range.as_str()),
+                    "invalid download continuation"
+                );
+            }
+            ensure!(
+                response
+                    .content_length()
+                    .is_none_or(|len| len == size - self.offset),
+                "invalid full response size"
+            );
+            // Check after the server has selected this response and before
+            // exposing any bytes. A resume cannot rely on just the file name.
+            if verify || self.retries != 0 {
+                let req = self
+                    .client
+                    .get(&self.url)
+                    .bearer_auth(&token)
+                    .query(&[("fields", FIELDS)]);
+                let current:Remote=rt.block_on(async {
+                    let read=async{
+                        let res=req.send().await.map_err(reqwest::Error::without_url)?;
+                        let status=res.status();
+                        if status==StatusCode::UNAUTHORIZED {self.auth.invalidate(&self.alias);}
+                        if !status.is_success(){
+                            return Err(drive_error(status,res.json().await.unwrap_or_default()));
+                        }
+                        Ok(res.json().await.map_err(reqwest::Error::without_url)?)
+                    };
+                    tokio::select!{
+                        _=&mut self.cancel=>bail!("media cancelled"),
+                        v=tokio::time::timeout(self.settings.idle,read)=>v.context("retry: download identity check stalled")?
+                    }
+                })?;
+                ensure!(
+                    !current.trashed
+                        && current.id == self.expected.id
+                        && current.size() == size
+                        && current.version_key() == self.expected.version_key(),
+                    "file changed before sequential read"
+                );
+            }
+            self.response = Some(response);
+            return Ok(());
+        }
+    }
+
+    fn fill(&mut self) -> Result<()> {
+        let rt = payload::runtime()?;
+        while self.pending.is_empty() {
+            let Some(res) = self.response.as_mut() else {
+                return Ok(());
+            };
+            let started = Instant::now();
+            // This clock runs only while actually awaiting network data, not
+            // while WinFsp, disk I/O or the two-credit consumer is paused.
+            let next = rt.block_on(async {
+                tokio::select! {
+                    _=&mut self.cancel=>bail!("media cancelled"),
+                    result=tokio::time::timeout(self.settings.idle,res.chunk())=>Ok(result)
+                }
+            })?;
+            let stats = &self.settings.metrics;
+            stats
+                .max_gap_ms
+                .fetch_max(started.elapsed().as_millis() as u64, Relaxed);
+            let left = self.expected.size() - self.offset;
+            match next {
+                Ok(Ok(Some(chunk))) => {
+                    ensure!(chunk.len() as u64 <= left, "download exceeded file size");
+                    if self.offset == 0 && !chunk.is_empty() {
+                        stats
+                            .first_byte_ms
+                            .fetch_add(self.start.elapsed().as_millis() as u64, Relaxed);
+                    }
+                    stats.bytes.fetch_add(chunk.len() as u64, Relaxed);
+                    self.pending = chunk;
+                }
+                Ok(Ok(None)) if left == 0 => {
+                    self.response = None;
+                    return Ok(());
+                }
+                failure => {
+                    if failure.is_err() {
+                        stats.stalled.fetch_add(1, Relaxed);
+                    }
+                    ensure!(left != 0, "incomplete download response");
+                    self.retry()?;
+                    self.connect(true)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Read for Reader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        self.fill().map_err(io::Error::other)?;
+        let count = self.pending.len().min(out.len());
+        out[..count].copy_from_slice(&self.pending.split_to(count));
+        self.offset += count as u64;
+        Ok(count)
+    }
+}

@@ -12,7 +12,7 @@ use std::{
 };
 use tokio::{runtime::Runtime, sync::watch, time::timeout};
 
-fn runtime() -> Result<&'static Runtime> {
+pub(super) fn runtime() -> Result<&'static Runtime> {
     static IO: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
     IO.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -26,7 +26,7 @@ fn runtime() -> Result<&'static Runtime> {
 }
 
 pub(super) struct Transport {
-    client: reqwest::Client,
+    pub(super) client: reqwest::Client,
     pub(super) send_idle: Duration,
     pub(super) response_idle: Duration,
 }

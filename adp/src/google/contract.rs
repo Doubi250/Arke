@@ -1,5 +1,6 @@
 //! Loopback protocol tests. These use the real serializer, HTTP adapter, DPAPI and callback.
 use super::*;
+mod reads;
 mod slow;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
@@ -124,7 +125,8 @@ impl Rig {
         fs::write(&client,br#"{"installed":{"client_id":"test.apps.googleusercontent.com","client_secret":"test-secret"}}"#)?;
         auth.import(&client)?;
         let google = Google {
-            auth,
+            auth: auth.into(),
+            reads: Default::default(),
             http,
             payload: payload::Transport::new()?,
             api: format!("{base}/drive/v3"),

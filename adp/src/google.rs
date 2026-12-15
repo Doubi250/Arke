@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 use url::Url;
+mod download;
 mod payload;
 
 const API: &str = "https://www.googleapis.com/drive/v3";
@@ -21,7 +22,8 @@ const MEDIA: &str = "https://www.googleapis.com/upload/drive/v3";
 const FIELDS: &str = "id,name,mimeType,size,version,headRevisionId,modifiedTime,createdTime,parents,appProperties,trashed,starred,isAppAuthorized,ownedByMe,webViewLink,sha256Checksum,capabilities(canEdit,canModifyContent,canTrash,canDownload,canAddChildren,canRename,canCopy,canMoveItemWithinDrive)";
 
 pub struct Google {
-    pub auth: Auth,
+    pub auth: std::sync::Arc<Auth>,
+    reads: download::Settings,
     http: Client,
     payload: payload::Transport,
     api: String,
@@ -124,7 +126,8 @@ impl Google {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
-            auth: Auth::new(home, http.clone()),
+            auth: Auth::new(home, http.clone()).into(),
+            reads: Default::default(),
             payload: payload::Transport::new()?,
             http,
             api: API.into(),
@@ -183,23 +186,6 @@ impl Google {
             self.http.post(format!("{}/files", self.api))
         };
         Ok((req.query(&[("fields", FIELDS)]), value))
-    }
-    fn media_request(&self, a: &str, object: &Remote) -> Result<Response> {
-        let stream = checked(
-            self.send(
-                a,
-                self.http
-                    .get(self.file(&object.id)?)
-                    .query(&[("alt", "media")])
-                    .timeout(Duration::from_secs(1200)),
-            )?,
-        )?;
-        ensure!(
-            stream.status() == StatusCode::OK
-                && stream.content_length().is_none_or(|n| n == object.size()),
-            "invalid full response size"
-        );
-        Ok(stream)
     }
     fn session_url(&self, url: &str) -> Result<Url> {
         #[cfg(test)]
@@ -454,32 +440,27 @@ impl Drive for Google {
         let Some(permit) = self.downloads.stream() else {
             return Ok(None);
         };
-        let response = self.media_request(a, object)?;
-        let reader =
-            crate::media::Media::open(crate::traffic::measured(response, false), object, permit)?;
-        // Issue this GET after Drive has selected the media for the active
-        // response. No bytes can reach the cache before the identity check.
-        let current = self
-            .stat(a, &object.id)?
-            .context("remote file no longer available")?;
-        ensure!(
-            !current.trashed && current.version_key() == object.version_key(),
-            "file changed before sequential read"
-        );
-        Ok(Some(reader))
+        let (body, cancel) = download::Reader::open(self, a, object, true)?;
+        let mut stream =
+            crate::media::Media::open(crate::traffic::measured(body, false), object, permit)?;
+        stream.cancel = Some(cancel);
+        Ok(Some(stream))
     }
     fn download_full(&self, a: &str, object: &Remote, out: &mut File) -> Result<()> {
         let _permit = self.downloads.enter();
-        let stream = self.media_request(a, object)?;
+        let (body, _cancel) = download::Reader::open(self, a, object, false)?;
         let bytes = std::io::copy(
             &mut std::io::BufReader::with_capacity(
                 1024 * 1024,
-                crate::traffic::measured(stream, false).take(object.size() + 1),
+                crate::traffic::measured(body, false).take(object.size() + 1),
             ),
             out,
         )?;
         ensure!(bytes == object.size(), "incomplete direct download");
         Ok(())
+    }
+    fn download_metrics(&self) -> Option<Value> {
+        Some(self.reads.metrics.snapshot())
     }
     fn put(
         &self,

@@ -84,6 +84,9 @@ pub trait Drive: Send + Sync {
     fn changes(&self, a: &str, cursor: &str) -> Result<Page<Change>>;
     fn stat(&self, a: &str, id: &str) -> Result<Option<Remote>>;
     fn range(&self, a: &str, id: &str, offset: u64, size: u64) -> Result<Vec<u8>>;
+    fn download_metrics(&self) -> Option<serde_json::Value> {
+        None
+    }
     fn sequential(&self, _a: &str, _object: &Remote) -> Result<Option<crate::media::Media>> {
         Ok(None)
     }

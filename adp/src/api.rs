@@ -330,7 +330,13 @@ impl Engine {
             "mount.start" | "mount.stop" | "mount.remount" | "settings.preview"
             | "settings.apply" => self.mount_control(method, args),
             "doctor" => self.doctor(),
-            "metrics.snapshot" => Ok(self.metrics.snapshot()),
+            "metrics.snapshot" => {
+                let mut counters = self.metrics.snapshot();
+                if let Some(stats) = self.drive.download_metrics() {
+                    counters["media"] = stats;
+                }
+                Ok(counters)
+            }
             "metrics.db.start" if self.config().demo => {
                 self.db.trace.start();
                 Ok(ok)
