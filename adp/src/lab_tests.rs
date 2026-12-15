@@ -81,6 +81,7 @@ fn disk_write_survives_restart() -> Result<()> {
 }
 #[path = "center_tests.rs"]
 mod center;
+mod heat;
 #[path = "v2_tests.rs"]
 mod v2;
 mod watch;

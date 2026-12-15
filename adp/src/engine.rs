@@ -107,6 +107,7 @@ pub struct Engine {
     pub(crate) dirs: Mutex<()>,
     pub(crate) registration: Mutex<()>,
     pub(crate) blocks: Mutex<crate::cache::BlockLocks>,
+    pub(crate) heat: Mutex<crate::cache::Heat>,
     pub(crate) prefetch: Mutex<std::collections::VecDeque<(String, u64)>>,
     pub(crate) readers: parking_lot::Condvar,
     pub(crate) writes: Vec<Mutex<()>>,
@@ -182,6 +183,7 @@ impl Engine {
             dirs: Mutex::default(),
             registration: Mutex::default(),
             blocks: Mutex::default(),
+            heat: Mutex::default(),
             prefetch: Mutex::default(),
             readers: parking_lot::Condvar::new(),
             writes: (0..127).map(|_| Mutex::new(())).collect(),
@@ -930,7 +932,7 @@ impl Engine {
         Ok(())
     }
     pub fn read(&self, id: &str, offset: u64, out: &mut [u8]) -> Result<usize> {
-        self.read_open(id, offset, out, &crate::cache::OpenReads::default())
+        self.read_open(id, offset, out, &crate::cache::OpenReads::new(false))
     }
     pub(crate) fn read_open(
         &self,
