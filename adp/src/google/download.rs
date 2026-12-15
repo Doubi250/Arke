@@ -21,13 +21,26 @@ pub(super) struct Stats {
     headers_ms: AtomicU64,
     max_gap_ms: AtomicU64,
     first_byte_ms: AtomicU64,
+    permit_us: AtomicU64,
+    waiting_us: AtomicU64,
+    downstream_us: AtomicU64,
+    first_byte_us: AtomicU64,
+    resumed_bytes: AtomicU64,
+    last_gap_us: AtomicU64,
 }
 impl Stats {
+    pub(super) fn permit(&self, started: Instant) {
+        self.permit_us
+            .fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    }
     pub(super) fn snapshot(&self) -> Value {
         json!({"opens":self.opens.load(Relaxed),"retries":self.retries.load(Relaxed),
             "stalls":self.stalled.load(Relaxed),"bytes":self.bytes.load(Relaxed),
             "headers_ms":self.headers_ms.load(Relaxed),"first_byte_ms":self.first_byte_ms.load(Relaxed),
-            "max_gap_ms":self.max_gap_ms.load(Relaxed)})
+            "max_gap_ms":self.max_gap_ms.load(Relaxed),"last_gap_us":self.last_gap_us.load(Relaxed),
+            "permit_us":self.permit_us.load(Relaxed),"waiting_us":self.waiting_us.load(Relaxed),
+            "downstream_us":self.downstream_us.load(Relaxed),"first_byte_us":self.first_byte_us.load(Relaxed),
+            "resumed_bytes":self.resumed_bytes.load(Relaxed)})
     }
 }
 
@@ -58,6 +71,8 @@ pub(super) struct Reader {
     offset: u64,
     retries: u8,
     start: Instant,
+    delivered: Option<Instant>,
+    longest_wait: u64,
 }
 
 impl Reader {
@@ -81,6 +96,8 @@ impl Reader {
             offset: 0,
             retries: 0,
             start: Instant::now(),
+            delivered: None,
+            longest_wait: 0,
         };
         reader.settings.metrics.opens.fetch_add(1, Relaxed);
         reader.connect(verify)?;
@@ -219,6 +236,12 @@ impl Reader {
                 return Ok(());
             };
             let started = Instant::now();
+            if let Some(delivered) = self.delivered.take() {
+                self.settings.metrics.downstream_us.fetch_add(
+                    started.duration_since(delivered).as_micros() as u64,
+                    Relaxed,
+                );
+            }
             // This clock runs only while actually awaiting network data, not
             // while WinFsp, disk I/O or the two-credit consumer is paused.
             let next = rt.block_on(async {
@@ -228,22 +251,28 @@ impl Reader {
                 }
             })?;
             let stats = &self.settings.metrics;
-            stats
-                .max_gap_ms
-                .fetch_max(started.elapsed().as_millis() as u64, Relaxed);
+            let waited = started.elapsed().as_micros() as u64;
+            self.longest_wait = self.longest_wait.max(waited);
+            stats.waiting_us.fetch_add(waited, Relaxed);
+            stats.max_gap_ms.fetch_max(waited / 1000, Relaxed);
             let left = self.expected.size() - self.offset;
             match next {
                 Ok(Ok(Some(chunk))) => {
                     ensure!(chunk.len() as u64 <= left, "download exceeded file size");
                     if self.offset == 0 && !chunk.is_empty() {
-                        stats
-                            .first_byte_ms
-                            .fetch_add(self.start.elapsed().as_millis() as u64, Relaxed);
+                        let first = self.start.elapsed().as_micros() as u64;
+                        stats.first_byte_us.fetch_add(first, Relaxed);
+                        stats.first_byte_ms.fetch_add(first / 1000, Relaxed);
                     }
                     stats.bytes.fetch_add(chunk.len() as u64, Relaxed);
+                    if self.retries != 0 {
+                        stats.resumed_bytes.fetch_add(chunk.len() as u64, Relaxed);
+                    }
+                    self.delivered = Some(Instant::now());
                     self.pending = chunk;
                 }
                 Ok(Ok(None)) if left == 0 => {
+                    stats.last_gap_us.store(self.longest_wait, Relaxed);
                     self.response = None;
                     return Ok(());
                 }

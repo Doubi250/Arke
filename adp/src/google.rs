@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 use url::Url;
+mod connect;
 mod download;
 mod payload;
 mod shortcuts;
@@ -453,9 +454,11 @@ impl Drive for Google {
         })
     }
     fn sequential(&self, a: &str, object: &Remote) -> Result<Option<crate::media::Media>> {
+        let waiting = std::time::Instant::now();
         let Some(permit) = self.downloads.stream() else {
             return Ok(None);
         };
+        self.reads.metrics.permit(waiting);
         let (body, cancel) = download::Reader::open(self, a, object, true)?;
         let mut stream =
             crate::media::Media::open(crate::traffic::measured(body, false), object, permit)?;
@@ -463,7 +466,9 @@ impl Drive for Google {
         Ok(Some(stream))
     }
     fn download_full(&self, a: &str, object: &Remote, out: &mut File) -> Result<()> {
+        let waiting = std::time::Instant::now();
         let _permit = self.downloads.enter();
+        self.reads.metrics.permit(waiting);
         let (body, _cancel) = download::Reader::open(self, a, object, false)?;
         let bytes = std::io::copy(
             &mut std::io::BufReader::with_capacity(
@@ -476,7 +481,12 @@ impl Drive for Google {
         Ok(())
     }
     fn download_metrics(&self) -> Option<Value> {
-        Some(self.reads.metrics.snapshot())
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut media = self.reads.metrics.snapshot();
+        let connections = &self.payload.connections.0;
+        media["connections"] = json!(connections.attempts.load(Relaxed));
+        media["connect_us"] = json!(connections.micros.load(Relaxed));
+        Some(media)
     }
     fn put(
         &self,

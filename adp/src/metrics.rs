@@ -59,6 +59,7 @@ series!(
     upload_digest,
     remote_upload,
     cache_write,
+    cache_fill,
     placement,
     listing,
     aligned,

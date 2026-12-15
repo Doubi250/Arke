@@ -279,7 +279,10 @@ impl Engine {
                 !current.deleted && current.version == n.version && current.remote == n.remote,
                 "file changed during read, refresh the folder"
             );
-            persist(&path, &data)?;
+            {
+                let _record = self.metrics.cache_fill(count);
+                persist(&path, &data)?;
+            }
             out.copy_from_slice(&data[skip as usize..skip as usize + out.len()]);
         }
         // Bound LRU write amplification on the hot path.

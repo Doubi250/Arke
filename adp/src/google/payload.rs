@@ -27,6 +27,7 @@ pub(super) fn runtime() -> Result<&'static Runtime> {
 
 pub(super) struct Transport {
     pub(super) client: reqwest::Client,
+    pub(super) connections: super::connect::Connections,
     pub(super) send_idle: Duration,
     pub(super) response_idle: Duration,
 }
@@ -66,7 +67,9 @@ impl Body for Frames {
 
 impl Transport {
     pub(super) fn new() -> Result<Self> {
+        let connections = super::connect::Connections::default();
         let builder = reqwest::Client::builder()
+            .connector_layer(connections.clone())
             .user_agent("ArkeDrivePool/0.1")
             .connect_timeout(Duration::from_secs(12))
             .http2_initial_stream_window_size(BLOCK as u32)
@@ -76,6 +79,7 @@ impl Transport {
         let builder = builder.no_proxy();
         Ok(Self {
             client: builder.build()?,
+            connections,
             send_idle: Duration::from_secs(45),
             response_idle: Duration::from_secs(90),
         })

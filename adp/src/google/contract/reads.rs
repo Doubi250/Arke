@@ -18,6 +18,8 @@ enum Fault {
     Throttle(Duration),
     Status(u16),
     WrongRange,
+    WrongLength,
+    Deleted,
     Changed,
     Damage,
 }
@@ -71,7 +73,11 @@ fn serve(mut socket: TcpStream, size: u64, start: Option<u64>, fault: Fault) -> 
     if code != 206 && code != 200 {
         count = 0
     };
-    let length = if count == 0 { 0 } else { len };
+    let length = if count == 0 {
+        0
+    } else {
+        len + u64::from(matches!(fault, Fault::WrongLength))
+    };
     write!(
         socket,
         "HTTP/1.1 {code} Test\r\n{range}Content-Length: {length}\r\nConnection: close\r\n\r\n"
@@ -134,6 +140,9 @@ fn setup(size: u64, faults: Vec<Fault>) -> Result<(Rig, Remote, Server)> {
             if media {
                 let fault = actions.next().unwrap_or_default();
                 offsets.lock().push(start.unwrap_or(0));
+                if matches!(fault, Fault::Deleted) {
+                    file.trashed = true;
+                }
                 if matches!(fault, Fault::Changed) {
                     file.head_revision_id = "rev2".into();
                 }
@@ -153,6 +162,9 @@ fn setup(size: u64, faults: Vec<Fault>) -> Result<(Rig, Remote, Server)> {
 }
 
 fn download(g: &Google, object: &Remote, streaming: bool) -> Result<()> {
+    read_sample(g, object, streaming, true)
+}
+fn read_sample(g: &Google, object: &Remote, streaming: bool, verify: bool) -> Result<()> {
     if streaming {
         let mut node = Node::new("/sample", false);
         node.remote = object.id.clone();
@@ -169,6 +181,16 @@ fn download(g: &Google, object: &Remote, streaming: bool) -> Result<()> {
         let mut tmp = tempfile::tempfile()?;
         g.download_full("A", object, &mut tmp)?;
         ensure!(tmp.metadata()?.len() == object.size(), "short download");
+        if verify {
+            use std::io::{Seek, SeekFrom};
+            tmp.seek(SeekFrom::Start(0))?;
+            let mut sample = vec![];
+            tmp.read_to_end(&mut sample)?;
+            ensure!(
+                crate::transfer::hex(&sample) == object.sha256_checksum,
+                "direct digest mismatch"
+            );
+        }
     }
     Ok(())
 }
@@ -180,6 +202,12 @@ fn resumes_interrupted_body_at_contiguous_offset() -> Result<()> {
             let (r, obj, s) = setup(BLOCK + 65536, vec![Fault::Cut(split)])?;
             download(&r.google, &obj, streaming)?;
             assert_eq!(*s.offsets.lock(), [0, split]);
+            let stats = r.google.download_metrics().unwrap();
+            assert_eq!(stats["bytes"], obj.size());
+            assert_eq!(stats["resumed_bytes"], obj.size() - split);
+            assert_eq!(stats["retries"], 1);
+            assert!(stats["connections"].as_u64().unwrap() >= 2);
+            println!("stream={streaming} offset={split} digest=ok {stats}");
         }
     }
     Ok(())
@@ -189,17 +217,23 @@ fn resumes_interrupted_body_at_contiguous_offset() -> Result<()> {
 fn refuses_stale_ranges_and_unbounded_retries() -> Result<()> {
     for fault in [
         Fault::WrongRange,
+        Fault::WrongLength,
+        Fault::Deleted,
         Fault::Changed,
+        Fault::Status(401),
+        Fault::Status(404),
         Fault::Status(200),
         Fault::Status(403),
         Fault::Status(416),
         Fault::Status(429),
         Fault::Damage,
     ] {
-        let (r, object, s) = setup(8192, vec![Fault::Cut(4096), fault])?;
-        let e = download(&r.google, &object, true).unwrap_err();
-        println!("rejected: {e:#}");
-        assert_eq!(*s.offsets.lock(), [0, 4096]);
+        for streaming in [false, true] {
+            let (r, object, s) = setup(8192, vec![Fault::Cut(4096), fault])?;
+            let e = download(&r.google, &object, streaming).unwrap_err();
+            println!("stream={streaming} rejected: {e:#}");
+            assert_eq!(*s.offsets.lock(), [0, 4096]);
+        }
     }
     let (r, object, s) = setup(8192, vec![Fault::Cut(1024); 3])?;
     assert!(download(&r.google, &object, false).is_err());
@@ -302,12 +336,20 @@ fn read_benchmark() -> Result<()> {
     let trials = std::env::var("ADP_BENCH_PAIRS").map_or(Ok(20), |s| s.parse::<usize>())?;
     for trial in 0..=trials {
         for stream in [trial % 2 == 0, trial % 2 != 0] {
+            let before = r.google.download_metrics().unwrap();
             let start = Instant::now();
-            download(&r.google, &obj, stream)?;
-            println!(
-                "trial={trial} stream={stream} ns={}",
-                start.elapsed().as_nanos()
+            read_sample(&r.google, &obj, stream, false)?;
+            let ns = start.elapsed().as_nanos();
+            let after = r.google.download_metrics().unwrap();
+            let us = after["first_byte_us"].as_u64().unwrap()
+                - before["first_byte_us"].as_u64().unwrap();
+            let gap = after["last_gap_us"].as_u64().unwrap();
+            assert_eq!(after["retries"], 0);
+            assert_eq!(
+                after["bytes"].as_u64().unwrap() - before["bytes"].as_u64().unwrap(),
+                obj.size()
             );
+            println!("trial={trial} stream={stream} ns={ns} first_us={us} gap_us={gap}");
         }
     }
     assert_eq!(s.offsets.lock().len(), 2 * (trials + 1));
