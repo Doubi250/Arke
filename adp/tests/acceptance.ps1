@@ -5,7 +5,7 @@
 param(
     [Parameter(Mandatory)][string]$Bin,
     [Parameter(Mandatory)][ValidatePattern('^[D-Z]$')][string]$Drive,
-    [ValidateSet('all','functional','benchmark','cleanup')][string]$Phase='all',
+    [ValidateSet('all','functional','inspection','content','benchmark','cleanup')][string]$Phase='all',
     [ValidateRange(1,1024)][int]$MiB=32,
     [ValidateRange(1,15)][int]$Trials=1,
     [ValidateRange(0,35)][int]$Offset=0,
@@ -124,12 +124,17 @@ function Test-AcceptLanes([string]$Second) {
     $null=Wait-AcceptInfo $saved.id
     Write-Host 'PASS foreground cold read, cache hit, whole-folder manual download, queued local save and background resume'
 }
+. "$PSScriptRoot/inspect-samples.ps1"
 function Test-AcceptFusion {
     $seed=Initialize-AcceptSeed
-    Assert-Accept ($seed.root -ceq $root -and $seed.members -eq 2 -and $seed.registered -eq 10) 'native My Drive fixtures'
+    Assert-Accept ($seed.root -ceq $root -and $seed.members -eq 2 -and ($seed.registered -eq 10 -or ($seed.registered -eq 12 -and $status.capabilities.shortcut_create_v1 -eq 1))) 'native My Drive fixtures'
     $first="$root\Merged\同名.txt"
     $second="$root\Merged\同名 (2).txt"
     Wait-AcceptIndex { [IO.File]::Exists($first) -and [IO.File]::Exists($second) -and [IO.File]::Exists("$root\Web\member-$Member.txt") } 'both sources'
+    if($status.capabilities.directory_usage_v1 -eq 1 -and ($seed.registered -eq 10 -or $Phase -eq 'inspection')) {
+        Test-AcceptInspection
+    }
+    if($Phase -eq 'inspection'){return}
     $a=Read-AcceptInfo $first
     $b=Read-AcceptInfo $second
     Assert-Accept ($a.account -ne $b.account -and $a.remote -ne $b.remote -and !$a.readonly -and !$b.readonly) 'distinct writable accounts'
@@ -143,6 +148,7 @@ function Test-AcceptFusion {
     Assert-Accept ($after.id -ceq $before.id -and $after.alias -ceq $b.account -and $after.parent -ceq $before.parent -and
         $after.name -ceq '同名.txt' -and $after.hash -eq (Get-AcceptHash $second) -and $after.hash -ne $before.hash -and $edited.remote -ceq $b.remote) 'edit preserved Drive ID, parent, name, bytes and owner'
     Write-Host 'PASS native Drive fusion and numbered original write-back'
+    if ($status.capabilities.revision_save_v1 -eq 1){Test-AcceptVersions $second $after.hash}
     $members=(Read-AcceptOrigin "$root\Web").origins
     $null=Invoke-AcceptRpc accept.webRename @{alias=$Member}
     Wait-AcceptIndex { [IO.File]::Exists("$root\Web-renamed\member-$Member.txt") } 'single-account rename'
@@ -207,6 +213,23 @@ function Copy-AcceptBytes([string]$Source,[string]$Target) {
     Assert-Accept ($count -eq $MiB*1MB) 'copy length'
     return @{epoch=$epoch;seconds=$watch.Elapsed.TotalSeconds;first_ms=$first}
 }
+function Get-AcceptMedia($Before,$After,$Epoch=$null) {
+    if (!$After.media) {return}
+    $data=[ordered]@{}
+    foreach($key in 'opens','bytes','retries','stalls','first_byte_us','waiting_us','headers_ms','connections','connect_us','permit_us','resumed_bytes','downstream_us','upload_body'){
+        $data[$key]=$After.media.$key-$Before.media.$key
+    }
+    if ($data.opens -gt 0) {
+        $data.last_gap_us=$After.media.last_gap_us
+        $data.cache_ms=($After.cache_fill.ns-$Before.cache_fill.ns)/1e6
+        $data.extra_bytes=[math]::Max(0L,([long]$data.bytes-[long]$payload.bytes))
+    }
+    if ($null -ne $Epoch -and $data.upload_body) {
+        $data.upload_first_ms=$After.media.upload_first_ms-$Epoch
+        $data.extra_upload=[math]::Max(0L,([long]$data.upload_body-[long]$payload.bytes))
+    }
+    return $data
+}
 function Measure-AcceptUpload([int]$Index) {
     $path="$root\via-$Member-$Index.bin"
     $start=Invoke-AcceptRpc metrics.snapshot
@@ -221,7 +244,7 @@ function Measure-AcceptUpload([int]$Index) {
     # checksum verification. Exclude polling overhead and a redundant GET.
     $seconds=($committed.synced-$write.epoch)/1000.0
     Assert-Accept ($seconds -gt 0) 'monotonic receipt time'
-    return @{seconds=$seconds;stage_s=$write.seconds;remote_s=($end.remote_upload.ns-$start.remote_upload.ns)/1e9;hash_s=($end.upload_digest.ns-$start.upload_digest.ns)/1e9}
+    return @{seconds=$seconds;stage_s=$write.seconds;first_ms=$write.first_ms;media=(Get-AcceptMedia $start $end $write.epoch);remote_s=($end.remote_upload.ns-$start.remote_upload.ns)/1e9;hash_s=($end.upload_digest.ns-$start.upload_digest.ns)/1e9}
 }
 function Measure-AcceptDownload([string]$Path) {
     $fresh=Read-AcceptInfo $Path
@@ -236,7 +259,7 @@ function Measure-AcceptDownload([string]$Path) {
         $streams=$end.sequence.calls-$start.sequence.calls
         $ranges=$end.range_fetch.calls-$start.range_fetch.calls
         return @{seconds=$read.seconds;first_ms=$read.first_ms;download_bytes=$bytes;requests=$streams+$ranges
-            streams=$streams;ranges=$ranges;blocks=$end.download.calls-$start.download.calls}
+            streams=$streams;ranges=$ranges;blocks=$end.download.calls-$start.download.calls;media=(Get-AcceptMedia $start $end)}
     } finally {
         if ([IO.File]::Exists($scratchFile)) {Remove-Item -LiteralPath $scratchFile}
     }
@@ -257,16 +280,21 @@ function Measure-AcceptTransfers {
     for ($i=$Offset; $i -lt $Trials+$Offset; $i++) {
         $q=@{alias=$Member;index=$i}
         if ($i%2) {$upload=Measure-AcceptUpload $i}
+        $beforeUp=Invoke-AcceptRpc metrics.snapshot
         $direct=Invoke-AcceptRpc accept.upload $q
+        $directUp=Get-AcceptMedia $beforeUp (Invoke-AcceptRpc metrics.snapshot) $direct.epoch
         Assert-Accept ($direct.sha256 -eq $payload.sha256 -and $direct.bytes -eq $payload.bytes) 'direct upload hash'
         Wait-AcceptIndex { [IO.File]::Exists($direct.path) } 'direct sample'
         if (!($i%2)) {$upload=Measure-AcceptUpload $i}
         if (!($i%2)) {$download=Measure-AcceptDownload $direct.path}
+        $beforeDown=Invoke-AcceptRpc metrics.snapshot
         $straight=Invoke-AcceptRpc accept.download $q
+        $directDown=Get-AcceptMedia $beforeDown (Invoke-AcceptRpc metrics.snapshot)
         Assert-Accept ($straight.sha256 -eq $payload.sha256 -and $straight.bytes -eq $payload.bytes) 'direct download hash'
         if ($i%2) {$download=Measure-AcceptDownload $direct.path}
         $pair=[ordered]@{
             round=$i;simulated=$status.demo;MiB=$MiB;sha256=$payload.sha256;binary=$cliHash;daemon=$daemonHash
+            direct_upload=$directUp;direct_download=$directDown
             upload=$upload;direct_up_s=$direct.seconds;T4=100*$direct.seconds/$upload.seconds
             download=$download;direct_down_s=$straight.seconds;T3=100*$straight.seconds/$download.seconds
         }
@@ -281,6 +309,7 @@ function Clear-AcceptSamples {
     $registry=Join-Path $env:ADP_HOME (('validation-'+(Split-Path -Leaf $root).Substring(10))+'\receipts.json')
     $registered=Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json
     if ([IO.Directory]::Exists($root)) {
+        Clear-AcceptLinks $registered
         $known=@()
         $items=@(Get-ChildItem -LiteralPath $root -Recurse -Force)+@(Get-Item -LiteralPath $root)
         foreach ($entry in $items) {
@@ -319,6 +348,7 @@ if ($status.demo) {
     catch [System.UnauthorizedAccessException] {$blocked=$true}
     Assert-Accept $blocked 'sibling write fence'
 }
-if ($Phase -in 'functional','all') {Test-AcceptFusion}
+if ($Phase -in 'functional','inspection','all') {Test-AcceptFusion}
+if ($Phase -eq 'content') {Test-AcceptContent}
 if ($Phase -in 'benchmark','all') {Measure-AcceptTransfers}
 if ($Phase -in 'cleanup','all') {Clear-AcceptSamples}

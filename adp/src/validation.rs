@@ -194,6 +194,9 @@ impl Trial {
                 Some(&path),
             )?;
             Self::refresh(e, alias)?;
+            // Take one explicit quota sample for each member of the trial, even
+            // when the prior installation recently checked its account.
+            e.quota(alias)?;
         }
         let root = e.stat(&self.root)?;
         let bindings = db::bindings(&e.db.lock(), &root.id)?;
@@ -377,12 +380,13 @@ impl Engine {
                         .any(|r| r.account == alias && r.parent == base && r.name == name),
                     "use an unused trial index"
                 );
+                let epoch = now();
                 let started = Instant::now();
                 let object = t.create(self, &mut rows, alias, &base, &name, Some(&payload))?;
                 let seconds = started.elapsed().as_secs_f64();
                 Trial::refresh(self, alias)?;
                 Ok(
-                    json!({"path":path,"id":object.id,"bytes":object.size(),"sha256":object.sha256_checksum,"seconds":seconds}),
+                    json!({"path":path,"id":object.id,"bytes":object.size(),"sha256":object.sha256_checksum,"seconds":seconds,"epoch":epoch}),
                 )
             }
             "accept.download" => {

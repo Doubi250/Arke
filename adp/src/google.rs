@@ -486,6 +486,8 @@ impl Drive for Google {
         let connections = &self.payload.connections.0;
         media["connections"] = json!(connections.attempts.load(Relaxed));
         media["connect_us"] = json!(connections.micros.load(Relaxed));
+        media["upload_body"] = json!(self.payload.meter.bytes.load(Relaxed));
+        media["upload_first_ms"] = json!(self.payload.meter.first_ms.load(Relaxed));
         Some(media)
     }
     fn put(
