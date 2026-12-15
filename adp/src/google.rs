@@ -16,6 +16,7 @@ use std::{
 use url::Url;
 mod download;
 mod payload;
+mod shortcuts;
 
 const API: &str = "https://www.googleapis.com/drive/v3";
 const MEDIA: &str = "https://www.googleapis.com/upload/drive/v3";
@@ -315,6 +316,18 @@ impl Drive for Google {
             )),
         )?;
         Ok(id(v["ids"][0].as_str().context("no generated ID")?)?.into())
+    }
+    fn shortcut_id(&self, alias: &str) -> Result<String> {
+        self.reserve_shortcut(alias)
+    }
+    fn shortcut_info(&self, alias: &str, remote: &str, key: &str) -> Result<Option<LinkInfo>> {
+        self.lookup_shortcut(alias, remote, key)
+    }
+    fn create_shortcut(&self, dest: &Target, original: &str) -> Result<()> {
+        self.post_shortcut(dest, original)
+    }
+    fn permission_digest(&self, alias: &str, remote: &str) -> Result<String> {
+        self.sample_permissions(alias, remote)
     }
     fn start(&self, a: &str) -> Result<String> {
         let v = self.json(

@@ -25,6 +25,17 @@ pub fn hash_file(path: &Path) -> Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+pub const SHORTCUT: &str = "application/vnd.google-apps.shortcut";
+
+/// On-demand metadata only. Target resource keys must not enter the index,
+/// debug output, persisted tickets or the desktop IPC response.
+pub struct LinkInfo {
+    pub file: Remote,
+    pub target: String,
+    pub target_key: String,
+    pub shared: bool,
+}
+
 pub struct Page<T> {
     pub rows: Vec<T>,
     pub next: String,
@@ -81,6 +92,10 @@ pub trait Drive: Send + Sync {
     }
     fn quota(&self, a: &str) -> Result<Quota>;
     fn generate(&self, a: &str) -> Result<String>;
+    fn shortcut_id(&self, alias: &str) -> Result<String>;
+    fn shortcut_info(&self, alias: &str, remote: &str, key: &str) -> Result<Option<LinkInfo>>;
+    fn create_shortcut(&self, dest: &Target, original: &str) -> Result<()>;
+    fn permission_digest(&self, alias: &str, remote: &str) -> Result<String>;
     fn start(&self, a: &str) -> Result<String>;
     fn files(&self, a: &str, page: &str, query: &str) -> Result<Page<Remote>>;
     fn changes(&self, a: &str, cursor: &str) -> Result<Page<Change>>;
@@ -342,6 +357,68 @@ impl Drive for Lab {
             next: String::new(),
             cursor: end,
         })
+    }
+    fn shortcut_id(&self, alias: &str) -> Result<String> {
+        self.generate(alias)
+    }
+    fn shortcut_info(&self, alias: &str, remote: &str, _: &str) -> Result<Option<LinkInfo>> {
+        let mut file = self.stat(alias, remote)?;
+        if file.is_none() && remote == "root" {
+            file = Some(Remote {
+                id: remote.into(),
+                mime_type: FOLDER.into(),
+                owned_by_me: true,
+                is_app_authorized: true,
+                capabilities: Caps {
+                    can_edit: true,
+                    can_add_children: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        Ok(file.map(|file| LinkInfo {
+            target: file.property("lab_target").into(),
+            target_key: String::new(),
+            shared: file.property("lab_shared") == "1",
+            file,
+        }))
+    }
+    fn permission_digest(&self, alias: &str, remote: &str) -> Result<String> {
+        Ok(stable(&format!("{alias}:{remote}")))
+    }
+    fn create_shortcut(&self, dest: &Target, original: &str) -> Result<()> {
+        ensure!(
+            self.stat(&dest.alias, &dest.id)?.is_none(),
+            "conflict: shortcut already exists"
+        );
+        self.store(
+            &dest.alias,
+            Remote {
+                id: dest.id.clone(),
+                name: dest.name.clone(),
+                parents: vec![dest.parent.clone()],
+                mime_type: SHORTCUT.into(),
+                owned_by_me: true,
+                is_app_authorized: true,
+                app_properties: [("lab_target".into(), original.into())].into(),
+                web_view_link: format!("https://drive.google.com/open?id={}", dest.id),
+                capabilities: Caps {
+                    can_trash: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        )?;
+        if self.db.lock().execute(
+            "DELETE FROM faults WHERE a=? AND msg='after-commit'",
+            [&dest.alias],
+        )? > 0
+        {
+            bail!("remote: simulated lost shortcut acknowledgement")
+        }
+        Ok(())
     }
     fn stat(&self, a: &str, id: &str) -> Result<Option<Remote>> {
         self.check(a)?;

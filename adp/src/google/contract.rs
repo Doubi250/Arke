@@ -1,5 +1,6 @@
 //! Loopback protocol tests. These use the real serializer, HTTP adapter, DPAPI and callback.
 use super::*;
+mod links;
 mod reads;
 mod slow;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -104,6 +105,9 @@ impl Rig {
                 call.body.resize(len, 0);
                 reader.read_exact(&mut call.body)?;
                 history.push(call);
+                if code == 0 {
+                    continue;
+                } // server closed after accepting the request
                 let h = headers.replace("$ORIGIN", &address);
                 write!(
                     socket,

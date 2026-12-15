@@ -37,6 +37,7 @@ pub mod search;
 pub mod security;
 pub mod settings;
 pub mod shell;
+mod shortcuts;
 pub mod snapshot;
 mod traffic;
 pub mod transfer;

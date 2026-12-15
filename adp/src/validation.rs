@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use rand::RngCore;
 #[cfg(test)]
 mod desktop;
+mod links;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -227,6 +228,12 @@ impl Engine {
             .as_ref()
             .context("not an acceptance profile")?;
         ensure!(self.online(), "offline");
+        if method == "accept.inspectSample" {
+            return t.inspect_sample(self, args);
+        }
+        if method == "accept.trashShortcuts" {
+            return t.trash_links(self);
+        }
         if method == "accept.receipt" {
             let node = if let Some(id) = args["id"].as_str() {
                 self.get(id)?

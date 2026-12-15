@@ -232,6 +232,7 @@ pub(crate) struct Panel {
     #[cfg(windows)]
     pub(super) holders: holders::Check,
     pub(super) content: Option<content::Search>,
+    pub(super) link: Option<shortcuts::State>,
     pub(super) usage: usage::Usage,
     pub(super) report: duplicates::Report,
     pub(super) quota_open: Option<String>,
@@ -312,6 +313,7 @@ impl Panel {
             #[cfg(windows)]
             holders: holders::Check::default(),
             content: None,
+            link: None,
             usage: usage::Usage::default(),
             report: duplicates::Report::default(),
             quota_open: None,
@@ -327,6 +329,7 @@ impl Panel {
     }
     fn reset_inspections(&mut self) {
         self.content = None;
+        self.link = None;
         self.usage = usage::Usage::default();
         self.report = duplicates::Report::default();
         #[cfg(windows)]
@@ -773,6 +776,7 @@ impl Panel {
             #[cfg(windows)]
             Action::Holders => self.check_holders(cx),
             Action::Content(cmd) => self.content_command(cmd, window, cx),
+            Action::Shortcut(cmd) => self.shortcut_command(cmd, window, cx),
             Action::FolderUsage => self.refresh_usage(true, cx),
             Action::Report(cmd) => self.duplicate_command(cmd, cx),
             Action::Quota(alias) => {

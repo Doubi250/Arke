@@ -7,6 +7,7 @@ mod duplicates;
 #[cfg(windows)]
 mod holders;
 mod queue;
+mod shortcuts;
 mod usage;
 mod work;
 use controller::Route;
@@ -112,6 +113,7 @@ enum Action {
     Report(duplicates::Command),
     FolderUsage,
     Content(content::Command),
+    Shortcut(shortcuts::Command),
     #[cfg(windows)]
     Holders,
     Tab(View),
@@ -126,6 +128,7 @@ fn perform(action: Action) -> io::Result<String> {
     match action {
         Action::Load
         | Action::Content(_)
+        | Action::Shortcut(_)
         | Action::FolderUsage
         | Action::Report(_)
         | Action::Quota(_)
@@ -456,7 +459,7 @@ impl Panel {
             ));
         }
         let v = self.data.selected.as_ref()?;
-        let buttons = Self::file_actions(path, v, cx);
+        let buttons = self.link_actions(Self::file_actions(path, v, cx), v, cx);
         #[cfg(windows)]
         let buttons = buttons.when(
             path.parent().is_some() && self.data.usage["capabilities"]["local_holders_v1"] == 1,
@@ -681,13 +684,16 @@ impl Panel {
                 .child(hint(status)),
         )
     }
-    fn accounts(&self, cx: &Context<Self>) -> gpui::Div {
+    fn accounts(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let rows = self.data.usage["accounts"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
         let mut view = div().flex().flex_col().gap(theme::s_12());
         if let Some(selected) = self.selected(cx) {
             view = view.child(selected);
+            if let Some(detail) = self.link_card(window, cx) {
+                view = view.child(detail);
+            }
             if self.data.usage["capabilities"]["directory_usage_v1"] == 1
                 && self
                     .data

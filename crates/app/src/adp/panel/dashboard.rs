@@ -291,7 +291,7 @@ impl Panel {
             body = body.child(self.content_card(search, window, cx));
         }
         if self.pos.path.is_some() {
-            return body.child(self.accounts(cx));
+            return body.child(self.accounts(window, cx));
         }
         if issues > 0 {
             body = body.child(
@@ -372,7 +372,8 @@ impl Panel {
                     cx,
                 )),
         );
-        body.child(self.accounts(cx)).child(Self::shortcuts(cx))
+        body.child(self.accounts(window, cx))
+            .child(Self::shortcuts(cx))
     }
     fn application_overview(&self, mut body: gpui::Div, cx: &Context<Self>) -> gpui::Div {
         if !self.bindings().is_empty() {
