@@ -32,6 +32,16 @@ function Start-UpgradeLab {
     $r=Get-Content -LiteralPath "$state\runtime.json" -Raw|ConvertFrom-Json
     $script:active=Get-Process -Id $r.pid
     if ($script:active.Path -ne (Join-Path (Split-Path $cli) 'adpd.exe')) {throw 'Unexpected backend path'}
+    if ($r.v -ne 2 -or $r.pool -cne $pool -or !$r.demo -or $r.pipe -cnotmatch '^\\\\\.\\pipe\\(arke-adp-[a-f0-9-]{36})$'){throw 'Wrong lab IPC endpoint'}
+    $client=[IO.Pipes.NamedPipeClientStream]::new('.',$Matches[1],[IO.Pipes.PipeDirection]::InOut)
+    try {
+        $client.Connect(3000)
+        $security=[IO.Pipes.PipesAclExtensions]::GetAccessControl($client)
+        $rules=$security.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+        $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $allow=@($rules|Where-Object AccessControlType -EQ 'Allow'|ForEach-Object {$_.IdentityReference.Value})
+        if ($owner -notin $allow -or 'S-1-5-18' -notin $allow -or ($allow | Where-Object {$_ -notin $owner,'S-1-5-18'})) {throw 'Unexpected principal on management pipe'}
+    } finally {$client.Dispose()}
 }
 function Stop-UpgradeLab {
     $null=Invoke-UpgradeLab unmount
@@ -125,7 +135,7 @@ try {
     if ($linkHash -and ((Get-FileHash -LiteralPath $link).Hash -ne $linkHash -or
         !(Invoke-LabRpc file.status @{path=$link}).readonly)) {throw 'Lost projection during rollback'}
     Stop-UpgradeLab
-    [ordered]@{schema=3;legacy=(Get-FileHash $old).Hash;candidate=(Get-FileHash $new).Hash;
+    [ordered]@{schema=3;protocol=2;pipe='owner + SYSTEM';legacy=(Get-FileHash $old).Hash;candidate=(Get-FileHash $new).Hash;
         previous=$hash;bytes=$base.cached;cacheMisses=0;queue=$writes[$queued];candidateWrite=$writes[$fresh];
         projection=$linkHash;conflicts=0;account=$base.account} | ConvertTo-Json | Set-Content -LiteralPath "$out/rollback.json" -Encoding utf8NoBOM
     Write-Host 'PASS schema 3 both directions, cache hits, paused write recovery, folder binding and new content retained'

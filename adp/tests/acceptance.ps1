@@ -293,7 +293,7 @@ function Measure-AcceptTransfers {
         Assert-Accept ($straight.sha256 -eq $payload.sha256 -and $straight.bytes -eq $payload.bytes) 'direct download hash'
         if ($i%2) {$download=Measure-AcceptDownload $direct.path}
         $pair=[ordered]@{
-            round=$i;simulated=$status.demo;MiB=$MiB;sha256=$payload.sha256;binary=$cliHash;daemon=$daemonHash
+            round=$i;member=$Member;simulated=$status.demo;MiB=$MiB;sha256=$payload.sha256;binary=$cliHash;daemon=$daemonHash
             direct_upload=$directUp;direct_download=$directDown
             upload=$upload;direct_up_s=$direct.seconds;T4=100*$direct.seconds/$upload.seconds
             download=$download;direct_down_s=$straight.seconds;T3=100*$straight.seconds/$download.seconds

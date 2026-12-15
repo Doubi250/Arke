@@ -211,6 +211,48 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn broker_keeps_user_paths_local_and_cleans_up_on_disk_full() -> Result<()> {
+        let (_root, _d, pool) = members(2)?;
+        let n = put(&pool, "/broker.bin", b"original")?;
+        let output = tempfile::tempdir()?;
+        let target = output.path().join("verified.bin");
+        let bridge = pool.home.join("bridge");
+        fs::create_dir_all(&bridge)?;
+        let args = json!({"id":n.id,"to":target,"revision":n.version,"object":n.remote});
+        let cancel = AtomicBool::new(false);
+        // A caller cannot instruct the service to write directly into a user folder.
+        assert!(
+            pool.bridge("file.download", &args, |_| unreachable!())
+                .is_err()
+        );
+        assert!(!target.exists());
+        for method in ["file.revision", "file.download"] {
+            let result = crate::bridge::client(&pool.home, method, &args, |wire| {
+                assert!(wire["to"].is_null());
+                pool.bridge(method, wire, |params| {
+                    let out = std::path::Path::new(params["to"].as_str().unwrap());
+                    assert_eq!(out.parent(), Some(bridge.as_path()));
+                    fs::write(out, b"partial")?;
+                    // ERROR_DISK_FULL after a partial write to the service staging file.
+                    Err(std::io::Error::from_raw_os_error(112).into())
+                })
+            });
+            let err = result.unwrap_err().downcast::<std::io::Error>()?;
+            assert_eq!(err.raw_os_error(), Some(112));
+            assert_eq!(fs::read_dir(&bridge)?.count(), 0);
+            assert_eq!(fs::read_dir(output.path())?.count(), 0);
+        }
+        crate::bridge::client(&pool.home, "file.download", &args, |wire| {
+            pool.bridge("file.download", wire, |params| {
+                pool.dispatch("file.download", params, &cancel)
+            })
+        })?;
+        assert_eq!(fs::read(&target)?, b"original");
+        assert_eq!(fs::read_dir(&bridge)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn legacy_request_current_selection_and_revocation_leave_no_partial_output() -> Result<()> {
         let (root, d, p) = members(2)?;
         let n = put(&p, "/blob", b"one")?;
