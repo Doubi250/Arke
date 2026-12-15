@@ -19,6 +19,9 @@ pub(super) struct Stats {
     stalled: AtomicU64,
     bytes: AtomicU64,
     headers_ms: AtomicU64,
+    identity_us: AtomicU64,
+    identity_stalls: AtomicU64,
+    identity_checks: AtomicU64,
     max_gap_ms: AtomicU64,
     first_byte_ms: AtomicU64,
     permit_us: AtomicU64,
@@ -36,7 +39,8 @@ impl Stats {
     pub(super) fn snapshot(&self) -> Value {
         json!({"opens":self.opens.load(Relaxed),"retries":self.retries.load(Relaxed),
             "stalls":self.stalled.load(Relaxed),"bytes":self.bytes.load(Relaxed),
-            "headers_ms":self.headers_ms.load(Relaxed),"first_byte_ms":self.first_byte_ms.load(Relaxed),
+            "identity_us":self.identity_us.load(Relaxed),"identity_stalls":self.identity_stalls.load(Relaxed),
+            "identity_checks":self.identity_checks.load(Relaxed),"headers_ms":self.headers_ms.load(Relaxed),"first_byte_ms":self.first_byte_ms.load(Relaxed),
             "max_gap_ms":self.max_gap_ms.load(Relaxed),"last_gap_us":self.last_gap_us.load(Relaxed),
             "permit_us":self.permit_us.load(Relaxed),"waiting_us":self.waiting_us.load(Relaxed),
             "downstream_us":self.downstream_us.load(Relaxed),"first_byte_us":self.first_byte_us.load(Relaxed),
@@ -60,6 +64,7 @@ impl Default for Settings {
 
 pub(super) struct Reader {
     client: reqwest::Client,
+    verifier: reqwest::Client,
     auth: Arc<Auth>,
     alias: String,
     url: String,
@@ -85,6 +90,7 @@ impl Reader {
         let (tx, cancel) = oneshot::channel();
         let mut reader = Self {
             client: google.payload.client.clone(),
+            verifier: google.payload.verifier.clone(),
             auth: google.auth.clone(),
             alias: alias.into(),
             url: google.file(&file.id)?,
@@ -197,25 +203,36 @@ impl Reader {
             // exposing any bytes. A resume cannot rely on just the file name.
             if verify || self.retries != 0 {
                 let req = self
-                    .client
+                    .verifier
                     .get(&self.url)
                     .bearer_auth(&token)
                     .query(&[("fields", FIELDS)]);
-                let current:Remote=rt.block_on(async {
-                    let read=async{
-                        let res=req.send().await.map_err(reqwest::Error::without_url)?;
-                        let status=res.status();
-                        if status==StatusCode::UNAUTHORIZED {self.auth.invalidate(&self.alias);}
-                        if !status.is_success(){
-                            return Err(drive_error(status,res.json().await.unwrap_or_default()));
+                let started = Instant::now();
+                stats.identity_checks.fetch_add(1, Relaxed);
+                let checked = rt.block_on(async {
+                    let read = async {
+                        let res = req.send().await.map_err(reqwest::Error::without_url)?;
+                        let status = res.status();
+                        if status == StatusCode::UNAUTHORIZED {
+                            self.auth.invalidate(&self.alias);
+                        }
+                        if !status.is_success() {
+                            return Err(drive_error(status, res.json().await.unwrap_or_default()));
                         }
                         Ok(res.json().await.map_err(reqwest::Error::without_url)?)
                     };
-                    tokio::select!{
+                    tokio::select! {
                         _=&mut self.cancel=>bail!("media cancelled"),
-                        v=tokio::time::timeout(self.settings.idle,read)=>v.context("retry: download identity check stalled")?
+                        v=tokio::time::timeout(self.settings.idle,read)=>v.map_err(|_| {
+                            stats.identity_stalls.fetch_add(1, Relaxed);
+                            anyhow::anyhow!("retry: download identity check stalled")
+                        })?
                     }
-                })?;
+                });
+                stats
+                    .identity_us
+                    .fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+                let current: Remote = checked?;
                 ensure!(
                     !current.trashed
                         && current.id == self.expected.id
