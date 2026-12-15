@@ -309,10 +309,6 @@ impl Explorer {
 
     /// The menu for the selected items (or the folder background), with its Windows menu and
     /// pinned commands' sources asked for.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the menu's steps in order: rows, the Windows menu's slot, its prefetch"
-    )]
     fn make_context_menu(
         &mut self,
         position: Point<Pixels>,
