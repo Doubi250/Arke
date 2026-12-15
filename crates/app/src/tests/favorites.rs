@@ -539,6 +539,12 @@ fn f2_after_clicking_a_favorite_renames_it(cx: &mut TestAppContext) {
     let tile = cx.debug_bounds("tile-slot-0").expect("the tile");
     cx.simulate_click(tile.center(), gpui::Modifiers::none());
     cx.run_until_parked();
+    // F2 renames the favorite of the folder shown: the click has to have been followed by the
+    // folder's load, until then the one shown is still the old one.
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    // As the favorite's path is made (`p`), which joins with `/` off Windows.
+    let folder = p("a").to_string_lossy().into_owned();
+    wait_until(cx, &view, "the favorite's folder", loaded(&folder));
     refresh(cx);
     cx.simulate_keystrokes("f2");
     cx.run_until_parked();
@@ -554,10 +560,6 @@ fn f2_after_clicking_a_favorite_renames_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // An item selected in the list: F2 renames it, not the favorite.
-    let view = ws.update(cx, |ws, _| ws.active_view().clone());
-    // If the favorite was still loading at F2, the previous model is also C:\w.
-    // Observe the first navigation before waiting for the return to C:\w.
-    wait_until(cx, &view, "clicked favorite", loaded(r"C:\w\a"));
     view.update(cx, |v, cx| {
         v.navigate(PathBuf::from(r"C:\w"), NavKind::New, cx);
     });
