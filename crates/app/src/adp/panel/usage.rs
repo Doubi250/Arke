@@ -1,8 +1,8 @@
 //! A directory's logical size is not a Drive quota. Keep this optional
 //! result separate from the frequently refreshed transfer snapshot.
 use super::{
-    Action, Context, Duration, Panel, Value, button, bytes, card, div, heading, hint, json, row, t,
-    text, work,
+    Action, Context, Duration, Panel, Value, button, bytes, div, heading, hint, json, row, t, text,
+    work,
 };
 use gpui::prelude::*;
 use std::time::Instant;
@@ -66,7 +66,7 @@ impl Panel {
         ));
         cx.notify();
     }
-    pub(super) fn usage_card(&self, cx: &Context<Self>) -> gpui::Div {
+    pub(super) fn folder_totals(&self, cx: &Context<Self>) -> gpui::Div {
         let data = &self.usage.data;
         let mut bar = row().child(heading(t!("adp.folder_usage")));
         if !data.is_null() {
@@ -131,7 +131,7 @@ impl Panel {
                         }),
                 );
         }
-        card(body)
+        body
     }
 }
 

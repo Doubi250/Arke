@@ -23,6 +23,8 @@ pub(super) struct Search {
     reply: Value,
     error: String,
     offset: usize,
+    #[cfg(test)]
+    requests: Option<flume::Sender<(Value, flume::Sender<Value>)>>,
 }
 impl Search {
     fn clear(&mut self) {
@@ -58,6 +60,8 @@ impl Search {
             reply: Value::Null,
             error: String::new(),
             offset: 0,
+            #[cfg(test)]
+            requests: None,
         }
     }
 }
@@ -136,9 +140,19 @@ impl Panel {
                 };
                 let args = json!({"term":term,"account":s.account,"root":root,"limit":100});
                 s.clear();
+                #[cfg(test)]
+                let requests = s.requests.clone();
                 s.task = Some(work::run(
                     cx,
                     move |cancel| {
+                        #[cfg(test)]
+                        if let Some(requests) = requests {
+                            let (tx, rx) = flume::bounded(1);
+                            requests.send((args, tx)).unwrap();
+                            return rx
+                                .recv_timeout(Duration::from_secs(5))
+                                .map_err(io::Error::other);
+                        }
                         work::request("search.content", &args, cancel, Duration::from_secs(90))
                     },
                     |p, result, _| {
@@ -323,6 +337,56 @@ impl Search {
 mod tests {
     use super::*;
     use gpui::{px, size};
+    #[gpui::test]
+    fn explicit_submit_cancel_navigation_and_late_replies(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::text_input::bind_keys);
+        let (requests, incoming) = flume::unbounded();
+        let (panel, cx) = cx.add_window_view(|w, cx| {
+            let mut p = Panel::new(Memory::default(), w, cx);
+            p.data.usage=json!({"volume":"W:\\","mounted":true,"online":true,"accounts":[{"alias":"A"}],
+                "capabilities":{"content_search_v1":1}});
+            p.pos.path = Some(r"W:\docs".into());
+            p.data.selected = Some(json!({"path":"W:\\docs","dir":true}));
+            let mut s = Search::new(true, w, cx);
+            s.requests = Some(requests);
+            s.account = "A".into();
+            s.term.update(cx, |term, cx| term.set_text("中文 account:B", cx));
+            p.content = Some(s);
+            p
+        });
+        cx.simulate_resize(size(px(1220.), px(900.)));
+        cx.run_until_parked();
+        assert!(incoming.is_empty());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let (args, first) = incoming.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            args,
+            json!({"term":"中文 account:B","account":"A","root":"W:\\docs","limit":100})
+        );
+        let button = cx.debug_bounds("content-cancel").unwrap().center();
+        cx.simulate_click(button, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let button = cx.debug_bounds("content-submit").unwrap().center();
+        cx.simulate_click(button, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let (next, second) = incoming.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(args, next);
+        first.send(json!({"items":[{"id":"late"}]})).unwrap();
+        cx.run_until_parked();
+        panel.read_with(cx, |p, _| {
+            let s = p.content.as_ref().unwrap();
+            assert!(s.task.is_some() && s.reply.is_null());
+        });
+        panel.update_in(cx, |p, w, cx| {
+            p.enter(Some(r"W:\other".into()), View::Files, w, cx);
+        });
+        second.send(json!({"items":[{"id":"old-folder"}]})).unwrap();
+        cx.run_until_parked();
+        panel.read_with(cx, |p, _| assert!(p.content.is_none()));
+        assert!(incoming.is_empty());
+    }
+
     #[gpui::test]
     fn typing_selection_and_reconnection_never_submit_a_query(cx: &mut gpui::TestAppContext) {
         let (panel,cx)=cx.add_window_view(|w,cx|{

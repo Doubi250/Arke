@@ -357,7 +357,7 @@ impl Panel {
             ));
         }
         if self.data.usage["capabilities"]["duplicate_report_v1"] == 1 {
-            body = body.child(self.duplicate_card(cx));
+            body = body.child(card(self.duplicate_report(cx)));
         }
         body = self.application_overview(body, cx);
         body = body.child(

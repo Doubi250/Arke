@@ -403,7 +403,7 @@ impl Panel {
         detail
     }
 
-    pub(super) fn link_card(&self, window: &Window, cx: &Context<Self>) -> Option<gpui::Div> {
+    pub(super) fn link_details(&self, window: &Window, cx: &Context<Self>) -> Option<gpui::Div> {
         let s = self.link.as_ref()?;
         let file = self.data.selected.as_ref()?;
         if !self.link_supported(file) {
@@ -438,7 +438,7 @@ impl Panel {
         } else {
             details = details.child(Self::link_result(&s.reply, s.draft.is_some(), cx));
         }
-        Some(card(details))
+        Some(details)
     }
 }
 

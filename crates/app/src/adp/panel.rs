@@ -577,9 +577,9 @@ impl Panel {
                 cx,
             ));
         }
-        self.quota_card(a, buttons, open)
+        card(self.account_usage(a, buttons, open))
     }
-    fn quota_card(&self, a: &Value, buttons: gpui::Div, open: bool) -> gpui::Div {
+    fn account_usage(&self, a: &Value, buttons: gpui::Div, open: bool) -> gpui::Div {
         let name = text(a, "alias");
         let total = a["capacity"].as_f64().unwrap_or(0.);
         let used = a["used"].as_f64().unwrap_or(0.);
@@ -615,31 +615,29 @@ impl Panel {
             t!("adp.reserved"),
             a["reserved"]
         );
-        card(
-            div()
-                .child(buttons)
-                .child(bar)
-                .child(
-                    div()
-                        .id(gpui::SharedString::from(format!("quota-{name}")))
-                        .tooltip(crate::workspace::tooltip(exact))
-                        .child(hint(format!(
-                            "{} / {}    ·    {} {}    ·    {} {}    ·    {} {}",
-                            bytes(a, "used"),
-                            bytes(a, "capacity"),
-                            t!("adp.available").into_owned(),
-                            bytes(a, "available"),
-                            t!("adp.reserve"),
-                            bytes(a, "reserve"),
-                            t!("adp.reserved").into_owned(),
-                            bytes(a, "reserved")
-                        ))),
-                )
-                .when(open, |e| self.quota_breakdown(a, e))
-                .when(!text(a, "message").is_empty(), |e| {
-                    e.child(hint(text(a, "message")))
-                }),
-        )
+        div()
+            .child(buttons)
+            .child(bar)
+            .child(
+                div()
+                    .id(gpui::SharedString::from(format!("quota-{name}")))
+                    .tooltip(crate::workspace::tooltip(exact))
+                    .child(hint(format!(
+                        "{} / {}    ·    {} {}    ·    {} {}    ·    {} {}",
+                        bytes(a, "used"),
+                        bytes(a, "capacity"),
+                        t!("adp.available").into_owned(),
+                        bytes(a, "available"),
+                        t!("adp.reserve"),
+                        bytes(a, "reserve"),
+                        t!("adp.reserved").into_owned(),
+                        bytes(a, "reserved")
+                    ))),
+            )
+            .when(open, |e| self.quota_breakdown(a, e))
+            .when(!text(a, "message").is_empty(), |e| {
+                e.child(hint(text(a, "message")))
+            })
     }
     fn quota_breakdown(&self, a: &Value, e: gpui::Div) -> gpui::Div {
         let sample = &a["quota"];
@@ -691,8 +689,8 @@ impl Panel {
         let mut view = div().flex().flex_col().gap(theme::s_12());
         if let Some(selected) = self.selected(cx) {
             view = view.child(selected);
-            if let Some(detail) = self.link_card(window, cx) {
-                view = view.child(detail);
+            if let Some(detail) = self.link_details(window, cx) {
+                view = view.child(card(detail));
             }
             if self.data.usage["capabilities"]["directory_usage_v1"] == 1
                 && self
@@ -701,7 +699,7 @@ impl Panel {
                     .as_ref()
                     .is_some_and(|v| v["dir"] == true && !v["index_activity"].is_null())
             {
-                view = view.child(self.usage_card(cx));
+                view = view.child(card(self.folder_totals(cx)));
             }
             #[cfg(windows)]
             if self.holders_active() {
@@ -724,7 +722,7 @@ impl Panel {
                 .as_ref()
                 .is_some_and(|v| v["dir"] == true && !v["index_activity"].is_null())
         {
-            view = view.child(self.duplicate_card(cx));
+            view = view.child(card(self.duplicate_report(cx)));
         }
         view
     }

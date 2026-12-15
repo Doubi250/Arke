@@ -134,7 +134,7 @@ impl Panel {
         }
         cx.notify();
     }
-    pub(super) fn duplicate_card(&self, cx: &Context<Self>) -> gpui::Div {
+    pub(super) fn duplicate_report(&self, cx: &Context<Self>) -> gpui::Div {
         let control =
             |id: &str, label: String, cmd| button(id.to_owned(), label, Action::Report(cmd), cx);
         let state = &self.report;
@@ -183,7 +183,7 @@ impl Panel {
             body = body.child(hint(&state.error).text_color(theme::danger()));
         }
         if reply.is_null() {
-            return card(body);
+            return body;
         }
         body = body
             .child(
@@ -288,7 +288,7 @@ impl Panel {
                 Command::Page(group, next),
             ));
         }
-        card(body.child(controls))
+        body.child(controls)
     }
 }
 
