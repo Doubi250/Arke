@@ -7,6 +7,8 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
 use std::{io, sync::Arc, sync::atomic::Ordering};
 
+mod usage;
+
 const MAX_ROWS: usize = 32768;
 #[derive(Default)]
 pub(crate) struct Directory(Mutex<Option<Snapshot>>);

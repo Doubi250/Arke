@@ -182,7 +182,11 @@ impl Data {
             if super::super::drive(p) == super::super::drive(Path::new(text(&data.usage, "volume")))
             {
                 if data.usage["mounted"] == true {
-                    data.selected = Some(get("file.status", &json!({"path":p}))?);
+                    let mut request = json!({"path":p});
+                    if data.usage["capabilities"]["directory_usage_v1"] == 1 {
+                        request["inspect"] = Value::Bool(true);
+                    }
+                    data.selected = Some(get("file.status", &request)?);
                 }
             } else {
                 data.local_file = p.is_file();
@@ -227,6 +231,7 @@ pub(crate) struct Panel {
     pub(super) busy: bool,
     #[cfg(windows)]
     pub(super) holders: holders::Check,
+    pub(super) usage: usage::Usage,
     pub(super) report: duplicates::Report,
     pub(super) quota_open: Option<String>,
     pub(super) activity: Option<u64>,
@@ -305,6 +310,7 @@ impl Panel {
             busy: false,
             #[cfg(windows)]
             holders: holders::Check::default(),
+            usage: usage::Usage::default(),
             report: duplicates::Report::default(),
             quota_open: None,
             notice: String::new(),
@@ -318,6 +324,7 @@ impl Panel {
         }
     }
     fn reset_inspections(&mut self) {
+        self.usage = usage::Usage::default();
         self.report = duplicates::Report::default();
         #[cfg(windows)]
         {
@@ -530,6 +537,7 @@ impl Panel {
             self.reset_inspections();
         }
         self.data = snapshot;
+        self.refresh_usage(false, cx);
         self.start_watch(cx);
         self.remember();
         if changed {
@@ -761,6 +769,7 @@ impl Panel {
             }
             #[cfg(windows)]
             Action::Holders => self.check_holders(cx),
+            Action::FolderUsage => self.refresh_usage(true, cx),
             Action::Report(cmd) => self.duplicate_command(cmd, cx),
             Action::Quota(alias) => {
                 self.quota_open = (self.quota_open.as_ref() != Some(&alias)).then_some(alias);

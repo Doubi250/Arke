@@ -6,6 +6,7 @@ mod duplicates;
 #[cfg(windows)]
 mod holders;
 mod queue;
+mod usage;
 mod work;
 use controller::Route;
 pub(crate) use controller::{CenterEvent, Memory, Panel};
@@ -108,6 +109,7 @@ enum Action {
     Load,
     Quota(String),
     Report(duplicates::Command),
+    FolderUsage,
     #[cfg(windows)]
     Holders,
     Tab(View),
@@ -120,7 +122,12 @@ enum Action {
 
 fn perform(action: Action) -> io::Result<String> {
     match action {
-        Action::Load | Action::Report(_) | Action::Quota(_) | Action::Tab(_) | Action::Go(_) => {
+        Action::Load
+        | Action::FolderUsage
+        | Action::Report(_)
+        | Action::Quota(_)
+        | Action::Tab(_)
+        | Action::Go(_) => {
             return Ok(String::new());
         }
         Action::Rpc(method, args) => {
@@ -678,6 +685,15 @@ impl Panel {
         let mut view = div().flex().flex_col().gap(theme::s_12());
         if let Some(selected) = self.selected(cx) {
             view = view.child(selected);
+            if self.data.usage["capabilities"]["directory_usage_v1"] == 1
+                && self
+                    .data
+                    .selected
+                    .as_ref()
+                    .is_some_and(|v| v["dir"] == true && !v["index_activity"].is_null())
+            {
+                view = view.child(self.usage_card(cx));
+            }
             #[cfg(windows)]
             if self.holders_active() {
                 let dir = self
@@ -697,7 +713,7 @@ impl Panel {
                 .data
                 .selected
                 .as_ref()
-                .is_some_and(|v| v["dir"] == true)
+                .is_some_and(|v| v["dir"] == true && !v["index_activity"].is_null())
         {
             view = view.child(self.duplicate_card(cx));
         }

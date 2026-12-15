@@ -143,6 +143,20 @@ impl Panel {
         let mut bar = row()
             .child(heading(t!("adp.space_scan")))
             .child(div().flex_1());
+        if self.pos.path.is_none()
+            && self.data.usage["capabilities"]["directory_usage_v1"] == 1
+            && self.data.usage["mounted"] == true
+        {
+            let path = self.data.usage["validation_root"]
+                .as_str()
+                .unwrap_or_else(|| text(&self.data.usage, "volume"));
+            bar = bar.child(button(
+                "folder-root".into(),
+                t!("adp.folder_usage"),
+                Action::Go(Route::File(path.into())),
+                cx,
+            ));
+        }
         if state.task.is_some() {
             bar = bar.child(hint(t!("adp.working")));
         }
