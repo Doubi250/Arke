@@ -77,7 +77,7 @@ impl Engine {
             json!({"volume":format!("{}:\\",self.config().letter),"pool":self.config().pool,"demo":self.config().demo,"online":self.online(),
             "mounted":self.mounted(),"mount_error":self.mount_error(),"service":self.service,"settings": &*self.config(),
             "arke_search":true,"bindings":crate::bindings::summaries(self,&c)?,
-            "capabilities":{"transfer_center":1,"transfer_events":1,"bindings_v1":u8::from(self.validation.is_none()),"directory_mapping_v1":1,"version_sync_v1":1,"revision_save_v1":1,"quota_detail_v1":1},"transfer_policy":self.traffic.policy(),
+            "capabilities":{"transfer_center":1,"transfer_events":1,"bindings_v1":u8::from(self.validation.is_none()),"directory_mapping_v1":1,"version_sync_v1":1,"revision_save_v1":1,"quota_detail_v1":1,"duplicate_report_v1":1},"transfer_policy":self.traffic.policy(),
             "validation_root":self.validation.as_ref().map(|t| self.config().windows_path(&t.root)),
             "owner":self.owner,"evacuate":evacuation,"accounts":rows,"files":count,"pending":pending,"conflicts":conflicts,
             "capacity":accounts.iter().map(|a|a.capacity).sum::<u64>(),
@@ -582,6 +582,9 @@ impl Engine {
             "file.revisions" => {
                 let n = pick()?;
                 self.revision_list(&n)
+            }
+            "duplicate.start" | "duplicate.page" | "duplicate.cancel" | "duplicate.locate" => {
+                self.report_call(method, args)
             }
             "search.query" => Ok(json!(self.search_filtered(
                 string(args, "query")?,

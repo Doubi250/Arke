@@ -11,6 +11,7 @@ mod changes;
 pub mod database;
 pub mod db;
 mod directory;
+mod duplicates;
 pub mod engine;
 pub mod events;
 mod frozen;

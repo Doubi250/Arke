@@ -337,6 +337,9 @@ impl Panel {
                     .child(self.activity_view(cx)),
             ));
         }
+        if self.data.usage["capabilities"]["duplicate_report_v1"] == 1 {
+            body = body.child(self.duplicate_card(cx));
+        }
         body = self.application_overview(body, cx);
         body = body.child(
             row()

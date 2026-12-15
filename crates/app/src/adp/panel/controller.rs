@@ -225,6 +225,7 @@ pub(crate) struct Panel {
     pub(super) notice: String,
     pub(super) failed: bool,
     pub(super) busy: bool,
+    pub(super) report: duplicates::Report,
     pub(super) quota_open: Option<String>,
     pub(super) activity: Option<u64>,
     pub(super) filter: Option<FilterKind>,
@@ -300,6 +301,7 @@ impl Panel {
             data: Data::default(),
             back: vec![],
             busy: false,
+            report: duplicates::Report::default(),
             quota_open: None,
             notice: String::new(),
             failed: false,
@@ -349,6 +351,7 @@ impl Panel {
                 && self.pos.query.batch.is_empty();
             self.request(cx);
         } else {
+            self.report = duplicates::Report::default();
             self.refresh = None;
             self.remember();
         }
@@ -508,6 +511,13 @@ impl Panel {
             self.selected.clear();
             self.inspecting = None;
         }
+        if self.pos.view != View::Files
+            || self.data.usage["pool"] != snapshot.usage["pool"]
+            || self.data.selected.as_ref().map(|v| &v["id"])
+                != snapshot.selected.as_ref().map(|v| &v["id"])
+        {
+            self.report = duplicates::Report::default();
+        }
         self.data = snapshot;
         self.start_watch(cx);
         self.remember();
@@ -555,6 +565,7 @@ impl Panel {
         self.replace(pos, cx);
     }
     fn replace(&mut self, pos: Position, cx: &mut Context<Self>) {
+        self.report = duplicates::Report::default();
         self.pos = pos;
         self.filter = None;
         self.inspecting = None;
@@ -737,6 +748,7 @@ impl Panel {
                     cx,
                 );
             }
+            Action::Report(cmd) => self.duplicate_command(cmd, cx),
             Action::Quota(alias) => {
                 self.quota_open = (self.quota_open.as_ref() != Some(&alias)).then_some(alias);
                 cx.notify();

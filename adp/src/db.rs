@@ -6,6 +6,15 @@ use std::path::Path;
 
 pub const SCHEMA: i64 = 3;
 
+pub(crate) fn snapshot(home: &Path) -> Result<Connection> {
+    let c = Connection::open_with_flags(
+        home.join("metadata/pool.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    c.execute_batch("PRAGMA cache_size=-4096; BEGIN")?;
+    Ok(c)
+}
+
 /// Inspect the saved index before replacing a service. This must never create
 /// an empty file or run the migrations of the candidate being inspected.
 pub fn inspect_schema(file: &Path) -> Result<i64> {

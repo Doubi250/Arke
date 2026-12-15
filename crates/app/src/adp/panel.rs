@@ -2,7 +2,9 @@
 //! broker and object-level permission checks.
 mod controller;
 mod dashboard;
+mod duplicates;
 mod queue;
+mod work;
 use controller::Route;
 pub(crate) use controller::{CenterEvent, Memory, Panel};
 use std::io;
@@ -103,6 +105,7 @@ impl View {
 enum Action {
     Load,
     Quota(String),
+    Report(duplicates::Command),
     Tab(View),
     Go(Route),
     Rpc(&'static str, Value),
@@ -113,7 +116,7 @@ enum Action {
 
 fn perform(action: Action) -> io::Result<String> {
     match action {
-        Action::Load | Action::Quota(_) | Action::Tab(_) | Action::Go(_) => {
+        Action::Load | Action::Report(_) | Action::Quota(_) | Action::Tab(_) | Action::Go(_) => {
             return Ok(String::new());
         }
         Action::Rpc(method, args) => {
@@ -538,6 +541,10 @@ impl Panel {
                 cx,
             ));
         }
+        self.quota_card(a, buttons, open)
+    }
+    fn quota_card(&self, a: &Value, buttons: gpui::Div, open: bool) -> gpui::Div {
+        let name = text(a, "alias");
         let total = a["capacity"].as_f64().unwrap_or(0.);
         let used = a["used"].as_f64().unwrap_or(0.);
         #[expect(
@@ -592,53 +599,53 @@ impl Panel {
                             bytes(a, "reserved")
                         ))),
                 )
-                .when(open, |e| {
-                    let sample = &a["quota"];
-                    let value = |key: &str| {
-                        sample[key]
-                            .as_u64()
-                            .map(format_size)
-                            .unwrap_or_else(|| t!("adp.unknown").into_owned())
-                    };
-                    let status = if sample["consistent"] == true {
-                        format!(
-                            "{}  {}",
-                            t!("adp.quota_checked"),
-                            text(sample, "checked_at")
-                        )
-                    } else {
-                        t!("adp.quota_wait").into_owned()
-                    };
-                    let e = e.child(
-                        row()
-                            .child(hint(format!(
-                                "{}  {}",
-                                t!("adp.total_used"),
-                                bytes(a, "used")
-                            )))
-                            .child(hint(format!("Drive  {}", value("drive"))))
-                            .child(hint(format!(
-                                "{}  {}",
-                                t!("adp.trash_part"),
-                                value("trash")
-                            )))
-                            .child(hint(format!(
-                                "{}  {}",
-                                t!("adp.other_services"),
-                                value("other")
-                            ))),
-                    );
-                    e.child(
-                        row()
-                            .when(self.data.usage["online"] != true, |d| {
-                                d.child(dashboard::badge(t!("adp.off").into_owned(), true))
-                            })
-                            .child(hint(status)),
-                    )
-                })
+                .when(open, |e| self.quota_breakdown(a, e))
                 .when(!text(a, "message").is_empty(), |e| {
                     e.child(hint(text(a, "message")))
                 }),
+        )
+    }
+    fn quota_breakdown(&self, a: &Value, e: gpui::Div) -> gpui::Div {
+        let sample = &a["quota"];
+        let value = |key: &str| {
+            sample[key]
+                .as_u64()
+                .map_or_else(|| t!("adp.unknown").into_owned(), format_size)
+        };
+        let status = if sample["consistent"] == true {
+            format!(
+                "{}  {}",
+                t!("adp.quota_checked"),
+                text(sample, "checked_at")
+            )
+        } else {
+            t!("adp.quota_wait").into_owned()
+        };
+        let e = e.child(
+            row()
+                .child(hint(format!(
+                    "{}  {}",
+                    t!("adp.total_used"),
+                    bytes(a, "used")
+                )))
+                .child(hint(format!("Drive  {}", value("drive"))))
+                .child(hint(format!(
+                    "{}  {}",
+                    t!("adp.trash_part"),
+                    value("trash")
+                )))
+                .child(hint(format!(
+                    "{}  {}",
+                    t!("adp.other_services"),
+                    value("other")
+                ))),
+        );
+        e.child(
+            row()
+                .when(self.data.usage["online"] != true, |d| {
+                    d.child(dashboard::badge(t!("adp.off").into_owned(), true))
+                })
+                .child(hint(status)),
         )
     }
     fn accounts(&self, cx: &Context<Self>) -> gpui::Div {
@@ -651,6 +658,16 @@ impl Panel {
         }
         for a in rows {
             view = view.child(self.account(a, cx));
+        }
+        if self.pos.path.is_some()
+            && self.data.usage["capabilities"]["duplicate_report_v1"] == 1
+            && self
+                .data
+                .selected
+                .as_ref()
+                .is_some_and(|v| v["dir"] == true)
+        {
+            view = view.child(self.duplicate_card(cx));
         }
         view
     }
@@ -714,8 +731,7 @@ impl Panel {
                 };
                 let size = text(item, "size")
                     .parse::<u64>()
-                    .map(format_size)
-                    .unwrap_or_else(|_| t!("adp.unknown").into_owned());
+                    .map_or_else(|_| t!("adp.unknown").into_owned(), format_size);
                 let when = text(item, "modifiedTime");
                 tools = row().child(hint(format!("v{id}   {when}   ·   {size}   ·   {label}")));
                 if matches!(state, "current" | "kept") && (!verified || item["canSave"] == true) {

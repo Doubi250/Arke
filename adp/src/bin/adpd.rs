@@ -47,6 +47,7 @@ fn maintenance(pool: Arc<Engine>) {
     let mut workers = HashMap::<String, thread::JoinHandle<()>>::new();
     while !pool.stop.load(Ordering::Relaxed) {
         let _storage = pool.storage.read();
+        pool.expire_reports();
         if let Err(e) = pool.flush_recents() {
             eprintln!("recent files: {e:#}");
         }

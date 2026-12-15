@@ -169,6 +169,7 @@ impl Engine {
         db::bind(&tx, ROOT, alias, &a.root)?;
         db::save(&tx, &crate::recovery::source_root(&a))?;
         tx.commit()?;
+        self.reports.invalidate();
         self.quotas.lock().record(&a, quota);
         self.save_members(&c)?;
         self.events.publish("account", crate::api::identity(&a));
