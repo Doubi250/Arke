@@ -225,6 +225,8 @@ pub(crate) struct Panel {
     pub(super) notice: String,
     pub(super) failed: bool,
     pub(super) busy: bool,
+    #[cfg(windows)]
+    pub(super) holders: holders::Check,
     pub(super) report: duplicates::Report,
     pub(super) quota_open: Option<String>,
     pub(super) activity: Option<u64>,
@@ -301,6 +303,8 @@ impl Panel {
             data: Data::default(),
             back: vec![],
             busy: false,
+            #[cfg(windows)]
+            holders: holders::Check::default(),
             report: duplicates::Report::default(),
             quota_open: None,
             notice: String::new(),
@@ -311,6 +315,13 @@ impl Panel {
             selected: std::collections::BTreeMap::new(),
             refresh: None,
             fetch: Fetch::default(),
+        }
+    }
+    fn reset_inspections(&mut self) {
+        self.report = duplicates::Report::default();
+        #[cfg(windows)]
+        {
+            self.holders = holders::Check::default();
         }
     }
     fn remember(&self) {
@@ -351,7 +362,7 @@ impl Panel {
                 && self.pos.query.batch.is_empty();
             self.request(cx);
         } else {
-            self.report = duplicates::Report::default();
+            self.reset_inspections();
             self.refresh = None;
             self.remember();
         }
@@ -516,7 +527,7 @@ impl Panel {
             || self.data.selected.as_ref().map(|v| &v["id"])
                 != snapshot.selected.as_ref().map(|v| &v["id"])
         {
-            self.report = duplicates::Report::default();
+            self.reset_inspections();
         }
         self.data = snapshot;
         self.start_watch(cx);
@@ -565,7 +576,7 @@ impl Panel {
         self.replace(pos, cx);
     }
     fn replace(&mut self, pos: Position, cx: &mut Context<Self>) {
-        self.report = duplicates::Report::default();
+        self.reset_inspections();
         self.pos = pos;
         self.filter = None;
         self.inspecting = None;
@@ -748,6 +759,8 @@ impl Panel {
                     cx,
                 );
             }
+            #[cfg(windows)]
+            Action::Holders => self.check_holders(cx),
             Action::Report(cmd) => self.duplicate_command(cmd, cx),
             Action::Quota(alias) => {
                 self.quota_open = (self.quota_open.as_ref() != Some(&alias)).then_some(alias);

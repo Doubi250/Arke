@@ -81,6 +81,12 @@ use crate::locale::display_locale_for;
 pub use crate::locale::text_locale;
 use crate::types::WindowRef;
 
+/// Reports applications that Windows identifies as holding the selected path.
+/// Folder checks are bounded. An empty result is inconclusive.
+pub fn file_holders(path: &Path) -> Vec<crate::types::Holder> {
+    inuse::holders(path)
+}
+
 /// `GetDriveTypeW`: a fixed disk.
 const DRIVE_FIXED: u32 = 3;
 

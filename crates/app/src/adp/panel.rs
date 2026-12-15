@@ -3,6 +3,8 @@
 mod controller;
 mod dashboard;
 mod duplicates;
+#[cfg(windows)]
+mod holders;
 mod queue;
 mod work;
 use controller::Route;
@@ -106,6 +108,8 @@ enum Action {
     Load,
     Quota(String),
     Report(duplicates::Command),
+    #[cfg(windows)]
+    Holders,
     Tab(View),
     Go(Route),
     Rpc(&'static str, Value),
@@ -164,6 +168,8 @@ fn perform(action: Action) -> io::Result<String> {
                 return Ok(path.to_owned());
             }
         }
+        #[cfg(windows)]
+        Action::Holders => return Err(io::ErrorKind::InvalidInput.into()),
         Action::Copy(_) | Action::Open(_) | Action::Save(..) => {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -441,6 +447,23 @@ impl Panel {
         }
         let v = self.data.selected.as_ref()?;
         let buttons = Self::file_actions(path, v, cx);
+        #[cfg(windows)]
+        let buttons = buttons.when(
+            path.parent().is_some() && self.data.usage["capabilities"]["local_holders_v1"] == 1,
+            |b| {
+                b.child(button(
+                    "holders".into(),
+                    if self.holders_active() {
+                        t!("adp.recheck")
+                    } else {
+                        t!("adp.holders")
+                    }
+                    .into_owned(),
+                    Action::Holders,
+                    cx,
+                ))
+            },
+        );
         let readonly = if v["readonly"] == true {
             t!("adp.readonly_suffix").into_owned()
         } else {
@@ -655,6 +678,15 @@ impl Panel {
         let mut view = div().flex().flex_col().gap(theme::s_12());
         if let Some(selected) = self.selected(cx) {
             view = view.child(selected);
+            #[cfg(windows)]
+            if self.holders_active() {
+                let dir = self
+                    .data
+                    .selected
+                    .as_ref()
+                    .is_some_and(|v| v["dir"] == true);
+                view = view.child(card(self.holder_details(dir)));
+            }
         }
         for a in rows {
             view = view.child(self.account(a, cx));
