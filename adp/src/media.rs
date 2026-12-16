@@ -15,6 +15,8 @@ pub struct Media {
     part: u64,
     supplied: Receiver<Result<Vec<u8>>>,
     request: Sender<()>,
+    // Dropping the stream also interrupts a pending remote read.
+    pub(crate) cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Media {
@@ -71,6 +73,7 @@ impl Media {
             part: 0,
             supplied,
             request,
+            cancel: None,
         })
     }
 

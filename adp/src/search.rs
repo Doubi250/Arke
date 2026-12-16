@@ -1,5 +1,6 @@
 //! In-memory file name search. SQLite remains authoritative for display and access decisions.
 use crate::{db, engine::Engine, model::*};
+pub(crate) mod content;
 use anyhow::{Context, Result, ensure};
 use arke_core::{index::PathMatcher, index_query::Query};
 use parking_lot::Mutex;
@@ -218,38 +219,19 @@ impl Engine {
         cancel: &AtomicBool,
     ) -> Result<Vec<Hit>> {
         let prefix = root
-            .map(|path| {
-                self.config()
-                    .path(path)
-                    .map(|p| format!("{}/", lower(p.trim_end_matches('/'))))
-            })
+            .map(|path| content::prefix(&self.config(), path))
             .transpose()?;
         ensure!((1..=5000).contains(&limit), "limit must be in 1..=5000");
         let f = Filter::parse(q)?;
         let mut content = HashSet::new();
         if !f.content.is_empty() {
             ensure!(self.online(), "full text search requires network");
-            let escaped = f.content.replace('\\', "\\\\").replace('\'', "\\'");
             let accounts = db::accounts(&self.db.lock())?;
             for a in accounts.into_iter().filter(|a| {
                 a.active() && (f.account.is_empty() || a.alias.eq_ignore_ascii_case(&f.account))
             }) {
-                let mut page = String::new();
-                loop {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Ok(vec![]);
-                    }
-                    let batch = self.drive.files(
-                        &a.alias,
-                        &page,
-                        &format!("trashed=false and fullText contains '{escaped}'"),
-                    )?;
-                    content.extend(batch.rows.into_iter().map(|o| (a.alias.clone(), o.id)));
-                    if batch.next.is_empty() || content.len() >= limit * 4 {
-                        break;
-                    }
-                    page = batch.next;
-                }
+                let window = self.full_text(&a, &f.content, (limit * 4).max(1000), cancel)?;
+                content.extend(window.ids.into_iter().map(|id| (a.alias.clone(), id)));
             }
         }
         let mut found = Vec::new();
@@ -285,9 +267,7 @@ impl Engine {
                 {
                     continue;
                 }
-                if prefix
-                    .as_ref()
-                    .is_some_and(|p| !lower(&n.path).starts_with(p))
+                if !content::in_scope(&n.path, prefix.as_deref())
                     || (!hidden && n.attr & 2 != 0)
                     || !f.matches(&n)
                     || native.as_ref().is_some_and(|query| {

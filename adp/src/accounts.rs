@@ -304,8 +304,9 @@ impl Engine {
                 .prepare("SELECT remote FROM objects WHERE account=? AND remote!=? ORDER BY rowid")?
                 .query_map(params![alias, a.root], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut events = crate::changes::Batch::default();
             for id in roots {
-                self.removed(&tx, a, &id)?;
+                self.removed(&tx, a, &id, &mut events)?;
             }
             let mut root = crate::recovery::source_root(a);
             root.deleted = true;
@@ -328,6 +329,9 @@ impl Engine {
                 select_primary(&tx, next)?;
             }
             tx.commit()?;
+            self.reports.invalidate();
+            self.quotas.lock().forget(a);
+            events.publish(self);
             self.save_members(&c)?;
         }
         if let Some(auth) = self.drive.auth() {

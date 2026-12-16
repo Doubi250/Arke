@@ -54,6 +54,8 @@ $old=Join-Path $env:LOCALAPPDATA 'ArkeDrivePool'
 
 ## 验收安装和回退
 
+格式 3 之间的升级和回退、云盘面板操作及数据范围见[云盘文件、空间与下载恢复](drive-inspection.md)。
+
 已有系统服务可在维护时段从解压并校验的候选包运行 `Install-Service.ps1 -Update -Validation -Drive W`。原盘会暂时撤下。要求空闲测试盘符、两个完整授权的就绪账号、在线、本地优先、后台运行、无文件占用及未传任务。脚本先备份索引、原程序与配置。临时盘符仅在验收会话生效，写入限定在随机验收根，暂停对额外 Windows 用户的授权。
 
 完成[同包验收](testing.md#同包实号验收)后，从同一包执行 `Install-Service.ps1 -Update -Activate`。激活校验两个程序的哈希和清理回执，恢复原盘符与访问配置。中断时先检查服务、回执和待写状态，勿手工删掉验收标记。

@@ -25,6 +25,17 @@ pub fn hash_file(path: &Path) -> Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+pub const SHORTCUT: &str = "application/vnd.google-apps.shortcut";
+
+/// On-demand metadata only. Target resource keys must not enter the index,
+/// debug output, persisted tickets or the desktop IPC response.
+pub struct LinkInfo {
+    pub file: Remote,
+    pub target: String,
+    pub target_key: String,
+    pub shared: bool,
+}
+
 pub struct Page<T> {
     pub rows: Vec<T>,
     pub next: String,
@@ -37,6 +48,8 @@ pub struct Change {
 pub struct Quota {
     pub capacity: u64,
     pub used: u64,
+    pub drive: Option<u64>,
+    pub trash: Option<u64>,
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Target {
@@ -79,11 +92,18 @@ pub trait Drive: Send + Sync {
     }
     fn quota(&self, a: &str) -> Result<Quota>;
     fn generate(&self, a: &str) -> Result<String>;
+    fn shortcut_id(&self, alias: &str) -> Result<String>;
+    fn shortcut_info(&self, alias: &str, remote: &str, key: &str) -> Result<Option<LinkInfo>>;
+    fn create_shortcut(&self, dest: &Target, original: &str) -> Result<()>;
+    fn permission_digest(&self, alias: &str, remote: &str) -> Result<String>;
     fn start(&self, a: &str) -> Result<String>;
     fn files(&self, a: &str, page: &str, query: &str) -> Result<Page<Remote>>;
     fn changes(&self, a: &str, cursor: &str) -> Result<Page<Change>>;
     fn stat(&self, a: &str, id: &str) -> Result<Option<Remote>>;
     fn range(&self, a: &str, id: &str, offset: u64, size: u64) -> Result<Vec<u8>>;
+    fn download_metrics(&self) -> Option<serde_json::Value> {
+        None
+    }
     fn sequential(&self, _a: &str, _object: &Remote) -> Result<Option<crate::media::Media>> {
         Ok(None)
     }
@@ -114,6 +134,13 @@ pub trait Drive: Send + Sync {
     }
     fn revisions(&self, _a: &str, _id: &str) -> Result<serde_json::Value> {
         bail!("no revision history")
+    }
+    fn revision_info(&self, a: &str, remote: &str, rev: &str) -> Result<serde_json::Value> {
+        self.revisions(a, remote)?
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == rev))
+            .cloned()
+            .ok_or_else(crate::db::missing)
     }
     fn revision(&self, _a: &str, _id: &str, _rev: &str, _out: &mut File) -> Result<()> {
         bail!("no old revision")
@@ -234,7 +261,12 @@ impl Drive for Lab {
             .map(|v| v as u64)
             .unwrap_or(5 * 1024 * GIB);
         let used = self.files(a, "", "")?.rows.iter().map(Remote::size).sum();
-        Ok(Quota { capacity, used })
+        Ok(Quota {
+            capacity,
+            used,
+            drive: Some(used),
+            trash: Some(0),
+        })
     }
     fn start(&self, a: &str) -> Result<String> {
         self.check(a)?;
@@ -271,7 +303,13 @@ impl Drive for Lab {
             .strip_prefix("trashed=false and fullText contains '")
             .and_then(|s| s.strip_suffix('\''))
         {
-            rows.retain(|o| lower(&o.name).contains(&lower(term)));
+            let term = term
+                .strip_prefix('"')
+                .and_then(|t| t.strip_suffix('"'))
+                .unwrap_or(term)
+                .replace("\\'", "'")
+                .replace("\\\\", "\\");
+            rows.retain(|o| lower(&o.name).contains(&lower(&term)));
         } else if !q.is_empty() && !q.starts_with("trashed=") {
             rows.retain(|o| lower(&o.name).contains(&lower(q)))
         }
@@ -319,6 +357,68 @@ impl Drive for Lab {
             next: String::new(),
             cursor: end,
         })
+    }
+    fn shortcut_id(&self, alias: &str) -> Result<String> {
+        self.generate(alias)
+    }
+    fn shortcut_info(&self, alias: &str, remote: &str, _: &str) -> Result<Option<LinkInfo>> {
+        let mut file = self.stat(alias, remote)?;
+        if file.is_none() && remote == "root" {
+            file = Some(Remote {
+                id: remote.into(),
+                mime_type: FOLDER.into(),
+                owned_by_me: true,
+                is_app_authorized: true,
+                capabilities: Caps {
+                    can_edit: true,
+                    can_add_children: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        Ok(file.map(|file| LinkInfo {
+            target: file.property("lab_target").into(),
+            target_key: String::new(),
+            shared: file.property("lab_shared") == "1",
+            file,
+        }))
+    }
+    fn permission_digest(&self, alias: &str, remote: &str) -> Result<String> {
+        Ok(stable(&format!("{alias}:{remote}")))
+    }
+    fn create_shortcut(&self, dest: &Target, original: &str) -> Result<()> {
+        ensure!(
+            self.stat(&dest.alias, &dest.id)?.is_none(),
+            "conflict: shortcut already exists"
+        );
+        self.store(
+            &dest.alias,
+            Remote {
+                id: dest.id.clone(),
+                name: dest.name.clone(),
+                parents: vec![dest.parent.clone()],
+                mime_type: SHORTCUT.into(),
+                owned_by_me: true,
+                is_app_authorized: true,
+                app_properties: [("lab_target".into(), original.into())].into(),
+                web_view_link: format!("https://drive.google.com/open?id={}", dest.id),
+                capabilities: Caps {
+                    can_trash: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        )?;
+        if self.db.lock().execute(
+            "DELETE FROM faults WHERE a=? AND msg='after-commit'",
+            [&dest.alias],
+        )? > 0
+        {
+            bail!("remote: simulated lost shortcut acknowledgement")
+        }
+        Ok(())
     }
     fn stat(&self, a: &str, id: &str) -> Result<Option<Remote>> {
         self.check(a)?;
@@ -416,7 +516,7 @@ impl Drive for Lab {
             "SELECT meta FROM events WHERE a=? AND id=? ORDER BY seq DESC",
             params![a, id],
         )?;
-        Ok(serde_json::json!(rows.into_iter().map(|r|serde_json::json!({"id":r.version,"size":r.size,"modifiedTime":r.modified_time})).collect::<Vec<_>>()))
+        Ok(serde_json::json!(rows.into_iter().map(|r|serde_json::json!({"id":r.version,"size":r.size,"modifiedTime":r.modified_time,"keepForever":true,"sha256Checksum":r.sha256_checksum})).collect::<Vec<_>>()))
     }
     fn revision(&self, a: &str, id: &str, rev: &str, out: &mut File) -> Result<()> {
         let mut f = File::open(self.base.join(stable(&format!("{a}:{id}:{rev}"))))?;

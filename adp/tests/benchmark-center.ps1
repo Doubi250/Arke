@@ -6,6 +6,8 @@ param(
     [Parameter(Mandatory)][string]$OutputFolder,
     [string]$DesktopBin=$Bin,
     [switch]$TransferIO,
+    [switch]$ConcurrentScan,
+    [string]$PeerClient,
     [ValidatePattern('^[P-Z]$')][string]$Drive='W'
 )
 $ErrorActionPreference='Stop'
@@ -104,6 +106,12 @@ try {
     [pscustomobject]@{pid=$runtime.pid;process=$daemon.StartTime.ToUniversalTime().ToString('o')
        accounts=$s.accounts.Count;capabilities=$s.capabilities;pool=$s.pool;drive=$s.volume} |
        ConvertTo-Json |Set-Content -LiteralPath "$out\runtime-check.json" -Encoding utf8NoBOM
+    if ($PeerClient) {
+        $peer=& $PeerClient --json call pool.status '{}' | ConvertFrom-Json
+        if (!$peer.demo -or $peer.pool -cne $s.pool -or $peer.volume -ne $volume -or
+            $peer.accounts.Count -ne 2 -or $peer.capabilities.directory_usage_v1 -ne $s.capabilities.directory_usage_v1) {throw 'Earlier CLI could not identify the daemon'}
+        Write-Host 'PASS alternate CLI reads live pool with two accounts'
+    }
     $folder=Join-Path $volume 'bench'
     $null=[IO.Directory]::CreateDirectory($folder)
     $null=Invoke-LabCall call file.sync (@{path=$folder}|ConvertTo-Json -Compress)
@@ -118,7 +126,12 @@ try {
             [IO.File]::WriteAllText((Join-Path $folder ('part-{0:d5}.txt' -f $i)),"sample $i")
         }
         Write-Host "Measuring desktop with $count pending tasks"
-        Measure-CloudWindow $count
+        if($ConcurrentScan) {
+            . "$PSScriptRoot/scan-load.ps1"
+            $during=New-Item -ItemType Directory -Path "$out/load-$count"
+            $load=Start-ReportLoad $adp $during.FullName $s.pool
+            try{Measure-CloudWindow $count}finally{Stop-ReportLoad $load $during.FullName}
+        } else {Measure-CloudWindow $count}
     }
     $limits=@{overview=300;settings=100;filter=200;feedback=1000}
     if($TransferIO){$limits.filter=50; $limits.upload=150; $limits.download=150}

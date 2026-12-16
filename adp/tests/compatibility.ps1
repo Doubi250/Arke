@@ -3,6 +3,9 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Bin,[Parameter(Mandatory)][string]$LegacyBin,
       [Parameter(Mandatory)][string]$OutputFolder,[ValidatePattern('^[P-Z]$')][string]$Drive='W',
+      # A previous release which already supports application bindings can
+      # differ in a later capability. Pass exact expected values for both daemons.
+      [string]$CapabilityMatrix='{"old":{"bindings_v1":0},"new":{"bindings_v1":1}}',
       [ValidateSet('old-old','new-old','old-new','new-new')][string[]]$Pairs=@('old-old','new-old','old-new','new-new'))
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
@@ -10,6 +13,10 @@ $volume=$Drive+':\'
 if ($env:ADP_HOME -or (Test-Path -LiteralPath $volume)) {throw 'Use an available lab letter'}
 $out=(New-Item -Path $OutputFolder -ItemType Directory).FullName
 $packages=@{new=(Resolve-Path -LiteralPath $Bin).Path;old=(Resolve-Path -LiteralPath $LegacyBin).Path}
+$expect=$CapabilityMatrix | ConvertFrom-Json -AsHashtable
+foreach ($side in 'old','new') {
+    if ($expect[$side] -isnot [Collections.IDictionary] -or !$expect[$side].Count) {throw "Expected capabilities required for $side"}
+}
 $results=@()
 foreach ($key in $Pairs) {
     $desktop,$server=$key.Split('-')
@@ -29,9 +36,15 @@ foreach ($key in $Pairs) {
         if (!(Select-String -LiteralPath "$run/mount.log" -SimpleMatch 'PASS Arke provider discovery')) {throw 'No desktop probes'}
         $opts=@()
         if ($key -eq 'new-new') {$opts=@('-TransferIO')}
-        & pwsh -NoProfile -File "$PSScriptRoot/benchmark-center.ps1" -Bin $mix -Drive $Drive -OutputFolder "$run/center" @opts *> "$run/center.log"
+        $peer=if ($server -eq 'new') {$packages.old} else {$packages.new}
+        & pwsh -NoProfile -File "$PSScriptRoot/benchmark-center.ps1" -Bin $mix -Drive $Drive -OutputFolder "$run/center" -PeerClient "$peer/adp.exe" @opts *> "$run/center.log"
+        if (!(Select-String -LiteralPath "$run/center.log" -SimpleMatch 'PASS alternate CLI')) {throw 'Missing CLI compatibility evidence'}
         $runtime=Get-Content -LiteralPath "$run/center/runtime-check.json" -Raw|ConvertFrom-Json
-        if ($runtime.accounts -ne 2 -or (($runtime.capabilities.bindings_v1 -eq 1) -ne ($server -eq 'new'))) {throw 'Wrong capabilities'}
+        if ($runtime.accounts -ne 2 -or $runtime.drive -cne $volume) {throw 'Wrong runtime'}
+        foreach ($feature in $expect[$server].Keys) {
+            $actual=[int]$runtime.capabilities.$feature
+            if ($actual -ne $expect[$server][$feature]) {throw "$key expected $feature=$($expect[$server][$feature]) got $actual"}
+        }
         $metrics=Get-Content -LiteralPath "$run/center/summary.json" -Raw|ConvertFrom-Json
         if ($metrics.Count -lt 4 -or ($metrics | Where-Object {!$_.pass})){throw 'Window test failed'}
         $results+=[pscustomobject]@{pair=$key;passed=$true;hashes=$hashes;runtime=$runtime;center=$metrics}

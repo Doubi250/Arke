@@ -53,7 +53,10 @@ impl Engine {
     pub fn summary(&self) -> Result<Value> {
         let c = self.db.lock();
         let accounts = db::accounts(&c)?;
-        let rows: Vec<Value> = accounts.iter().map(identity).collect();
+        let rows: Vec<Value> = {
+            let samples = self.quotas.lock();
+            accounts.iter().map(|a| samples.describe(a)).collect()
+        };
         let mut evacuation = json!({});
         let mut progress = c.prepare_cached(
             "SELECT account, sum(completed), count(*) FROM evacuate GROUP BY account",
@@ -74,7 +77,7 @@ impl Engine {
             json!({"volume":format!("{}:\\",self.config().letter),"pool":self.config().pool,"demo":self.config().demo,"online":self.online(),
             "mounted":self.mounted(),"mount_error":self.mount_error(),"service":self.service,"settings": &*self.config(),
             "arke_search":true,"bindings":crate::bindings::summaries(self,&c)?,
-            "capabilities":{"transfer_center":1,"transfer_events":1,"bindings_v1":u8::from(self.validation.is_none()),"directory_mapping_v1":1,"version_sync_v1":1},"transfer_policy":self.traffic.policy(),
+            "capabilities":{"transfer_center":1,"transfer_events":1,"bindings_v1":u8::from(self.validation.is_none()),"directory_mapping_v1":1,"version_sync_v1":1,"revision_save_v1":1,"quota_detail_v1":1,"duplicate_report_v1":1,"local_holders_v1":1,"directory_usage_v1":1,"content_search_v1":1,"shortcut_resolve_v1":1,"shortcut_create_v1":u8::from(crate::shortcuts::CREATION)},"transfer_policy":self.traffic.policy(),
             "validation_root":self.validation.as_ref().map(|t| self.config().windows_path(&t.root)),
             "owner":self.owner,"evacuate":evacuation,"accounts":rows,"files":count,"pending":pending,"conflicts":conflicts,
             "capacity":accounts.iter().map(|a|a.capacity).sum::<u64>(),
@@ -166,6 +169,7 @@ impl Engine {
             next.state == "conflict" && next.generation == n.generation,
             "conflict changed"
         );
+        let mut events = crate::changes::Batch::default();
         let mut retained = None;
         if let Some((mut local, temp)) = backup {
             local.account = db::accounts(&tx)?
@@ -203,7 +207,13 @@ impl Engine {
             db::save(&tx, &next)?;
             db::put_object(&tx, &n.account, &item, "resolved")?;
             next = self
-                .materialize(&tx, &a, &item.id, &mut std::collections::HashSet::new())?
+                .materialize(
+                    &tx,
+                    &a,
+                    &item.id,
+                    &mut std::collections::HashSet::new(),
+                    &mut events,
+                )?
                 .context("failed to resolve the current cloud object")?;
         } else {
             next.deleted = true;
@@ -212,6 +222,7 @@ impl Engine {
         }
         db::record(&tx, id, "resolved", retained.as_deref().unwrap_or(""))?;
         tx.commit()?;
+        events.publish(self);
         drop(c);
         if retained.is_some() {
             fs::rename(
@@ -330,7 +341,13 @@ impl Engine {
             "mount.start" | "mount.stop" | "mount.remount" | "settings.preview"
             | "settings.apply" => self.mount_control(method, args),
             "doctor" => self.doctor(),
-            "metrics.snapshot" => Ok(self.metrics.snapshot()),
+            "metrics.snapshot" => {
+                let mut counters = self.metrics.snapshot();
+                if let Some(stats) = self.drive.download_metrics() {
+                    counters["media"] = stats;
+                }
+                Ok(counters)
+            }
             "metrics.db.start" if self.config().demo => {
                 self.db.trace.start();
                 Ok(ok)
@@ -462,6 +479,7 @@ impl Engine {
                         .collect(),
                 ))
             }
+            "directory.usage" => self.folder_usage(string(args, "path")?, cancel),
             "directory.list" => self.list_values(&self.list(string(args, "path")?)?),
             "file.status" => {
                 if let Some(paths) = args["paths"].as_array() {
@@ -477,7 +495,15 @@ impl Engine {
                             .collect::<Result<_>>()?,
                     ))
                 } else {
-                    self.info(&pick()?)
+                    let n = pick()?;
+                    let mut status = self.info(&n)?;
+                    if args["inspect"] == true && n.dir && !source(&n.path) {
+                        // Include size-only commits. This is an invalidation hint,
+                        // never a cached directory size or a synchronization token.
+                        status["index_activity"] =
+                            json!([self.events.cursor().0, self.db.lock().total_changes()]);
+                    }
+                    Ok(status)
                 }
             }
             "file.pin" => {
@@ -525,9 +551,19 @@ impl Engine {
                 let path = local_file(args, "to")?;
                 let mut temp =
                     tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
-                if method == "file.download" {
+                if method == "file.revision"
+                    || (method == "file.download" && args.get("revision").is_some())
+                {
+                    self.save_revision(
+                        &n,
+                        args,
+                        method == "file.download",
+                        temp.as_file_mut(),
+                        cancel,
+                    )?;
+                } else if method == "file.download" {
                     self.copy_content(&n, temp.as_file_mut())?;
-                } else if method == "file.export" {
+                } else {
                     let mime = match string(args, "format")? {
                         "pdf" => "application/pdf",
                         "docx" => {
@@ -543,23 +579,26 @@ impl Engine {
                     };
                     use std::io::Write;
                     temp.write_all(&self.drive.export(&n.account, &n.remote, mime)?)?;
-                } else {
-                    self.drive.revision(
-                        &n.account,
-                        &n.remote,
-                        string(args, "revision")?,
-                        temp.as_file_mut(),
-                    )?;
                 }
+                ensure!(
+                    !cancel.load(std::sync::atomic::Ordering::Relaxed),
+                    "cancelled"
+                );
                 temp.as_file().sync_all()?;
                 temp.persist_noclobber(&path)?;
                 Ok(json!({"path":path}))
             }
             "file.revisions" => {
                 let n = pick()?;
-                ensure!(self.online() && !n.deleted, "unavailable");
-                self.drive.revisions(&n.account, &n.remote)
+                self.revision_list(&n)
             }
+            "duplicate.start" | "duplicate.page" | "duplicate.cancel" | "duplicate.locate" => {
+                self.report_call(method, args)
+            }
+            "shortcut.resolve" | "shortcut.preview" | "shortcut.create" => {
+                self.shortcut_call(method, args, cancel)
+            }
+            "search.content" => self.search_content(args, cancel),
             "search.query" => Ok(json!(self.search_filtered(
                 string(args, "query")?,
                 args["limit"].as_u64().unwrap_or(200) as usize,
