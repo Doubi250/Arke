@@ -103,6 +103,9 @@ pub(crate) trait Host: Send + Sync {
     /// Whether the installer can run without Windows asking for approval (Arke is installed for
     /// this user, in a folder it can write to).
     fn installs_silently(&self) -> bool;
+    /// Whether the installer failed on `version` before this Arke started, which may be why it
+    /// started (`installer/arke.iss` put the old version back).
+    fn failed_before(&self, version: &str) -> bool;
     /// Whether Windows is shutting down or signing out.
     fn shutting_down(&self) -> bool;
     /// Puts the downloaded `file` in place and starts what `launch` says. Checks, copies and starts
@@ -765,10 +768,16 @@ fn applying(cx: &App) -> bool {
         .is_some_and(|q| q.applying.is_some())
 }
 
-/// Whether putting the update in by itself already failed this run.
+/// Whether putting the update in by itself already failed, this run or before it
+/// ([`Host::failed_before`]).
 fn background_failed(cx: &App) -> bool {
-    cx.try_global::<Quiet>()
-        .is_some_and(|q| q.background_failed)
+    let Some(q) = cx.try_global::<Quiet>() else {
+        return false;
+    };
+    q.background_failed
+        || q.ready
+            .as_ref()
+            .is_some_and(|(release, _)| host(cx).failed_before(&release.version))
 }
 
 /// Whether Arke is in the background with nothing open or running: no window, no file operation.
@@ -942,6 +951,10 @@ impl Host for RealHost {
             let _ = std::fs::remove_file(&probe);
             writable
         })
+    }
+
+    fn failed_before(&self, version: &str) -> bool {
+        update::setup_failed_on(version)
     }
 
     fn shutting_down(&self) -> bool {

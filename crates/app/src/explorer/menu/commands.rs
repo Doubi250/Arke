@@ -100,7 +100,9 @@ impl Explorer {
             }
             C::Open => self.open_targets(&targets, cx),
             C::OpenInNewTab => {
-                if let Some((path, true)) = targets.first().cloned() {
+                if !Self::open_folders_in_tabs(&targets, cx)
+                    && let Some((path, true)) = targets.first().cloned()
+                {
                     cx.emit(ExplorerEvent::OpenInNewTab {
                         path,
                         activate: true,
@@ -214,7 +216,12 @@ impl Explorer {
             C::MoveToNewFolder => self.move_into_new_folder(cx),
             C::CopyToPeer | C::MoveToPeer => self.transfer_to_peer(command == C::MoveToPeer, cx),
             C::OpenInNewWindow => {
-                if let Some((path, true)) = targets.first().cloned() {
+                // Several folders: as many windows as "Open in new tab" opens tabs.
+                for (path, _) in targets
+                    .into_iter()
+                    .filter(|(_, is_dir)| *is_dir)
+                    .take(crate::explorer::search_select::MAX_LOCATION_TABS)
+                {
                     crate::instance::open_new_window(Some(path));
                 }
             }

@@ -27,6 +27,8 @@ struct FakeHost {
     shutting_down: AtomicBool,
     /// The new copy doesn't start when put in place in the background (security software).
     background_blocked: AtomicBool,
+    /// The version an installer failed on before Arke started.
+    failed_before: Mutex<Option<String>>,
     /// The channels the app asked GitHub about.
     checks: Mutex<Vec<Channel>>,
     downloads: Mutex<Vec<Asked>>,
@@ -58,6 +60,10 @@ impl Host for FakeHost {
 
     fn installs_silently(&self) -> bool {
         !self.needs_approval.load(Ordering::Relaxed)
+    }
+
+    fn failed_before(&self, version: &str) -> bool {
+        self.failed_before.lock().as_deref() == Some(version)
     }
 
     fn shutting_down(&self) -> bool {
@@ -631,6 +637,32 @@ fn a_blocked_background_update_waits_for_the_next_restart(cx: &mut TestAppContex
         cx.update(|cx| UpdateState::get(cx)),
         UpdateState::Ready(..)
     ));
+}
+
+/// An installer that failed on this version before (#1723; Arke was started again since): it isn't
+/// put in by itself again, over and over, and still waits for the next restart.
+#[gpui::test]
+fn an_update_that_failed_to_install_isnt_tried_again_by_itself(cx: &mut TestAppContext) {
+    update_quiet::mark_resident(true, false);
+    let host = fake_host_app(cx);
+    *host.failed_before.lock() = Some("99.0.0".to_owned());
+    let file = ready_in_background(cx, &host);
+    cx.executor().advance_clock(Duration::from_secs(
+        u64::from(update_quiet::IDLE_MINUTES + 3) * 60,
+    ));
+    cx.run_until_parked();
+    assert!(host.applied().is_empty(), "{:?}", host.applied());
+    assert!(host.discarded.lock().is_empty(), "the download is kept");
+    assert!(matches!(
+        cx.update(|cx| UpdateState::get(cx)),
+        UpdateState::Ready(_, ref f) if *f == file
+    ));
+
+    // A later version goes in.
+    *host.failed_before.lock() = Some("98.0.0".to_owned());
+    assert!(cx.update(update_quiet::apply_when_idle));
+    cx.run_until_parked();
+    assert_eq!(host.applied(), [(file, Launch::Background)]);
 }
 
 /// Closing the last window puts the update in a minute later, not at once; a window opened and

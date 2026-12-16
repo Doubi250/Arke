@@ -57,7 +57,7 @@ Opening and navigating:
 | Keys | Action |
 | --- | --- |
 | Enter | Open the item (a folder opens in the same tab) |
-| Ctrl+Enter | Open the folder in a new tab |
+| Ctrl+Enter | Open the folder in a new tab (several selected: each in its own, up to 8) |
 | Shift+Enter | Open file location (from search results, go to the folder that holds the item) |
 | Alt+Enter | Properties |
 | Backspace or Alt+Up | Go up to the parent folder |

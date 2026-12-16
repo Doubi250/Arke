@@ -35,6 +35,7 @@ used. Feedback in [issues](https://github.com/Koimsurai/Arke/issues) is welcome.
 - Tabs you can pin, name or save as workspaces, in the sidebar, on top or in the title bar.
   Middle-click or Ctrl+click a folder in the sidebar, on Home or in the address bar to open it in a
   new tab (Ctrl+double-click in the file list); Ctrl+middle-click opens it and switches to it.
+  The menu of several selected folders opens each in a tab or a window of its own, up to 8.
 - Split a tab into two panes with one shared preview, synchronized browsing and folder compare. Each
   pane has its own row with Up, its path and its view buttons, so each side keeps its own filter.
 - Drag a tab out to give it a window of its own, or drop files on a tab to copy or move them into
@@ -165,7 +166,8 @@ used. Feedback in [issues](https://github.com/Koimsurai/Arke/issues) is welcome.
   selection, search the whole computer and open folders through one JSON interface
   ([integration](integration.md)).
 - Updates download quietly in the background and install the next time Arke restarts, never while
-  files are being copied and never over a metered connection.
+  files are being copied and never over a metered connection. One that can't be installed leaves the
+  version you have in place.
 - Quiet when idle: nothing on screen changing means nothing redrawn, minimized included. Folder sizes,
   indexing and the search service run at low priority in Windows' efficiency mode, and with only the
   tray icon left Arke frees its caches.

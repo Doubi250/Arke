@@ -1413,6 +1413,10 @@ const SHARED_STATE: &[(&str, &str)] = &[
         "an installer is running; read on a click, never drawn",
     ),
     (
+        "update.rs FAILED_SETUPS",
+        "installers that failed before this start; read before an update goes in, never drawn",
+    ),
+    (
         "update_quiet.rs HEAD_START",
         "started at sign-in; read at startup, never drawn",
     ),

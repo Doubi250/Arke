@@ -660,15 +660,7 @@ impl Explorer {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let folders: Vec<(PathBuf, Vec<Arc<str>>)> = self
-            .menu_targets()
-            .into_iter()
-            .filter(|(_, is_dir)| *is_dir)
-            .map(|(path, _)| (path, Vec::new()))
-            .take(super::search_select::MAX_LOCATION_TABS)
-            .collect();
-        if folders.len() > 1 {
-            cx.emit(ExplorerEvent::OpenLocations { folders });
+        if Self::open_folders_in_tabs(&self.menu_targets(), cx) {
             return;
         }
         if let Some(ix) = self.current_cursor()
@@ -679,6 +671,25 @@ impl Explorer {
                 activate: true,
             });
         }
+    }
+
+    /// Opens the folders among `targets`, each in a tab of its own with the first in front. Does
+    /// nothing and says false when there aren't several.
+    pub(super) fn open_folders_in_tabs(
+        targets: &[(PathBuf, bool)],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let folders: Vec<(PathBuf, Vec<Arc<str>>)> = targets
+            .iter()
+            .filter(|(_, is_dir)| *is_dir)
+            .map(|(path, _)| (path.clone(), Vec::new()))
+            .take(super::search_select::MAX_LOCATION_TABS)
+            .collect();
+        let several = folders.len() > 1;
+        if several {
+            cx.emit(ExplorerEvent::OpenLocations { folders });
+        }
+        several
     }
 
     /// "Open in split pane": the folder under the cursor opens beside this one.
