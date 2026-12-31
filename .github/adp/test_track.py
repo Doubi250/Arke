@@ -13,12 +13,13 @@ def release(source, *, draft=False, rc=None):
                 prerelease="-rc." in source if rc is None else rc)
 
 
-def packaged(source, revision=0):
+def packaged(source, revision=0, *, legacy=False):
     prefix = "adp-ci-" if not revision else "adp-"
     row = release(f"{prefix}{source}-{revision}")
+    name = "arke-drive-pool" if legacy else "drive-pool"
     row["assets"] = [dict(name=n, state="uploaded") for n in (
         "commit.txt", "RELEASE.md", "SHA256SUMS",
-        f"arke-drive-pool-{source[1:]}-adp.{revision}-windows-x64.zip")]
+        f"{name}-{source[1:]}-adp.{revision}-windows-x64.zip")]
     return row
 
 
@@ -35,6 +36,17 @@ class Discovery(unittest.TestCase):
         self.assertEqual(list(track.package_versions([
             packaged("v0.12.3", 3), packaged("v0.13.0-rc.2"), missing])),
             ["v0.12.3", "v0.13.0-rc.2"])
+
+    def test_renamed_archives_do_not_trigger_duplicate_releases(self):
+        old = packaged("v0.13.2", legacy=True)
+        new = packaged("v0.15.2")
+        wrong = packaged("v0.15.3")
+        wrong["assets"][-1] = old["assets"][-1]
+        incomplete = packaged("v0.15.2-rc.1", legacy=True)
+        incomplete["assets"][1]["state"] = "starter"
+        published = set(track.package_versions([old, new, wrong, incomplete]))
+        self.assertEqual(published, {"v0.13.2", "v0.15.2"})
+        self.assertIsNone(track.next_release(["v0.15.2", "v0.13.2"], published))
 
     def test_no_duplicate_and_no_rollback(self):
         recent = ["v0.13.0-rc.3", "v0.12.4"]

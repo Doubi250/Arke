@@ -38,9 +38,10 @@ def package_versions(rows):
             channel, source, revision = match.groups()
             if bool(channel) == (revision == "0"):
                 names = {a["name"] for a in row["assets"] if a["state"] == "uploaded"}
-                expected = {"commit.txt", "RELEASE.md", "SHA256SUMS",
-                            f"arke-drive-pool-{source[1:]}-adp.{revision}-windows-x64.zip"}
-                if expected <= names:
+                archive = f"drive-pool-{source[1:]}-adp.{revision}-windows-x64.zip"
+                # Published tags keep their original asset names.
+                if {"commit.txt", "RELEASE.md", "SHA256SUMS"} <= names and (
+                        archive in names or "arke-" + archive in names):
                     yield source
 
 
