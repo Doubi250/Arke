@@ -365,7 +365,15 @@ fn body(
             .children(settings)
     };
     if !source {
-        let none = Status::plain(Icon::Info, theme::text_muted(), t!("update.no_source"));
+        let none =
+            Status::plain(Icon::Info, theme::text_muted(), t!("update.no_source")).action(button(
+                "update-releases",
+                "GitHub Releases".into(),
+                false,
+                |_, _, cx| {
+                    open_url(&format!("{}/releases", crate::build_info::SOURCE_URL), cx);
+                },
+            ));
         return out(none).into_any_element();
     }
     let channel = s.update_channel();

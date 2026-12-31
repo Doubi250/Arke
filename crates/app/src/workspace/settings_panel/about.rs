@@ -171,7 +171,7 @@ fn about_header() -> AnyElement {
                     div()
                         .text_size(theme::fs_20())
                         .font_weight(theme::FW_STRONG)
-                        .child(readable("Arke")),
+                        .child(readable(crate::build_info::PRODUCT_NAME)),
                 )
                 .child(
                     div()
@@ -222,6 +222,7 @@ fn about_legal() -> AnyElement {
         .gap_x(theme::s_12())
         .text_size(theme::fs_12())
         .text_color(theme::text_muted())
+        .child(div().w_full().child(readable(crate::build_info::ORIGIN)))
         .child(
             div()
                 .debug_selector(|| "about-copyright".to_owned())
@@ -238,7 +239,12 @@ fn about_legal() -> AnyElement {
             crate::components::Link::new("about-source", t!("settings.source_code").into_owned())
                 .key_stop()
                 .on_click(|_, _, cx| {
-                    super::super::update_page::open_url(crate::build_info::SOURCE_URL, cx);
+                    let url = format!(
+                        "{}/tree/{}",
+                        crate::build_info::SOURCE_URL,
+                        crate::build_info::SOURCE_BRANCH
+                    );
+                    super::super::update_page::open_url(&url, cx);
                 }),
         )
         .child(

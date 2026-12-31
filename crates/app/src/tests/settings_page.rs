@@ -858,10 +858,9 @@ fn the_settings_file_is_shown_in_arke(cx: &mut TestAppContext) {
     );
 }
 
-/// Settings › About › Report a problem: Copy next to the e-mail address puts the address on the
-/// clipboard, off the UI thread.
+/// The fork offers local report actions without directing users to upstream support.
 #[gpui::test]
-fn the_report_card_copies_the_support_address(cx: &mut TestAppContext) {
+fn the_report_card_keeps_feedback_local(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
     let shell = Arc::new(FakeShell::default());
@@ -875,15 +874,14 @@ fn the_report_card_copies_the_support_address(cx: &mut TestAppContext) {
     // comes in.
     cx.update(|_, cx| Workspace::set_report_text_for_test("report".to_owned(), cx));
     expand_card(cx, &t!("report.title"));
-    let copy = cx
-        .debug_bounds("report-email-copy")
-        .expect("the address has a Copy button");
+    for id in ["report-email-copy", "report-github", "report-idea"] {
+        assert!(cx.debug_bounds(id).is_none(), "{id} should be hidden");
+    }
+    assert!(cx.debug_bounds("report-save").is_some());
+    let copy = cx.debug_bounds("report-copy").expect("Copy report");
     cx.simulate_click(copy.center(), gpui::Modifiers::none());
     wait_shell_in(cx, "the copy", || shell.clipboard_text.lock().is_some());
-    assert_eq!(
-        shell.clipboard_text.lock().as_deref(),
-        Some("service@koimsurai.com")
-    );
+    assert_eq!(shell.clipboard_text.lock().as_deref(), Some("report"));
 }
 
 /// Settings › About › Report a problem: "Copy report" of a long one puts no more on the clipboard

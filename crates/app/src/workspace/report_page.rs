@@ -42,9 +42,6 @@ const LOG_BYTES: usize = 128 * 1024;
 /// 65,536; the rest is for the form's other fields and what the reporter writes.
 const MAX_PASTE: usize = 55_000;
 
-/// Where a report can also be sent, for people without a GitHub account.
-const SUPPORT_EMAIL: &str = "service@koimsurai.com";
-
 /// Result of the last action, shown in the card: a message or the error text.
 #[derive(Clone, Default)]
 pub(crate) struct ReportNote(pub(super) Option<Result<String, String>>);
@@ -190,7 +187,8 @@ fn environment() -> String {
         "Windows"
     };
     format!(
-        "- Arke: {}\n- {label}: {}\n- Installed from: {}\n- Locale: {}\n",
+        "- {}: {}\n- {label}: {}\n- Installed from: {}\n- Locale: {}\n",
+        build_info::PRODUCT_NAME,
         build_info::describe(),
         system_version(),
         installed_from(crate::update::package_manager()),
@@ -199,9 +197,9 @@ fn environment() -> String {
 }
 
 /// Where this copy came from, so a report about a package made elsewhere can be told apart: the
-/// package manager that owns it, or Arke's own download, which updates itself.
+/// package manager that owns it, or the fork's download.
 fn installed_from(manager: Option<crate::update::PackageManager>) -> &'static str {
-    manager.map_or("Arke's download (updates itself)", |manager| manager.name())
+    manager.map_or(build_info::SOURCE_URL, |manager| manager.name())
 }
 
 /// The system's version for the report and the issue form's version field: Windows' build, or on
@@ -236,8 +234,11 @@ fn settings_summary(s: &Settings) -> String {
 /// Win+E now (read only). `with_registry` is false on the UI thread (the issue URL).
 fn shell_integration(s: &Settings, with_registry: bool) -> String {
     let mut out = format!(
-        "- open folders in Arke {}, Win+E too {}, single window {}\n",
-        s.open_folders_in_arke, s.win_e_opens_arke, s.single_window
+        "- open folders in {} {}, Win+E too {}, single window {}\n",
+        build_info::PRODUCT_NAME,
+        s.open_folders_in_arke,
+        s.win_e_opens_arke,
+        s.single_window
     );
     if with_registry {
         for line in crate::platform::takeover::describe_registration() {
@@ -612,8 +613,8 @@ pub(super) enum ReportAction {
     Copy(Option<&'static str>),
     /// Open the idea form in the repository (no report).
     Suggest(&'static str),
-    /// Copy the support address.
-    CopyEmail,
+    /// Copy the support address for a build that provides one.
+    CopyEmail(&'static str),
     /// Save the report to Downloads.
     Save,
 }
@@ -624,7 +625,7 @@ impl Workspace {
         match action {
             ReportAction::Copy(repo) => self.copy_report(repo, cx),
             ReportAction::Suggest(repo) => open_url(&idea_url(repo), cx),
-            ReportAction::CopyEmail => self.copy_support_email(cx),
+            ReportAction::CopyEmail(address) => self.copy_support_email(address, cx),
             ReportAction::Save => self.save_report(cx),
         }
     }
@@ -641,7 +642,13 @@ impl Workspace {
             let text = to_paste(&text, MAX_PASTE);
             let result = shell
                 .set_clipboard_text(&text)
-                .map(|()| t!("report.copied").into_owned())
+                .map(|()| {
+                    if repo.is_some() {
+                        t!("report.copied").into_owned()
+                    } else {
+                        t!("adp.copied").into_owned()
+                    }
+                })
                 .map_err(ReportError::from);
             let url = repo.map(|repo| issue_url(repo, &text));
             (result, url)
@@ -660,12 +667,12 @@ impl Workspace {
         .detach();
     }
 
-    /// Copies [`SUPPORT_EMAIL`] to the clipboard.
-    fn copy_support_email(&mut self, cx: &mut Context<Self>) {
+    /// Copies the configured support address to the clipboard.
+    fn copy_support_email(&mut self, address: &'static str, cx: &mut Context<Self>) {
         let shell = Arc::clone(&self.active_view().read(cx).services.shell);
         let copied = crate::ask::on_thread("report-email", move || {
             shell
-                .set_clipboard_text(SUPPORT_EMAIL)
+                .set_clipboard_text(address)
                 .map(|()| t!("report.email_copied").into_owned())
                 .map_err(ReportError::from)
         });
@@ -749,10 +756,10 @@ pub(super) fn report_card(
     scrollbar: &crate::scrollbar::ScrollbarDrag,
     cx: &mut Context<SettingsPanel>,
 ) -> gpui::AnyElement {
-    let repo = build_info::RELEASES_REPO;
+    let repo = build_info::ISSUES_REPO;
     let note = cx.try_global::<ReportNote>().cloned().unwrap_or_default().0;
     let mut actions = div().flex().flex_wrap().gap(theme::s_8());
-    if !repo.is_empty() {
+    if let Some(repo) = repo {
         actions = actions.child(button(
             "report-github",
             t!("report.github"),
@@ -773,7 +780,7 @@ pub(super) fn report_card(
     actions = actions.child(button(
         "report-copy",
         t!("report.copy"),
-        repo.is_empty(),
+        repo.is_none(),
         cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
             cx.emit(SettingsEvent::Report(ReportAction::Copy(None)));
         }),
@@ -800,27 +807,6 @@ pub(super) fn report_card(
             }),
         ));
     }
-    let email = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(theme::s_8())
-        .child(
-            div()
-                .text_size(theme::fs_12())
-                .text_color(theme::text_subtle())
-                .child(readable(
-                    t!("report.email", address = SUPPORT_EMAIL).into_owned(),
-                )),
-        )
-        .child(button(
-            "report-email-copy",
-            t!("menu.copy"),
-            false,
-            cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
-                cx.emit(SettingsEvent::Report(ReportAction::CopyEmail));
-            }),
-        ));
     let d = draft(cx);
     // Prepared when the card is first opened; Refresh picks up newer log lines.
     if open && d.text.is_none() && !d.loading {
@@ -881,7 +867,7 @@ pub(super) fn report_card(
                 .text_color(theme::text_subtle())
                 .child(readable(what.into_owned())),
         )
-        .children((!repo.is_empty()).then(|| {
+        .children(repo.map(|_| {
             div()
                 .text_size(theme::fs_12())
                 .text_color(theme::text_subtle())
@@ -910,7 +896,27 @@ pub(super) fn report_card(
             Rc::clone(scrollbar),
         ))
         .child(actions)
-        .child(email)
+        .children(build_info::SUPPORT_EMAIL.map(|address| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(theme::s_8())
+                .child(
+                    div()
+                        .text_size(theme::fs_12())
+                        .text_color(theme::text_subtle())
+                        .child(readable(t!("report.email", address = address).into_owned())),
+                )
+                .child(button(
+                    "report-email-copy",
+                    t!("menu.copy"),
+                    false,
+                    cx.listener(move |_, _: &gpui::ClickEvent, _, cx| {
+                        cx.emit(SettingsEvent::Report(ReportAction::CopyEmail(address)));
+                    }),
+                ))
+        }))
         .children(note.map(|note| {
             // As the backup's result: a failure interrupts the screen reader.
             let (icon, color, text, role) = match note {
@@ -982,7 +988,7 @@ mod tests {
     fn a_report_names_where_arke_was_installed_from() {
         assert_eq!(installed_from(Some(PackageManager::Aur)), "AUR");
         assert_eq!(installed_from(Some(PackageManager::Apt)), "APT");
-        assert_eq!(installed_from(None), "Arke's download (updates itself)");
+        assert_eq!(installed_from(None), crate::build_info::SOURCE_URL);
     }
 
     #[test]

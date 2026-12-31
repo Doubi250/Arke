@@ -169,8 +169,7 @@ mod tests {
 
     use super::*;
 
-    /// Every text of `locales/*.yml` comes out as written there, in every language; on Linux a
-    /// text that has a Linux wording comes out as that.
+    /// Only the product name changes in the packed translations. Keep paths as written.
     #[test]
     fn every_text_comes_out_as_written() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/locales");
@@ -185,6 +184,7 @@ mod tests {
             "the locale files and the language list differ"
         );
         assert_eq!(Packed.available_locales().len(), written.len());
+        let folder = format!(r"\Programs\{}", crate::build_info::PRODUCT_NAME);
         for (locale, texts) in written {
             assert!(texts.len() > 1000, "{locale} has {} texts", texts.len());
             let mut linux_wordings = 0;
@@ -196,6 +196,9 @@ mod tests {
                 } else {
                     text
                 };
+                let expected = expected
+                    .replace("Arke", crate::build_info::PRODUCT_NAME)
+                    .replace(&folder, r"\Programs\Arke");
                 assert_eq!(
                     Packed.translate(&locale, key).as_deref(),
                     Some(expected.as_str()),

@@ -4,14 +4,21 @@
 
 //! Version, channel and update source of this build (baked in by `build.rs` from env vars).
 
+/// The name shared by the UI and Windows version resources.
+pub(crate) const PRODUCT_NAME: &str = env!("ADP_PRODUCT_NAME");
+pub(crate) const ORIGIN: &str = "Modified version of Arke · 2026-12-31";
 /// Full version: `0.2.0`, `0.2.0-rc.1`, `0.2.0-nightly.20261110`
 pub(crate) const VERSION: &str = env!("ARKE_VERSION");
 /// Short commit hash (empty when built outside git)
 pub(crate) const COMMIT: &str = env!("ARKE_COMMIT");
 /// GitHub repo with releases (`owner/name`); empty disables update checks
 pub(crate) const RELEASES_REPO: &str = env!("ARKE_RELEASES_REPO");
-/// Where Arke's source code is published (Settings › About › Source code).
-pub(crate) const SOURCE_URL: &str = "https://github.com/Koimsurai/Arke";
+/// The fork's repository and the branch used for its Windows builds.
+pub(crate) const SOURCE_URL: &str = "https://github.com/Doubi250/Arke";
+pub(crate) const SOURCE_BRANCH: &str = "adp/stable";
+/// The fork has no public issue tracker or support mailbox. Copy and Save remain available.
+pub(crate) const ISSUES_REPO: Option<&str> = None;
+pub(crate) const SUPPORT_EMAIL: Option<&str> = None;
 /// Whose Arke is, in Settings › About; the same words in every language (NOTICE, section 7(b)).
 pub(crate) const COPYRIGHT: &str = "Copyright (C) 2026 Koimsurai";
 /// Arke's own notice and license, first in Settings › About › Licenses.

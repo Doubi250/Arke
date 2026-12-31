@@ -177,10 +177,12 @@ pub(crate) fn mounted() -> bool {
 }
 
 fn connection() -> io::Result<Connection> {
-    ACTIVE
-        .read()
-        .clone()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Arke Drive Pool is offline"))
+    ACTIVE.read().clone().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotConnected,
+            format!("{} is offline", crate::build_info::PRODUCT_NAME),
+        )
+    })
 }
 
 /// The user process owns every local picker, file destination and Git subprocess.

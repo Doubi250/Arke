@@ -618,6 +618,7 @@ impl Workspace {
     /// The window's title: the active tab's folder or page, as the taskbar and tools that read
     /// window titles (Listary, AutoHotkey) see it.
     pub(crate) fn window_title(&self, cx: &App) -> String {
+        let product = crate::build_info::PRODUCT_NAME;
         let view = self.active_view();
         let page = self
             .page_title(view.entity_id())
@@ -631,13 +632,13 @@ impl Workspace {
             })
             .map(|(title, _)| title);
         if let Some(page) = page {
-            return format!("{page} - Arke");
+            return format!("{page} - {product}");
         }
         let explorer = view.read(cx);
         if explorer.display_path().is_some() || explorer.shows_shelf() {
-            format!("{} - Arke", explorer.tab_title())
+            format!("{} - {product}", explorer.tab_title())
         } else {
-            "Arke".into()
+            product.into()
         }
     }
 

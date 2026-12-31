@@ -22,6 +22,8 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+const PRODUCT_NAME: &str = "Drive Pool";
+
 fn env_or(name: &str, default: impl FnOnce() -> String) -> String {
     println!("cargo:rerun-if-env-changed={name}");
     std::env::var(name)
@@ -127,7 +129,14 @@ fn pack_interface_texts(manifest: &Path) {
         let mut texts = keys
             .iter()
             .map(|key| texts.get(*key).map_or("\u{1}", String::as_str));
-        pack(&name, &joined(&mut texts));
+        // Keep upstream translations intact. Only brand the UI strings, before
+        // interpolation, preserving the literal Windows installation path.
+        let branded = joined(&mut texts)
+            .split(r"\Arke")
+            .map(|part| part.replace("Arke", PRODUCT_NAME))
+            .collect::<Vec<_>>()
+            .join(r"\Arke");
+        pack(&name, &branded);
         let _ = writeln!(
             code,
             "    ({language:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}\")) as &[u8]),"
@@ -335,6 +344,7 @@ fn main() {
     let channel = env_or("ARKE_CHANNEL", || "dev".into());
     let commit = env_or("ARKE_COMMIT", git_commit);
     let repo = env_or("ARKE_RELEASES_REPO", String::new);
+    println!("cargo:rustc-env=ADP_PRODUCT_NAME={PRODUCT_NAME}");
     println!("cargo:rustc-env=ARKE_VERSION={version}");
     println!("cargo:rustc-env=ARKE_CHANNEL={channel}");
     println!("cargo:rustc-env=ARKE_COMMIT={commit}");
@@ -367,7 +377,7 @@ fn main() {
     delay_load();
 
     println!("cargo:rerun-if-changed=arke.rc");
-    println!("cargo:rerun-if-changed=assets/brand/arke.ico");
+    println!("cargo:rerun-if-changed=assets/brand/drive-pool.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -386,10 +396,11 @@ fn main() {
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let icon = manifest.join("assets/brand/arke.ico");
+    let icon = manifest.join("assets/brand/drive-pool.ico");
     let template = std::fs::read_to_string(manifest.join("arke.rc"))
         .unwrap_or_else(|err| panic!("cannot read arke.rc: {err}"));
     let rc = template
+        .replace("@PRODUCT_NAME@", PRODUCT_NAME)
         .replace("@ICON@", &icon.display().to_string().replace('\\', "/"))
         .replace("@FILEVERSION@", &file_version)
         .replace("@VERSION@", &version);

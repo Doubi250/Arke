@@ -813,7 +813,8 @@ impl Explorer {
                 }
                 let found = result.unwrap_or_else(|e| {
                     let _ = this.events_tx.send(super::AppEvent::Notice(Err(format!(
-                        "Arke Drive Pool · {e}"
+                        "{} · {e}",
+                        crate::build_info::PRODUCT_NAME
                     ))));
                     Found::default()
                 });
