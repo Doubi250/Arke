@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The cloud page inside an Arke workspace. File operations keep their original
 //! broker and object-level permission checks.
 mod content;

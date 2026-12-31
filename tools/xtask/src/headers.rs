@@ -18,6 +18,30 @@ const HEADER: &str = "\
 // Additional terms under section 7 of the license: see NOTICE.
 ";
 
+/// The fork's own modules have a different author. Check both notices strictly.
+fn header(name: &str) -> &'static str {
+    const DRIVE_HEADER: &str = "// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+";
+    if name.starts_with("crates/adp-client/")
+        || [
+            "crates/app/src/adp",
+            "crates/app/src/workspace/cloud_page",
+            "crates/app/src/workspace/settings_panel/cloud",
+        ]
+        .iter()
+        .any(|module| {
+            name.strip_prefix(module)
+                .is_some_and(|suffix| suffix == ".rs" || suffix.starts_with('/'))
+        })
+    {
+        DRIVE_HEADER
+    } else {
+        HEADER
+    }
+}
+
 /// Files adapted from someone else's, which keep the notice they came with.
 const ADAPTED: &[&str] = &["crates/ui/src/text_input.rs"];
 
@@ -29,7 +53,7 @@ pub(crate) fn cmd_headers() -> Result<()> {
         let text = read(&path)?;
         // As the file ends its lines.
         let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        let header = HEADER.replace('\n', eol);
+        let header = header(&file).replace('\n', eol);
         std::fs::write(&path, format!("{header}{eol}{text}"))
             .with_context(|| format!("writing {}", path.display()))?;
         println!("{file}");
@@ -51,7 +75,9 @@ fn without_header(root: &Path) -> Result<Vec<String>> {
             .to_string_lossy()
             .replace('\\', "/");
         if !ADAPTED.contains(&name.as_str())
-            && !read(&path)?.replace("\r\n", "\n").starts_with(HEADER)
+            && !read(&path)?
+                .replace("\r\n", "\n")
+                .starts_with(header(&name))
         {
             missing.push(name);
         }

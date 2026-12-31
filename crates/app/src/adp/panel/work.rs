@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Keep blocking Windows calls off the GPUI thread. Replacing the task
 //! cancels the IPC request and discards any reply from the previous selection.
 use super::*;

@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Arke Drive Pool. Discovery, metadata and file operations run off the UI thread.
 //! ADP is optional. An inactive session never changes how another drive is handled.
 use std::collections::{HashMap, VecDeque};

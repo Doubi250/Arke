@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Owner-only local folders. Inputs and file pickers live here. App-data
 //! transactions and encryption stay in the companion, never on a GPUI frame.
 use super::*;

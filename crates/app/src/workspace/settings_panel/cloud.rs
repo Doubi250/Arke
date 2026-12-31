@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The native settings page for Google Drive. Only user actions cross the
 //! process boundary. Rendering and account labels use the last local snapshot.
 use std::borrow::Cow;

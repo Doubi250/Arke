@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Versioned, user-local ADP transport shared by Arke and its CLI.
 //! No Drive credentials, cloud client, WinFsp bindings or SQLite in the GUI.
 use serde_json::{Value, json};
