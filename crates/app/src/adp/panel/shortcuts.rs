@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Drive shortcuts are read-only .url entries. Creating one always goes
 //! through an explicit physical account, a preview and a separate confirmation.
 use super::*;

@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Search box scope: **this folder** (live filter), **subfolders** (background walk),
 //! **this PC** (index).
 //!
@@ -17,26 +21,28 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use arke_core::format::format_count;
 use arke_core::index_query as iq;
 use arke_core::index_query::Facet;
+use arke_core::index_service::{Listed, OpenSearch};
 use arke_core::{Entry, EntryKind, SearchHit, SearchResults};
 use gpui::{
     AnyElement, App, ClickEvent, Context, FocusHandle, Focusable, KeyBinding, KeyDownEvent,
     MouseButton, MouseDownEvent, Pixels, SharedString, Window, actions, anchored, deferred, div,
     prelude::*, svg,
 };
-use rust_i18n::t;
 
 use super::filters::PanelGeometry;
+use super::search_select::Fresh;
 use super::{Explorer, ExplorerEvent};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::global_search::{Found, GlobalSearch};
+use crate::keynav::step_around;
 use crate::theme::{self, UiFont as _};
 use crate::workspace::TooltipBelowExt as _;
 
@@ -197,6 +203,8 @@ pub(super) fn panel_heading(
     label: impl Into<SharedString>,
     trailing: Option<AnyElement>,
 ) -> impl IntoElement {
+    let label = label.into();
+    let id = SharedString::from(format!("panel-heading-{label}"));
     div()
         .flex()
         .items_center()
@@ -208,7 +216,7 @@ pub(super) fn panel_heading(
                 .text_size(theme::fs_12())
                 .font_weight(theme::FW_STRONG)
                 .text_color(theme::text_muted())
-                .child(label.into()),
+                .child(crate::a11y::readable(id, label)),
         )
         .children(trailing)
 }
@@ -287,34 +295,77 @@ fn to_results(found: Found, generation: arke_core::service::Gen) -> SearchResult
         truncated: false,
         contents: false,
         read: 0,
+        unread: 0,
+        missing: 0,
         similar,
     }
 }
 
 /// The "this PC" scope's query against the index: its serial (stale results are dropped), the
-/// task waiting for it, the index size at the last query and the watch on the index. Only this
-/// module reads or changes it; others cancel the query in flight.
+/// task waiting for it, its place among the searches on screen, which the indexes tell of changes
+/// that concern them (#2343), and the watch on the index's status. Only this module reads or
+/// changes it; others cancel the query in flight or close the search.
+#[derive(Default)]
 pub(super) struct PcQuery {
+    /// Queries run so far, cancelled ones included.
     serial: u64,
+    /// The query running, until its results are in.
     task: Option<gpui::Task<()>>,
-    count: Option<usize>,
+    /// From the first query to the end of the scope.
+    open: Option<OnScreen>,
+    /// More names matched the last query than it lists: as typed, and similar ones.
+    full: (bool, bool),
+    /// Which of the names that matched the last query lists, when it is full.
+    best: iq::BestBy,
+    /// The tab is behind another one, or its window isn't on screen (minimized): a change waits
+    /// until it is back. A window in sight beside the program that makes the change keeps up.
+    tab_behind: bool,
+    window_hidden: bool,
     watch: Option<gpui::Subscription>,
 }
 
+/// A "this PC" search's place among the ones on screen.
+struct OnScreen {
+    search: OpenSearch,
+    /// Asks again when the indexes say so.
+    _wake: gpui::Task<()>,
+}
+
+/// Why "this PC" is asked ([`Explorer::query_pc`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// The user typed, or asked for it.
+    Typed,
+    /// The same query again: something it may list changed.
+    Changed,
+}
+
 impl PcQuery {
-    pub(super) const fn new() -> Self {
-        Self {
-            serial: 0,
-            task: None,
-            count: None,
-            watch: None,
+    /// Drops the query in flight, so its results never land.
+    fn cancel(&mut self) {
+        self.serial += 1;
+        self.task = None;
+    }
+
+    /// The scope is left: the query in flight goes, and no index tells of changes any more.
+    pub(super) fn close(&mut self) {
+        self.cancel();
+        self.open = None;
+    }
+
+    /// Items an operation deleted or moved away: one made there again is listed again.
+    pub(super) fn leave_out(&self, gone: &[PathBuf]) {
+        if let Some(open) = &self.open {
+            open.search.leave_out(gone);
         }
     }
 
-    /// Drops the query in flight, so its results never land.
-    pub(super) fn cancel(&mut self) {
-        self.serial += 1;
-        self.task = None;
+    /// The query on screen should be asked again, and nothing keeps it from it.
+    fn should_ask(&self) -> bool {
+        !self.tab_behind
+            && !self.window_hidden
+            && self.task.is_none()
+            && self.open.as_ref().is_some_and(|open| open.search.due())
     }
 }
 
@@ -327,8 +378,12 @@ impl Explorer {
         }
     }
 
-    /// The scope searched right now: `Here` while a chosen scope waits for something to search.
+    /// The scope searched right now: `Here` while a chosen scope waits for something to search,
+    /// and for the shelf's list, which the box narrows as it does a folder's.
     pub(crate) const fn active_scope(&self) -> Scope {
+        if self.shows_shelf() {
+            return Scope::Here;
+        }
         match (self.search.mode, self.search.global) {
             (false, _) => Scope::Here,
             (true, false) => Scope::Subfolders,
@@ -339,7 +394,11 @@ impl Explorer {
     /// Change scope: keep the typed text and rerun for the new scope. With nothing typed yet,
     /// subfolders and this PC wait for the first character and the list stays the folder's, as
     /// File Explorer's search box does: the keyboard goes on from the box to the files (#795).
+    /// The shelf's list has no other scope: what is on the shelf is all there is to search.
     pub(crate) fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if self.shows_shelf() {
+            return;
+        }
         let waited = self.search.waiting.take();
         if scope != Scope::Here && !self.search.mode && self.nothing_to_search() {
             self.search.waiting = Some(scope);
@@ -375,7 +434,7 @@ impl Explorer {
             self.search.results = None;
             self.search.cursor = None;
             self.reset_search_pick();
-            self.pc_query.task = None;
+            self.pc_query.close();
         }
         self.search.global = global;
         if scope == Scope::Here {
@@ -397,7 +456,7 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dir = arke_core::remote::canonical(dir);
+        let dir = arke_core::site::canonical(dir);
         let here = self.current_path() == Some(dir.as_path());
         self.search.within = (!here).then_some(dir);
         // Walk again from the new root.
@@ -417,23 +476,25 @@ impl Explorer {
     /// The folder "Search in this folder" searches, as its path below the folder shown
     /// (`src\ui`), or its name when it isn't below it.
     pub(crate) fn search_in_name(&self) -> Option<String> {
-        let dir = self.search.within.as_ref()?;
+        let dir = self.search.within.as_deref()?;
+        Some(self.name_from_here(dir))
+    }
+
+    /// `dir` as its path below the folder shown, or its name when it isn't below it.
+    fn name_from_here(&self, dir: &Path) -> String {
         let below = self
-            .current_path()
+            .display_path()
             .and_then(|here| dir.strip_prefix(here).ok())
             .filter(|rel| !rel.as_os_str().is_empty());
-        Some(below.map_or_else(
+        below.map_or_else(
             || {
-                if let Some(name) = crate::place_names::shown_name(&self.display.place_names, dir) {
+                if let Some(name) = self.place_name(dir) {
                     return name;
                 }
-                dir.file_name().map_or_else(
-                    || dir.display().to_string(),
-                    |n| n.to_string_lossy().into_owned(),
-                )
+                arke_core::path::shown_name(dir)
             },
             |rel| rel.display().to_string(),
-        ))
+        )
     }
 
     /// Keep focus in the box after a scope change (without selecting all, so typing doesn't
@@ -456,8 +517,11 @@ impl Explorer {
     }
 
     /// Keyboard focus into the panel, on the selected scope (Alt+Down, or Enter in the empty
-    /// box).
+    /// box). The shelf's list has no panel.
     pub(super) fn enter_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shows_shelf() {
+            return;
+        }
         let at = PanelItem::Scope(self.scope());
         self.focus_panel(at, window, cx);
     }
@@ -518,8 +582,13 @@ impl Explorer {
             let count = self.menu_choices(facet).len().max(1);
             self.panel.menu_keys = true;
             match mv {
-                Move::Up => self.panel.menu_cursor = (self.panel.menu_cursor + count - 1) % count,
-                Move::Down => self.panel.menu_cursor = (self.panel.menu_cursor + 1) % count,
+                Move::Up => {
+                    self.panel.menu_cursor =
+                        step_around(Some(self.panel.menu_cursor), count, false);
+                }
+                Move::Down => {
+                    self.panel.menu_cursor = step_around(Some(self.panel.menu_cursor), count, true);
+                }
                 Move::Home => self.panel.menu_cursor = 0,
                 Move::End => self.panel.menu_cursor = count - 1,
                 // Like a menu bar: the neighbouring filter's menu opens instead.
@@ -691,7 +760,12 @@ impl Explorer {
     }
 
     /// Use the provider's metadata index inside the mount, including when indexing This PC is off.
-    pub(super) fn run_pool_query(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
+    pub(super) fn run_pool_query(
+        &mut self,
+        root: Option<PathBuf>,
+        why: Fresh,
+        cx: &mut Context<Self>,
+    ) {
         use std::sync::atomic::{AtomicBool, Ordering};
         struct Stop(Arc<AtomicBool>);
         impl Drop for Stop {
@@ -699,8 +773,10 @@ impl Explorer {
                 self.0.store(true, Ordering::Relaxed);
             }
         }
-        self.pc_query.cancel();
+        self.pc_query.close();
         let serial = self.pc_query.serial;
+        let best = iq::BestBy::from(self.search.sort);
+        self.pc_query.best = best;
         let query = iq::without_content(&self.query).trim().to_owned();
         let hidden = self.display.show_hidden;
         let stop = Stop(Arc::new(AtomicBool::new(false)));
@@ -714,7 +790,7 @@ impl Explorer {
                     MAX_COMPUTER_HITS,
                     root.as_deref(),
                     hidden,
-                    names,
+                    iq::Wanted { names, best },
                     &flag,
                 )
             };
@@ -737,15 +813,24 @@ impl Explorer {
                 }
                 let found = result.unwrap_or_else(|e| {
                     let _ = this.events_tx.send(super::AppEvent::Notice(Err(format!(
-                        "Arke Drive Pool · {e}"
+                        "{} · {e}",
+                        crate::paths::display_name()
                     ))));
                     Found::default()
                 });
+                this.pc_query.task = None;
+                this.pc_query.full = (
+                    found.exact.len() >= MAX_COMPUTER_HITS,
+                    found
+                        .similar
+                        .as_ref()
+                        .is_some_and(|hits| hits.len() >= MAX_COMPUTER_HITS),
+                );
                 let results = to_results(found, this.search.service.current_gen());
-                let results = this.without_gone(results);
-                let results = this.arrange_results(results);
-                this.show_search_results(results);
-                cx.notify();
+                if this.show_search_results(results, why) {
+                    cx.notify();
+                }
+                this.pc_sorted(cx);
             });
         }));
     }
@@ -753,50 +838,222 @@ impl Explorer {
     /// Query "this PC" in the background and swap in results when they arrive (dropped if the text
     /// or scope changed meanwhile). Old results stay until then to avoid flicker.
     pub(crate) fn run_global(&mut self, cx: &mut Context<Self>) {
-        if crate::adp::mounted() && crate::adp::targeted(&self.query) {
-            self.run_pool_query(None, cx);
+        self.query_pc(Ask::Typed, cx);
+    }
+
+    /// An explicit provider query does not depend on the computer index.
+    fn searches_pool(&self) -> bool {
+        crate::adp::mounted() && crate::adp::targeted(&self.query)
+    }
+
+    /// [`Self::run_global`], or the query on screen again after a change, which leaves everything
+    /// where it is: the cursor and the selection on their hits, the scroll position, the header's
+    /// order, and similar results listed or not. Its results that are the same change nothing.
+    fn query_pc(&mut self, ask: Ask, cx: &mut Context<Self>) {
+        let why = match ask {
+            Ask::Typed => Fresh::Query,
+            Ask::Changed => Fresh::Changed,
+        };
+        if self.search_tagged(why, cx) {
+            return;
+        }
+        if self.searches_pool() {
+            self.run_pool_query(None, why, cx);
             return;
         }
         self.watch_global(cx);
-        self.pc_query.serial += 1;
+        self.join_open_searches(cx);
+        self.pc_query.cancel();
         let serial = self.pc_query.serial;
         // The index has names only: `content:` is left out (the result area says so).
         let query = iq::without_content(&self.query).trim().to_string();
-        let search = GlobalSearch::global(cx).and_then(|g| {
-            let g = g.read(cx);
-            self.pc_query.count = g.total_count();
-            if query.is_empty() || !g.enabled() {
-                None
-            } else {
-                // Similar names (#396) only once asked for, or when none match as typed.
-                g.search(query.clone(), MAX_COMPUTER_HITS, self.similar_opened(), cx)
-            }
+        // Before the query looks at an index: what is recorded from here on is told.
+        let back = self
+            .pc_query
+            .open
+            .as_ref()
+            .map_or_default(|open| open.search.begin(&query, crate::platform::sys::clock()));
+        if !back.is_empty() {
+            self.search
+                .gone
+                .retain(|gone| !back.contains(&arke_core::path::key(gone)));
+        }
+        // Similar names (#396) only once asked for, or when none match as typed. Listed because
+        // none did, they stay when a change brings one that does.
+        let similar = self.similar_opened()
+            || (ask == Ask::Changed && self.search.results.as_ref().is_some_and(|r| r.similar > 0));
+        let global = GlobalSearch::global(cx).filter(|_| !query.is_empty());
+        let on = global.as_ref().is_some_and(|g| g.read(cx).enabled());
+        let best = iq::BestBy::from(self.search.sort);
+        let search = global.filter(|_| on).and_then(|g| {
+            g.read(cx)
+                .search(query, MAX_COMPUTER_HITS, similar, best, cx)
         });
         let Some(search) = search else {
-            self.pc_query.task = None;
-            self.search.results = None;
-            self.search.cursor = None;
-            self.reset_search_pick();
-            cx.notify();
+            // The index is being started again: what it found stays until it can be asked.
+            if ask == Ask::Typed || !on {
+                self.search.results = None;
+                self.search.cursor = None;
+                self.reset_search_pick();
+                cx.notify();
+            }
+            self.pc_results_listed();
             return;
         };
+        self.pc_query.best = best;
         self.pc_query.task = Some(cx.spawn(async move |this, cx| {
             let found = search.await;
             let _ = this.update(cx, |this, cx| {
-                if this.pc_query.serial != serial || this.active_scope() != Scope::Computer {
+                if this.pc_query.serial != serial {
                     return;
                 }
-                let results =
-                    this.without_gone(to_results(found, this.search.service.current_gen()));
-                let results = this.arrange_results(results);
-                this.show_search_results(results);
-                cx.notify();
+                this.pc_query.task = None;
+                if this.active_scope() != Scope::Computer {
+                    return;
+                }
+                let full = |hits: usize| hits >= MAX_COMPUTER_HITS;
+                this.pc_query.full = (
+                    full(found.exact.len()),
+                    full(found.similar.as_ref().map_or(0, Vec::len)),
+                );
+                let results = to_results(found, this.search.service.current_gen());
+                if this.show_search_results(results, why) {
+                    cx.notify();
+                }
+                this.pc_sorted(cx);
+                // Something changed while it ran.
+                this.ask_again_if_due(cx);
             });
         }));
     }
 
-    /// Subscribe to index status on first use of "this PC": requery when built or refreshed, redraw
-    /// on other changes (build progress).
+    /// Joins the searches on screen, for the indexes to tell this one when a change they recorded
+    /// can alter what it lists (`arke_core::index_service::OpenSearches`).
+    fn join_open_searches(&mut self, cx: &mut Context<Self>) {
+        if self.pc_query.open.is_some() {
+            return;
+        }
+        let Some(global) = GlobalSearch::global(cx) else {
+            return;
+        };
+        let (tx, rx) = flume::bounded::<()>(1);
+        let search = global.read(cx).searches().open(move || {
+            // Full: told already.
+            let _ = tx.try_send(());
+        });
+        search.leave_out(&self.search.gone);
+        let wake = cx.spawn(async move |this, cx| {
+            while rx.recv_async().await.is_ok() {
+                if this.update(cx, Self::ask_again_if_due).is_err() {
+                    return;
+                }
+            }
+        });
+        self.pc_query.open = Some(OnScreen {
+            search,
+            _wake: wake,
+        });
+    }
+
+    /// Asks "this PC" again if something it may list changed since it was asked last. Not while it
+    /// is still being asked or out of sight: then once that ends.
+    fn ask_again_if_due(&mut self, cx: &mut Context<Self>) {
+        if self.active_scope() == Scope::Computer && self.pc_query.should_ask() {
+            self.query_pc(Ask::Changed, cx);
+        }
+    }
+
+    /// The results are listed, or put in another order. When more matched than are listed, the order
+    /// asks for others: the newest of all, not the newest of those that match best (D#1496). The
+    /// ones here stay until those come. When all are listed, nothing is asked, except for the order
+    /// by match, which only the index knows.
+    pub(super) fn pc_sorted(&mut self, cx: &mut Context<Self>) {
+        let best = iq::BestBy::from(self.search.sort);
+        let some_left_out = self.pc_query.full.0 || self.pc_query.full.1;
+        // A query running calls this once it ends.
+        if self.pc_query.task.is_none()
+            && best != self.pc_query.best
+            && (some_left_out || best == iq::BestBy::Match)
+            && !self.searches_tags()
+        {
+            if self.search.global && (self.pc_query.open.is_some() || self.searches_pool()) {
+                self.query_pc(Ask::Changed, cx);
+                return;
+            }
+            if !self.search.global
+                && let Some(root) = self.pool_search_root()
+            {
+                self.run_pool_query(Some(root.to_path_buf()), Fresh::Changed, cx);
+                return;
+            }
+        }
+        self.pc_results_listed();
+    }
+
+    /// Tells the indexes what "this PC" lists now, by which they know what concerns it. Not while a
+    /// query runs, whose results are still to come.
+    pub(super) fn pc_results_listed(&self) {
+        let Some(open) = &self.pc_query.open else {
+            return;
+        };
+        if self.pc_query.task.is_some() {
+            return;
+        }
+        let results = self.search.results.as_ref();
+        open.search.found(Listed {
+            hits: results.map_or_default(|r| Arc::clone(&r.hits)),
+            // Opened, or looked for as nothing matched as typed.
+            similar: self.similar_opened()
+                || results.is_none_or(|r| r.similar > 0 || r.hits.is_empty()),
+            full: self.pc_query.full,
+            best: iq::BestBy::from(self.search.sort),
+        });
+    }
+
+    /// The similar results were closed: a query in flight would bring them back.
+    pub(super) fn pc_similar_closed(&mut self, cx: &mut Context<Self>) {
+        if self.pc_query.task.is_some() {
+            self.query_pc(Ask::Changed, cx);
+        } else {
+            self.pc_results_listed();
+        }
+    }
+
+    /// The tab came to the front or went behind another one. What changed meanwhile is looked for
+    /// when it is back.
+    pub(crate) fn set_tab_behind(&mut self, behind: bool, cx: &mut Context<Self>) {
+        self.pc_query.tab_behind = behind;
+        self.ask_again_if_due(cx);
+    }
+
+    /// [`Self::set_tab_behind`] for the whole window, minimized or shown again.
+    pub(super) fn set_window_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        self.pc_query.window_hidden = hidden;
+        self.ask_again_if_due(cx);
+    }
+
+    /// Queries "this PC" was asked so far.
+    #[cfg(test)]
+    pub(crate) const fn pc_queries(&self) -> u64 {
+        self.pc_query.serial
+    }
+
+    /// Something "this PC" may list changed since it was asked last.
+    #[cfg(test)]
+    pub(crate) fn pc_due(&self) -> bool {
+        self.pc_query
+            .open
+            .as_ref()
+            .is_some_and(|open| open.search.due())
+    }
+
+    /// "This PC" was asked, answered, and has nothing to ask again.
+    #[cfg(test)]
+    pub(crate) fn pc_settled(&self) -> bool {
+        self.pc_query.open.is_some() && self.pc_query.task.is_none() && !self.pc_due()
+    }
+
+    /// Redraws with the index's status (build progress), from the first use of "this PC" on.
     fn watch_global(&mut self, cx: &mut Context<Self>) {
         if self.pc_query.watch.is_some() {
             return;
@@ -804,15 +1061,10 @@ impl Explorer {
         let Some(global) = GlobalSearch::global(cx) else {
             return;
         };
-        self.pc_query.watch = Some(cx.observe(&global, |this: &mut Self, global, cx| {
-            if this.active_scope() != Scope::Computer {
-                return;
+        self.pc_query.watch = Some(cx.observe(&global, |this: &mut Self, _, cx| {
+            if this.active_scope() == Scope::Computer {
+                cx.notify();
             }
-            let count = global.read(cx).total_count();
-            if count != this.pc_query.count {
-                this.run_global(cx);
-            }
-            cx.notify();
         }));
     }
 
@@ -820,7 +1072,7 @@ impl Explorer {
         GlobalSearch::global(cx).is_some_and(|g| g.read(cx).enabled())
     }
 
-    /// Left side of the context bar (this PC): match count and index status.
+    /// Capped results from this PC or a pool folder. Only ordinary PC queries use the local index.
     pub(super) fn computer_info(&self, cx: &App) -> Vec<String> {
         let mut parts = Vec::new();
         if let Some(r) = &self.search.results {
@@ -834,6 +1086,9 @@ impl Explorer {
                     tn!("info.matched", r.hits.len()).into_owned()
                 },
             );
+        }
+        if !self.search.global || self.searches_pool() {
+            return parts;
         }
         if let Some(status) = index_status_text(cx) {
             parts.push(status);
@@ -854,7 +1109,9 @@ impl Explorer {
     /// incomplete ([`index_incomplete`]) and nothing has been found yet (a search that finished
     /// empty would otherwise read as "no matches").
     pub(crate) fn shows_building_state(&self, cx: &App) -> bool {
-        index_incomplete(cx)
+        !self.searches_tags()
+            && index_incomplete(cx)
+            && !self.searches_pool()
             && self
                 .search
                 .results
@@ -865,7 +1122,8 @@ impl Explorer {
     /// Placeholder for "this PC" when there's nothing to list yet (off, no text, still indexing);
     /// `None` once there are results.
     pub(super) fn computer_placeholder(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !Self::computer_enabled(cx) {
+        // Tags and explicit pool searches have their own indexes.
+        if !Self::computer_enabled(cx) && !self.searches_tags() && !self.searches_pool() {
             return Some(Self::computer_off_state(cx));
         }
         if iq::has_content_term(&self.query) {
@@ -948,6 +1206,9 @@ impl Explorer {
 
     /// No match in this folder: offer buttons to widen the scope directly.
     pub(crate) fn widen_buttons(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.shows_shelf() {
+            return None;
+        }
         let targets: &[(Scope, &'static str, Cow<'static, str>)] = match self.scope() {
             Scope::Here => &[
                 (
@@ -1011,16 +1272,25 @@ impl Explorer {
 
     /// While search results show in place of the folder (subfolders or this PC, with something
     /// typed): where they come from, which the tab and the path bar name (#562). The folder
-    /// searched is named as its tab would be.
+    /// searched is named as its tab would be. A tab in the background is named for the search it
+    /// was given back too, before it runs; one whose folder couldn't be opened is named for that.
     pub(crate) fn search_place(&self) -> Option<String> {
-        if !self.search.mode || self.query.trim().is_empty() {
+        let (scope, within) = if let Some(kept) = &self.search.kept {
+            if kept.scope == Scope::Here || self.failed.is_some() {
+                return None;
+            }
+            (kept.scope, kept.within.as_deref())
+        } else if !self.search.mode || self.shows_shelf() || self.query.trim().is_empty() {
             return None;
-        }
-        Some(match self.scope() {
+        } else {
+            (self.scope(), self.search.within.as_deref())
+        };
+        Some(match scope {
             Scope::Computer => Scope::Computer.label().into_owned(),
-            Scope::Here | Scope::Subfolders => self
-                .search_in_name()
-                .unwrap_or_else(|| self.folder_title().to_string()),
+            Scope::Here | Scope::Subfolders => within.map_or_else(
+                || self.folder_title().to_string(),
+                |dir| self.name_from_here(dir),
+            ),
         })
     }
 
@@ -1040,20 +1310,19 @@ impl Explorer {
         self.panel.strip_open = false;
     }
 
-    /// The name of the folder this pane shows (a drive's full path).
+    /// The name of the folder this pane shows ([`Self::path_label`]: a drive's full path, a known
+    /// folder's own name wherever it was moved), or the shelf's.
     pub(super) fn folder_label(&self) -> Option<String> {
-        self.display_path().map(|p| {
-            p.file_name().map_or_else(
-                || p.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            )
-        })
+        if self.shows_shelf() {
+            return Some(t!("shelf.title").into_owned());
+        }
+        self.display_path().map(|path| self.path_label(path))
     }
 
     /// The search box's placeholder for the scope in use, always starting with the same verb:
     /// "Search <folder> (Ctrl+F)", "Search subfolders of <folder>", "Search this PC". `short`
     /// drops the folder's name, for a box too narrow for it.
-    pub(crate) fn filter_placeholder(&self, locale: &str, short: bool) -> String {
+    pub(crate) fn filter_placeholder(&self, locale: &str, short: bool, cx: &App) -> String {
         let name = if short {
             None
         } else if self.scope() == Scope::Subfolders {
@@ -1062,9 +1331,22 @@ impl Explorer {
             self.folder_label()
         };
         match (self.scope(), name) {
-            (Scope::Here, None) => t!("filter.placeholder", locale = locale),
+            // Ctrl+F, or what the user gave "Find in this folder" instead.
+            (Scope::Here, None) => {
+                return crate::commands::with_key_in(
+                    t!("filter.placeholder", locale = locale),
+                    "focus_filter",
+                    locale,
+                    cx,
+                );
+            }
             (Scope::Here, Some(folder)) => {
-                t!("filter.placeholder_in", folder = folder, locale = locale)
+                return crate::commands::with_key_in(
+                    t!("filter.placeholder_in", folder = folder, locale = locale),
+                    "focus_filter",
+                    locale,
+                    cx,
+                );
             }
             (Scope::Subfolders, None) => t!("filter.search_placeholder", locale = locale),
             (Scope::Subfolders, Some(name)) => {
@@ -1125,7 +1407,7 @@ impl Explorer {
                 .when(!always, |d| d.child(self.scope_chip_label()))
                 // In the path box a long folder name is cut short, so the query keeps its room.
                 .when(always, |d| {
-                    d.max_w(crate::theme::scaled_px(160.))
+                    d.max_w(crate::theme::width_for_text(160.))
                         .child(
                             div()
                                 .min_w_0()
@@ -1238,13 +1520,10 @@ impl Explorer {
     /// segment is too narrow to hold its name and "Ctrl+Shift+F" side by side. A scope whose key
     /// was cleared leaves its place empty, so the others stay under their segments.
     fn scope_keys_row(keys: [Option<String>; 3]) -> AnyElement {
-        let cells = keys.map(|key| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .justify_center()
-                .children(key.map(crate::components::Keycap::new))
+        let cells = keys.into_iter().enumerate().map(|(ix, key)| {
+            div().flex_1().min_w_0().flex().justify_center().children(
+                key.map(|key| crate::components::Keycap::new(key).readable(("scope-key", ix))),
+            )
         });
         // The track's padding and gap, so each key is centered under its segment.
         div()
@@ -1280,6 +1559,16 @@ impl Explorer {
                 cx,
             )
         });
+        let hint = match current {
+            Scope::Here => t!("scope.here_hint").to_string(),
+            Scope::Subfolders => self.search_in_name().map_or_else(
+                || t!("scope.subfolders_hint").to_string(),
+                |name| t!("scope.search_in_hint", name = name).to_string(),
+            ),
+            Scope::Computer => {
+                index_status_text(cx).unwrap_or_else(|| t!("scope.computer_off").into_owned())
+            }
+        };
         let status = div()
             .min_h(theme::s_24())
             .flex()
@@ -1287,16 +1576,12 @@ impl Explorer {
             .gap(theme::s_8())
             .text_size(theme::fs_12())
             .text_color(theme::text_subtle())
-            .child(div().flex_1().min_w_0().child(match current {
-                Scope::Here => t!("scope.here_hint").to_string(),
-                Scope::Subfolders => self.search_in_name().map_or_else(
-                    || t!("scope.subfolders_hint").to_string(),
-                    |name| t!("scope.search_in_hint", name = name).to_string(),
-                ),
-                Scope::Computer => {
-                    index_status_text(cx).unwrap_or_else(|| t!("scope.computer_off").into_owned())
-                }
-            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(crate::a11y::readable("scope-hint", hint)),
+            )
             .when(current == Scope::Computer, |d| {
                 d.children(index_controls(cursor, cx))
             });
@@ -1305,11 +1590,14 @@ impl Explorer {
             .justify_end()
             .text_size(theme::fs_12())
             .text_color(theme::text_subtle())
-            .child(if keyboard {
-                t!("scope.keys_hint").into_owned()
-            } else {
-                t!("scope.open_hint").into_owned()
-            });
+            .child(crate::a11y::readable(
+                "scope-keys-hint",
+                if keyboard {
+                    t!("scope.keys_hint").into_owned()
+                } else {
+                    t!("scope.open_hint").into_owned()
+                },
+            ));
         let panel = div()
             .id("search-panel")
             .key_context(PANEL_CONTEXT)
@@ -1375,8 +1663,9 @@ impl crate::page_filter::FilterPage for Explorer {
         (self.scope().icon(), self.scope_chip_label().into())
     }
 
-    fn search_placeholder(&self) -> SharedString {
-        self.filter_placeholder(&rust_i18n::locale(), false).into()
+    fn search_placeholder(&self, cx: &App) -> SharedString {
+        self.filter_placeholder(&rust_i18n::locale(), false, cx)
+            .into()
     }
 
     fn search_box(&self) -> Option<gpui::Entity<crate::page_filter::SearchBox>> {

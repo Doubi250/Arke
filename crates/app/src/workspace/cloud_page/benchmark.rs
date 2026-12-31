@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Opt-in extension of the existing window benchmark. The process only reads
 //! the demo service. The harness supplies the fixtures and feedback workload.
 use super::{View, Workspace};

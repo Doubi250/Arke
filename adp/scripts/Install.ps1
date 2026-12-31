@@ -41,7 +41,7 @@ if ($PSScriptRoot -ne $target) {
     if (Test-Path -LiteralPath $target) {
         if (!(Test-Path -LiteralPath "$target\commit.txt")) {throw "Unrecognized install folder $target"}
         $busy = Get-Process arke,adp,adpd -ErrorAction SilentlyContinue | Where-Object { $_.Path -and (Split-Path $_.Path) -eq $target }
-        if ($busy | Where-Object ProcessName -in 'arke','adpd') {throw "Exit this Arke edition, unmount and stop its portable daemon (v2: adp.exe call pool.stop). Keep an installed Windows service running."}
+        if ($busy | Where-Object ProcessName -in 'arke','adpd') {throw "Exit Drive Pool, unmount and stop its portable daemon (v2: adp.exe call pool.stop). Keep an installed Windows service running."}
         if ($busy) {
             $null=& "$PSScriptRoot\adp.exe" shell --restore
             foreach ($program in $busy) {
@@ -91,30 +91,52 @@ if ($Service) {
     $env:ADP_HOME=$state
     try {& $adp @options} finally {$env:ADP_HOME=$null}
 }
+# Match the shortcuts shipped by this installer, including the old portable login command.
+function Test-DrivePoolShortcut($Link, [string]$Folder) {
+    if ($Link.WorkingDirectory -ne $target) {return $false}
+    $launch = "-NoProfile -WindowStyle Hidden -File ""$target\Open.ps1"""
+    if ($Folder -eq 'Startup') {
+        if ($Link.TargetPath -eq "$target\adp.exe" -and $Link.Arguments -eq 'mount') {return $true}
+        $launch += ' -ShellOnly'
+    } elseif ($Link.TargetPath -eq "$target\arke.exe") {
+        return !$Link.Arguments
+    }
+    return [IO.Path]::GetFileName($Link.TargetPath) -eq 'pwsh.exe' -and $Link.Arguments -eq $launch
+}
 if (!$NoShortcut) {
     $shell = New-Object -ComObject WScript.Shell
-    $start = Join-Path ([Environment]::GetFolderPath('Programs')) 'Arke Drive Pool.lnk'
-    $lnk = $shell.CreateShortcut($start)
-    if ($Service) {
-        # The service already owns the volume. Go directly to the GUI subsystem
-        # so Windows never starts a terminal host when the user opens Arke.
-        $lnk.TargetPath = "$target\arke.exe"
-        $lnk.Arguments = ''
-    } else {
-        $lnk.TargetPath = (Get-Command pwsh.exe).Source
-        $lnk.Arguments = "-NoProfile -WindowStyle Hidden -File ""$target\Open.ps1"""
-    }
-    $lnk.IconLocation = "$target\arke.exe,0"
-    $lnk.WorkingDirectory = $target
-    $lnk.Description = 'Open Arke and Google Drive'
-    $lnk.Save()
-    if ($Login -or $Service) {
-        $lnk = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'Arke Drive Pool.lnk'))
-        $lnk.TargetPath=(Get-Command pwsh.exe).Source
-        $lnk.Arguments="-NoProfile -WindowStyle Hidden -File ""$target\Open.ps1"" -ShellOnly"
-        $lnk.WindowStyle = 7
-        $lnk.WorkingDirectory = $target
-        $lnk.Save()
+    foreach ($folder in 'Programs','Startup') {
+        $startup = $folder -eq 'Startup'
+        if ($startup -and !($Login -or $Service)) {continue}
+        $root = [Environment]::GetFolderPath($folder)
+        # Keep the existing login item name so upgrades cannot add a second launcher.
+        $legacy = Join-Path $root 'Arke Drive Pool.lnk'
+        $path = if ($startup) {$legacy} else {Join-Path $root 'Drive Pool.lnk'}
+        $link = $shell.CreateShortcut($path)
+        if ((Test-Path -LiteralPath $path) -and !(Test-DrivePoolShortcut $link $folder)) {
+            Write-Warning "Leaving an unrelated shortcut unchanged: $path"
+            continue
+        }
+        if ($Service -and !$startup) {
+            # The service already owns the volume. Open the GUI without a terminal.
+            $link.TargetPath = "$target\arke.exe"
+            $link.Arguments = ''
+        } else {
+            $link.TargetPath = (Get-Command pwsh.exe).Source
+            $link.Arguments = "-NoProfile -WindowStyle Hidden -File ""$target\Open.ps1"""
+            if ($startup) {
+                $link.Arguments += ' -ShellOnly'
+                $link.WindowStyle = 7
+            }
+        }
+        $link.IconLocation = "$target\arke.exe,0"
+        $link.WorkingDirectory = $target
+        $link.Description = if ($startup) {'Start Drive Pool at sign-in'} else {'Open Drive Pool'}
+        $link.Save()
+        if (!$startup -and (Test-Path -LiteralPath $legacy -PathType Leaf) -and
+            (Test-DrivePoolShortcut ($shell.CreateShortcut($legacy)) $folder)) {
+            Remove-Item -LiteralPath $legacy
+        }
     }
 }
 if ($Service) {

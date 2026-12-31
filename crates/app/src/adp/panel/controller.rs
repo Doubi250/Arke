@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Per-window navigation and asynchronous snapshots. A visible page has at
 //! most one read outstanding. A new query supersedes the old response.
 use super::*;
@@ -255,7 +259,7 @@ impl FilterPage for Panel {
     fn search_scope(&self) -> (Icon, SharedString) {
         (Icon::CloudSyncing, t!("adp.transfers").into_owned().into())
     }
-    fn search_placeholder(&self) -> SharedString {
+    fn search_placeholder(&self, _: &gpui::App) -> SharedString {
         t!("adp.find_transfer").into_owned().into()
     }
     fn search_box(&self) -> Option<Entity<SearchBox>> {

@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The native settings page for Google Drive. Only user actions cross the
 //! process boundary. Rendering and account labels use the last local snapshot.
 use std::borrow::Cow;
@@ -9,7 +13,6 @@ use arke_core::format::format_size;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, Focusable as _, Task, Window, div, prelude::*,
 };
-use rust_i18n::t;
 use serde_json::{Value, json};
 
 use super::registry::PageId;
@@ -189,6 +192,7 @@ fn perform(action: Action) -> io::Result<Value> {
         }
         Action::Import(shell, owner) => {
             let request = PickRequest {
+                folders: false,
                 title: t!("adp.picker").into_owned(),
                 filter_name: "Google OAuth".into(),
                 patterns: "*.json".into(),

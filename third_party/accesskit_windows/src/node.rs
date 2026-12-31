@@ -1164,7 +1164,7 @@ impl IRawElementProviderFragmentRoot_Impl for PlatformNode_Impl {
     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
         self.resolve_with_context(|node, context| {
             let client_top_left = context.client_top_left()?;
-            let point = Point::new(x - client_top_left.x, y - client_top_left.y);
+            let point = Point::new(x -client_top_left.x, y - client_top_left.y);
             let point = node.transform().inverse() * point;
             node.node_at_point(point, &filter).map_or_else(
                 || Err(Error::empty()),

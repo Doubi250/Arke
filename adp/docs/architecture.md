@@ -1,10 +1,10 @@
 # 架构与边界
 
-Arke Drive Pool（ADP）服务于一位 Windows 用户、同一台写入电脑和最多四个独立的个人 Google 账号。目标是用一个 Windows 盘符保存整文件。一份文件由一个账号负责，目录可以跨账号。聚合容量不提供冗余。保留另一份独立备份。
+Drive Pool（ADP）服务于一位 Windows 用户、同一台写入电脑和最多四个独立的个人 Google 账号。目标是用一个 Windows 盘符保存整文件。一份文件由一个账号负责，目录可以跨账号。聚合容量不提供冗余。保留另一份独立备份。
 
 ```text
-Arke / Explorer / Office ── Win32 ── WinFsp ───┐
-Arke 面板及搜索 ── arke-adp-client ── 本机管道 ─┼── adpd.exe ── SQLite + 文件缓存
+Drive Pool / Explorer / Office ── Win32 ── WinFsp ───┐
+Drive Pool 面板及搜索 ── arke-adp-client ── 本机管道 ─┼── adpd.exe ── SQLite + 文件缓存
 adp.exe CLI ──────────────────────── 本机管道 ─┘        └── Drive v3 / 测试后端
 ```
 
@@ -18,10 +18,10 @@ adp.exe CLI ──────────────────────�
 | `engine.rs`、`cache.rs`、`transfer.rs`、`limits.rs` | 文件句柄、读写、缓存、并发、重试与回收站 |
 | `auth.rs`、`security.rs`、`provider.rs`、`google.rs` | 桌面 OAuth、凭据保护、Drive 接口和本地模拟 |
 | `recovery.rs`、`snapshot.rs` | 索引副本、拓扑清单、工程归档和恢复 |
-| `crates/adp-client`、`crates/app/src/adp` | 共享管道客户端与 GPUI 窗口，普通文件操作仍走 Arke |
+| `crates/adp-client`、`crates/app/src/adp` | 共享管道客户端与 GPUI 窗口，普通文件操作仍走 Drive Pool |
 | `.github/adp` | fork 的候选合并、验证、打包和晋级检查 |
 
-仓库保留两个 Rust workspace。根目录跟随 Arke，`adp` 另有清单和锁文件，二者使用同一个本机协议。发布时一次构建并校验三份可执行文件。WinFsp 由系统单独安装。无需官方同步客户端或额外的代理服务器。
+仓库保留两个 Rust workspace。根目录跟随上游 Arke，`adp` 另有清单和锁文件，二者使用同一个本机协议。发布时一次构建并校验三份可执行文件。WinFsp 由系统单独安装。无需官方同步客户端或额外的代理服务器。
 
 系统服务运行在 `NT SERVICE\ArkeDrivePool`，通过 WinFsp 提供全局盘符。`settings.rs` 处理设置版本、挂载与回滚，`service.rs` 接收 SCM 控制，`security.rs` 管理 ACL。交互进程负责 OAuth、用户路径和 Shell 图标，凭据使用 `vault.rs` 的一次性加密通道交接。`fusion.rs` 根据账号和文件 ID 融合目录，`mutation.rs` 按来源记录改名、移动、回收与恢复，`accounts.rs` 管理移除进度。
 

@@ -48,7 +48,7 @@ Set-Location "$env:LOCALAPPDATA\Programs\ArkeDrivePool"
 .\adp.exe --json call metrics.snapshot
 ```
 
-以上为只读检查。修改请使用 Arke 的云盘设置。脚本批量修改时先读取当前 `pool` 和 `revision`，原样带回 `settings.apply`，并传入与预览一致的 `patch`。
+以上为只读检查。修改请使用 Drive Pool 的云盘设置。脚本批量修改时先读取当前 `pool` 和 `revision`，原样带回 `settings.apply`，并传入与预览一致的 `patch`。
 
 ## 自动化读取
 

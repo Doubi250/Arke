@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The cloud page stays one scroll surface. Measure actual row positions
 //! after layout so account cards, text wrapping and display scaling are reflected.
 use super::*;

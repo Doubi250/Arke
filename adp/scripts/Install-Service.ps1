@@ -80,7 +80,7 @@ if ($Update) {
     $record=Get-Content -LiteralPath "$state\service.json" -Raw | ConvertFrom-Json
     $existing=Get-CimInstance Win32_Service -Filter "Name='$name'"
     if ($record.name -cne $name -or $record.owner -ne $owner -or $record.lab -ne [bool]$Lab -or
-        $existing.StartName -ne "NT SERVICE\$name" -or $existing.PathName -ne ('"'+$bin+'\adpd.exe" --service '+$name)) {throw 'Not this user Arke service'}
+        $existing.StartName -ne "NT SERVICE\$name" -or $existing.PathName -ne ('"'+$bin+'\adpd.exe" --service '+$name)) {throw 'Not this user Drive Pool service'}
     $env:ADP_HOME=$state
     try {
         $format=Get-AdpIndexFormat "$PSScriptRoot\adp.exe" $state
@@ -164,7 +164,7 @@ try {
         [guid]::NewGuid().ToString() | Set-Content -LiteralPath $marker -Encoding utf8NoBOM
     }
     $command='"'+$bin+'\adpd.exe" --service '+$name
-    & sc.exe create $name binPath= $command start= demand depend= WinFsp.Launcher obj= "NT SERVICE\$name" DisplayName= "Arke Google Drive ($name)" | Out-Null
+    & sc.exe create $name binPath= $command start= demand depend= WinFsp.Launcher obj= "NT SERVICE\$name" DisplayName= "Drive Pool ($name)" | Out-Null
     & sc.exe sidtype $name unrestricted | Out-Null
     $sid=([Security.Principal.NTAccount]"NT SERVICE\$name").Translate([Security.Principal.SecurityIdentifier]).Value
     Set-AdpProxy

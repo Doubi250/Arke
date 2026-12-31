@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Explicit online search, independent of the workspace's local search box.
 //! No text is included in the panel's refresh requests or navigation memory.
 use super::*;

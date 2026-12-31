@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Texts built into the exe compressed (`build.rs`): the interface texts of `locales/*.yml`, the
 //! changelogs and the license texts. Each is unpacked when something first asks for it.
 //!
@@ -20,7 +24,8 @@ const KEYS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/keys.z"));
 /// What stands for a text a language doesn't have.
 const NONE: &str = "\u{1}";
 
-/// The languages Arke has texts in (`en`, `zh-TW`...).
+/// The languages Arke has texts in (`en`, `zh-TW`...): those of `locales/*.yml`, which are the
+/// languages of `arke_lang` (a test checks it).
 #[cfg_attr(
     not(target_os = "linux"),
     expect(
@@ -43,15 +48,32 @@ pub(crate) fn unpack(packed: &[u8]) -> String {
 }
 
 /// `packed`'s NUL-separated texts. They are used for as long as Arke runs.
-fn table(packed: &[u8]) -> Vec<&'static str> {
-    let text: &'static str = Box::leak(unpack(packed).into_boxed_str());
+fn table(text: String) -> Vec<&'static str> {
+    let text: &'static str = Box::leak(text.into_boxed_str());
     text.split('\0').collect()
+}
+
+/// Substitute the application name in the original UI templates only. Paths in
+/// the templates keep their installation names and interpolation happens later.
+fn with_display_name(templates: &str, name: &str) -> String {
+    let mut out = String::with_capacity(templates.len());
+    let mut start = 0;
+    for (at, matched) in templates.match_indices("Arke") {
+        if templates[..at].ends_with(['\\', '/']) {
+            continue;
+        }
+        out.push_str(&templates[start..at]);
+        out.push_str(name);
+        start = at + matched.len();
+    }
+    out.push_str(&templates[start..]);
+    out
 }
 
 /// Each key's place in the languages' tables.
 fn places() -> &'static HashMap<&'static str, usize> {
     static PLACES: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
-    PLACES.get_or_init(|| table(KEYS).into_iter().zip(0..).collect())
+    PLACES.get_or_init(|| table(unpack(KEYS)).into_iter().zip(0..).collect())
 }
 
 /// What a key ends in when its text is the Linux wording of the key without it. Linux desktops
@@ -88,10 +110,50 @@ fn language(locale: &str) -> Option<&'static [&'static str]> {
     static TABLES: [OnceLock<Vec<&'static str>>; LANGUAGES.len()] =
         [const { OnceLock::new() }; LANGUAGES.len()];
     let at = LANGUAGES.iter().position(|(name, _)| *name == locale)?;
-    Some(TABLES[at].get_or_init(|| table(LANGUAGES[at].1)))
+    Some(TABLES[at].get_or_init(|| {
+        let templates = unpack(LANGUAGES[at].1);
+        table(with_display_name(&templates, crate::paths::display_name()))
+    }))
 }
 
-/// The interface texts, for `t!`.
+/// The text of a key in the language shown: `t!("menu.open")`, or with what it leaves open filled
+/// in, `t!("sel.count", count = 3)`. `locale = "de"` asks in that language instead.
+///
+/// In place of `rust_i18n::t!`, which writes the whole lookup out at each of the two thousand
+/// places that ask for a text: here each is one call.
+macro_rules! t {
+    ($key:expr $(,)?) => {
+        $crate::texts::text(&$key)
+    };
+    ($key:expr, $($name:ident = $value:expr),+ $(,)?) => {
+        $crate::texts::text_with(&$key, &[$((stringify!($name), &$value)),+])
+    };
+}
+
+/// The text of `key` in the language shown, else in English, else the key (for `t!`).
+pub(crate) fn text(key: &str) -> Cow<'static, str> {
+    text_in(&rust_i18n::locale(), key)
+}
+
+/// [`text`] with each `%{name}` replaced (for `t!`).
+pub(crate) fn text_with(key: &str, parts: &[(&str, &dyn std::fmt::Display)]) -> Cow<'static, str> {
+    let names: Vec<&str> = parts.iter().map(|(name, _)| *name).collect();
+    let values: Vec<String> = parts.iter().map(|(_, value)| value.to_string()).collect();
+    let asked = names.iter().position(|name| *name == "locale");
+    let text = asked.map_or_else(|| text(key), |at| text_in(&values[at], key));
+    Cow::Owned(rust_i18n::replace_patterns(&text, &names, &values))
+}
+
+fn text_in(locale: &str, key: &str) -> Cow<'static, str> {
+    let found = language(locale).and_then(|texts| shown(texts, *places().get(key)?));
+    found
+        .map(Cow::Borrowed)
+        // Another language's text, or none.
+        .or_else(|| crate::_rust_i18n_try_translate(locale, key))
+        .unwrap_or_else(|| Cow::Owned(key.to_owned()))
+}
+
+/// The interface texts, for [`text`] and what else asks `rust_i18n`.
 pub(crate) struct Packed;
 
 impl rust_i18n::Backend for Packed {
@@ -127,14 +189,34 @@ mod tests {
 
     use super::*;
 
-    /// Every text of `locales/*.yml` comes out as written there, in every language; on Linux a
-    /// text that has a Linux wording comes out as that.
+    #[test]
+    fn naming_the_app_preserves_paths_and_values_in_the_translation() {
+        let template = r"Open %{file} in Arke (%LOCALAPPDATA%\Programs\Arke)";
+        let named = with_display_name(template, "My Files");
+        let file = r"C:\Arke\Arke notes.txt".to_owned();
+        assert_eq!(
+            rust_i18n::replace_patterns(&named, &["file"], &[file]),
+            r"Open C:\Arke\Arke notes.txt in My Files (%LOCALAPPDATA%\Programs\Arke)"
+        );
+    }
+
+    /// Only the product name changes in the packed translations. Keep paths as written.
     #[test]
     fn every_text_comes_out_as_written() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/locales");
         let written = rust_i18n_support::load_locales(dir, |_| false);
-        assert!(written.len() >= 10, "{} languages", written.len());
+        // The files have the languages of the list, no more and no fewer (`arke_lang::LANGS`).
+        let mut files: Vec<&str> = written.keys().map(String::as_str).collect();
+        files.sort_unstable();
+        let mut listed: Vec<&str> = arke_lang::codes().collect();
+        listed.sort_unstable();
+        assert_eq!(
+            files, listed,
+            "the locale files and the language list differ"
+        );
         assert_eq!(Packed.available_locales().len(), written.len());
+        let name = crate::paths::display_name();
+        let folder = format!(r"\Programs\{name}");
         for (locale, texts) in written {
             assert!(texts.len() > 1000, "{locale} has {} texts", texts.len());
             let mut linux_wordings = 0;
@@ -146,6 +228,9 @@ mod tests {
                 } else {
                     text
                 };
+                let expected = expected
+                    .replace("Arke", name)
+                    .replace(&folder, r"\Programs\Arke");
                 assert_eq!(
                     Packed.translate(&locale, key).as_deref(),
                     Some(expected.as_str()),

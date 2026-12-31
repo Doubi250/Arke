@@ -1,5 +1,11 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for the Settings search box (#400, `workspace/settings_panel/search.rs`).
 
+// A few frames: the lit row scrolls into view on the frame after it is first drawn.
+use super::kit::refresh as settle;
 use super::*;
 
 /// A window on `C:\s`, a little shorter than the Browsing page, with Settings open.
@@ -39,14 +45,6 @@ fn in_box(cx: &mut VisualTestContext) -> bool {
 
 fn typed(cx: &mut VisualTestContext) -> String {
     search_box(cx).1
-}
-
-/// Draws a few frames (the lit row scrolls into view on the frame after it is first drawn).
-fn settle(cx: &mut VisualTestContext) {
-    for _ in 0..3 {
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-    }
 }
 
 /// Ctrl+F, then `query` typed into the box.
@@ -321,6 +319,9 @@ fn search_finds_tabs_through_about(cx: &mut TestAppContext) {
                 "settings.sidebar_peek",
                 "settings.sidebar_follow",
                 "settings.recycle_pinned",
+                "home.title",
+                "home.drives",
+                "home.recent",
             ],
         ),
         (

@@ -1,18 +1,19 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! One Drive management tab per workspace, with the same tab, keyboard and
 //! navigation ownership as the other native pages.
 #[cfg(windows)]
 pub(crate) mod benchmark;
 
-use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Subscription, Window, div, prelude::*, svg,
-};
-use rust_i18n::t;
+use gpui::{AnyElement, App, Context, Entity, FocusHandle, Subscription, Window, div, prelude::*};
 use std::path::PathBuf;
 
 use super::Workspace;
 use crate::adp::panel::{CenterEvent, Panel, View};
 use crate::assets::Icon;
-use crate::page_filter::{self, FilterPage};
+use crate::page_filter::FilterPage;
 use crate::theme;
 
 pub(super) struct CloudPage {
@@ -43,11 +44,11 @@ impl Workspace {
             .as_ref()
             .is_some_and(|p| self.shows(&p.owner))
     }
-    pub(super) fn cloud_tab(&self, ix: usize) -> bool {
+    pub(super) fn cloud_tab(&self) -> Option<usize> {
         self.pages
             .cloud
             .as_ref()
-            .is_some_and(|p| self.tab_of(&p.owner) == Some(ix))
+            .and_then(|p| self.tab_of(&p.owner))
     }
     pub(super) fn cloud_filter_page<'a>(&'a self, cx: &'a App) -> Option<&'a dyn FilterPage> {
         let p = self.pages.cloud.as_ref().filter(|p| self.shows(&p.owner))?;
@@ -147,29 +148,32 @@ impl Workspace {
     ) -> Option<AnyElement> {
         let page = self.pages.cloud.as_ref().filter(|p| self.shows(&p.owner))?;
         let search = page.view.read(cx).search_box();
-        let top = div()
-            .h(theme::h_bar())
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(theme::s_8())
-            .pr(theme::s_8())
-            .children(Self::page_lead(cx))
-            .child(
-                svg()
-                    .path(Icon::Cloud.path())
-                    .size(theme::icon())
-                    .text_color(theme::text_muted()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(theme::FW_STRONG)
-                    .child(t!("adp.center").into_owned()),
-            )
-            .child(super::drag_area("cloud-drag", cx).flex_1().h_full())
-            .children(search.map(page_filter::title_slot))
-            .children(Self::page_caption(window, cx));
+        let in_title = Self::tabs_in_title(cx);
+        let search_row = search
+            .clone()
+            .filter(|_| in_title)
+            .map(|s| crate::explorer::page_search_row(s.into_any_element(), None, cx));
+        let top = (!in_title).then(|| {
+            let middle = Self::page_title_middle(
+                t!("adp.center").into_owned(),
+                Icon::Cloud,
+                search.map(IntoElement::into_any_element),
+                ["cloud-drag", "cloud-drag-end"],
+                &cx.entity().downgrade(),
+                window,
+                cx,
+            );
+            div()
+                .h(theme::h_bar())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(theme::s_2())
+                .pr(theme::s_8())
+                .children(Self::page_lead(cx))
+                .children(middle)
+                .children(self.page_caption(window, cx))
+        });
         Some(
             div()
                 .id("cloud-page")
@@ -179,7 +183,7 @@ impl Workspace {
                 .h_full()
                 .flex()
                 .flex_col()
-                .child(top)
+                .children(top)
                 .children(self.tab_strip_under_bar(window, cx))
                 .child(
                     div()
@@ -194,7 +198,8 @@ impl Workspace {
                         .bg(theme::paper())
                         .shadow(theme::elev_2())
                         .overflow_hidden()
-                        .child(page.view.clone()),
+                        .children(search_row)
+                        .child(div().flex().flex_1().min_h_0().child(page.view.clone())),
                 )
                 .into_any_element(),
         )

@@ -1,7 +1,11 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! A directory's logical size is not a Drive quota. Keep this optional
 //! result separate from the frequently refreshed transfer snapshot.
 use super::{
-    Action, Context, Duration, Panel, Value, button, bytes, div, heading, hint, json, row, t, text,
+    Action, Context, Duration, Panel, Value, button, bytes, div, heading, hint, json, row, text,
     work,
 };
 use gpui::prelude::*;

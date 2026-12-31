@@ -22,7 +22,7 @@ pwsh -NoProfile -File .github/adp/verify.ps1 -Job package
 | `adp/tests/mount.ps1` | 启动单独服务，用真实 WinFsp 卷验证替换、分段读取、重新挂载、离线写入、异常结束服务后的恢复、Arke 发现和无账号首次启动 |
 | `adp/tests/install.ps1` | 对带有 SHA256FILES 的解压包逐项验证安装、版本切换、旧包恢复和卸载。临时版本标记用于模拟升级前的安装 |
 | `adp/scripts/Test-GoogleDrivePool.ps1` | 对两个已登录的独立成员验证新样本上传、查找、清除缓存后的重读和 SHA-256 |
-| Arke 的 GPUI、工作区和平台测试 | 普通文件管理、全局搜索、云盘管理面板、侧栏和本地卷行为 |
+| Drive Pool 的 GPUI、工作区和平台测试 | 普通文件管理、全局搜索、云盘管理面板、侧栏和本地卷行为 |
 
 本地 Office 验证需安装并激活 Word 与 Excel。使用独立卷和临时数据，脚本会结束专属测试后台实例以模拟崩溃，不关闭现有用户服务。`-Bin` 指向本次解压的三份程序所在的同一目录。
 

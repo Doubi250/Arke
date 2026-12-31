@@ -373,11 +373,14 @@ pub(crate) fn not_supported() -> Error {
     HRESULT(UIA_E_NOTSUPPORTED as _).into()
 }
 
+// Arke: an error instead of a panic. A window just closed is still asked about by screen readers
+// and other programs that use UI Automation, and a panic in a COM method ends the process (#1810).
 pub(crate) fn client_top_left(hwnd: WindowHandle) -> Result<Point> {
     let mut result = POINT::default();
-    // UIA can retain a provider after the HWND is destroyed. Report a stale
-    // element to the COM caller instead of unwinding across the ABI.
-    unsafe { ClientToScreen(hwnd.0, &mut result) }.ok().map_err(|_| element_not_available())?;
+    // If ClientToScreen fails, that means the window is gone.
+    if !unsafe { ClientToScreen(hwnd.0, &mut result) }.as_bool() {
+        return Err(element_not_available());
+    }
     Ok(Point::new(result.x.into(), result.y.into()))
 }
 

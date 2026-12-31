@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Server-side filtering and stable pages; GPUI creates just the visible rows.
 use super::controller::FilterKind;
 use super::dashboard::{badge, line, number, quiet, rates};

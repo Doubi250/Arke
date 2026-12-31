@@ -182,15 +182,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "arke-channel"
+version = "0.0.0"
+dependencies = [
+ "flume",
+]
+
+[[package]]
 name = "arke-core"
 version = "0.0.0"
 dependencies = [
  "aho-corasick",
+ "arke-channel",
  "arke-formats",
  "crc32fast",
  "flate2",
- "flume",
  "hashbrown 0.16.1",
+ "ignore",
  "image",
  "jiff",
  "jpeg-decoder",
@@ -209,6 +217,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sevenz-rust2",
+ "sha1",
+ "sha2 0.11.3",
  "tar",
  "thiserror 2.0.21",
  "windows 0.62.2",

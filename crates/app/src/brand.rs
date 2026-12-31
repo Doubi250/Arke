@@ -1,6 +1,10 @@
-//! Arke's mark in the UI: 16 px at the top of the sidebar and a larger one on the About page.
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
+//! Drive Pool's mark in the UI: 16 px at the top of the sidebar and a larger one on the About page.
 //!
-//! The mark is multi-color, so it is a PNG (`cargo run -p genicon` renders it from the SVGs at 2x)
+//! The mark is multi-color, so it is a PNG (`cargo run -p genicon -- drive-pool` renders it from the SVGs at 2x)
 //! rather than an SVG drawn as a one-color mask like the UI icons.
 
 use std::sync::{Arc, LazyLock};
@@ -9,13 +13,28 @@ use gpui::{AnyElement, Image, ImageFormat, IntoElement, ParentElement, Styled, d
 
 use crate::theme;
 
-static SMALL: LazyLock<Arc<Image>> =
-    LazyLock::new(|| png(include_bytes!("../assets/brand/arke-32.png")));
-static LARGE: LazyLock<Arc<Image>> =
-    LazyLock::new(|| png(include_bytes!("../assets/brand/arke-96.png")));
+static SMALL: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    png(
+        "app-32.png",
+        include_bytes!("../assets/brand/drive-pool-32.png"),
+    )
+});
+static LARGE: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    png(
+        "app-96.png",
+        include_bytes!("../assets/brand/drive-pool-96.png"),
+    )
+});
 
-fn png(bytes: &'static [u8]) -> Arc<Image> {
-    Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
+fn png(name: &str, bundled: &'static [u8]) -> Arc<Image> {
+    let bytes = crate::paths::custom_icon()
+        .and_then(|icon| {
+            std::fs::read(icon.with_file_name(name))
+                .inspect_err(|e| log::warn!("reading local {name}: {e}"))
+                .ok()
+        })
+        .unwrap_or_else(|| bundled.to_vec());
+    Arc::new(Image::from_bytes(ImageFormat::Png, bytes))
 }
 
 /// Sidebar mark: 16 px, centered on the sidebar's icon column (the Home row and the tree icons
@@ -26,6 +45,11 @@ pub(crate) fn sidebar_mark() -> impl IntoElement {
         .ml(theme::s_4())
         .mr(theme::s_8())
         .child(img(SMALL.clone()).size(theme::icon()))
+}
+
+/// The mark in a drawn Arke window, `size` wide (the welcome page's pictures).
+pub(crate) fn drawn_mark(size: gpui::Pixels) -> impl IntoElement {
+    img(LARGE.clone()).size(size).flex_none()
 }
 
 /// About page mark, shown next to the app name and version. 62 px: the drawing sits within its

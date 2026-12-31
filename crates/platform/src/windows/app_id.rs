@@ -1,4 +1,8 @@
-//! Arke's identity on the taskbar: its AppUserModelID, and what a pinned window starts (#589).
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
+//! Drive Pool's identity on the taskbar: its AppUserModelID, and what a pinned window starts (#589).
 //!
 //! Without one, Windows groups and pins a window by the process it belongs to and pins that
 //! process's command line. Windows opened later by the resident Arke belong to `arke.exe
@@ -8,7 +12,7 @@
 //! The process takes the same ID (its jump list is the one shown on that taskbar button), and so do
 //! the shortcuts Arke and its installer make, so a pin from the Start menu groups with the windows.
 //!
-//! The installed copy (the installer's) is `Koimsurai.Arke`; any other copy (portable, winget's,
+//! The base ID is `Doubi250.DrivePool`. Any other copy (portable, Scoop,
 //! a build) gets an ID of its own from where its exe is, so two copies don't share a taskbar
 //! button or a jump list, as before when Windows derived the ID from the exe path.
 //!
@@ -27,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 use arke_core::wide;
 use parking_lot::Mutex;
-use windows::Win32::Foundation::{E_OUTOFMEMORY, HWND, PROPERTYKEY};
+use windows::Win32::Foundation::{E_OUTOFMEMORY, HWND, LPARAM, PROPERTYKEY, WPARAM};
 use windows::Win32::Storage::EnhancedStorage::{
     PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
     PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
@@ -35,15 +39,16 @@ use windows::Win32::Storage::EnhancedStorage::{
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{IShellLinkW, SetCurrentProcessExplicitAppUserModelID};
-use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_LOADFROMFILE, LoadImageW,
+    SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
+};
+use windows::core::{Owned, PCWSTR};
 
 use crate::types::WindowRef;
 
-/// The installed copy's ID (the installer's shortcuts carry it too, `installer/arke.iss`).
-pub const INSTALLED: &str = "Koimsurai.Arke";
-
-/// What a relaunch shows: Arke's name.
-const DISPLAY_NAME: &str = "Arke";
+/// Drive Pool's taskbar ID, also the prefix used by portable and Scoop copies.
+pub const INSTALLED: &str = "Doubi250.DrivePool";
 
 /// The window properties Arke sets, the ID first.
 const KEYS: [PROPERTYKEY; 4] = [
@@ -82,9 +87,81 @@ pub fn relaunch_command(exe: &Path) -> String {
     format!("\"{}\"", exe.display())
 }
 
-/// The icon a pinned window shows: the exe's own.
-fn icon_resource(exe: &Path) -> String {
-    format!("{},0", exe.display())
+/// The icon a pinned window shows, from an ICO file or the program's resources.
+fn icon_resource(file: &Path) -> String {
+    format!("{},0", file.display())
+}
+
+struct WindowIcons {
+    file: &'static Path,
+    large: Owned<HICON>,
+    small: Owned<HICON>,
+}
+
+impl WindowIcons {
+    fn load(file: &'static Path) -> windows::core::Result<Self> {
+        let path = wide(file);
+        let load = |metric| -> windows::core::Result<Owned<HICON>> {
+            // SAFETY: reads the system's icon size without taking pointers.
+            let size = unsafe { GetSystemMetrics(metric) };
+            // SAFETY: path is a NUL-terminated file name and outlives the call.
+            let handle = unsafe {
+                LoadImageW(
+                    None,
+                    PCWSTR(path.as_ptr()),
+                    IMAGE_ICON,
+                    size,
+                    size,
+                    LR_LOADFROMFILE,
+                )
+            }?;
+            // SAFETY: IMAGE_ICON without LR_SHARED gives us one icon to destroy.
+            Ok(unsafe { Owned::new(HICON(handle.0)) })
+        };
+        Ok(Self {
+            file,
+            large: load(SM_CXICON)?,
+            small: load(SM_CXSMICON)?,
+        })
+    }
+}
+
+thread_local! {
+    // WM_SETICON borrows the handles for the life of the window. All windows of
+    // the UI thread share one pair, released when that thread exits.
+    static ICONS: Option<WindowIcons> = crate::paths::custom_icon().and_then(|file| {
+        WindowIcons::load(file)
+            .inspect_err(|err| log::warn!("could not load custom window icon: {err}"))
+            .ok()
+    });
+}
+
+/// Icon for the taskbar's relaunch command and its New window task.
+pub(super) fn icon_file(exe: &Path) -> &Path {
+    ICONS.with(|icons| icons.as_ref().map_or(exe, |icons| icons.file))
+}
+
+/// The tray copies the icon on this thread before returning to its caller.
+pub(super) fn tray_icon() -> Option<HICON> {
+    ICONS.with(|icons| icons.as_ref().map(|icons| *icons.small))
+}
+
+fn set_window_icons(hwnd: isize) {
+    ICONS.with(|icons| {
+        let Some(icons) = icons else { return };
+        for (kind, icon) in [(ICON_BIG, *icons.large), (ICON_SMALL, *icons.small)] {
+            // SAFETY: this is our live window on the UI thread. The icons stay
+            // in ICONS; the previous icon belongs to the window class or ICONS.
+            unsafe {
+                SendMessageW(
+                    HWND(hwnd as *mut _),
+                    WM_SETICON,
+                    Some(WPARAM(kind as usize)),
+                    Some(LPARAM(icon.0 as isize)),
+                )
+            };
+        }
+    });
 }
 
 /// Gives this process the ID `id`, before it opens a window or writes its jump list. Logged
@@ -155,6 +232,7 @@ fn store_of(hwnd: isize) -> windows::core::Result<IPropertyStore> {
 /// `exe`: pinned, it starts a plain `arke.exe` with its icon. UI thread.
 pub fn label_window(window: WindowRef, id: &str, exe: &Path) {
     let hwnd = window.raw();
+    set_window_icons(hwnd);
     let store = match store_of(hwnd) {
         Ok(store) => store,
         Err(err) => {
@@ -166,8 +244,8 @@ pub fn label_window(window: WindowRef, id: &str, exe: &Path) {
     let texts = [
         id.to_owned(),
         relaunch_command(exe),
-        DISPLAY_NAME.to_owned(),
-        icon_resource(exe),
+        crate::paths::display_name().to_owned(),
+        icon_resource(icon_file(exe)),
     ];
     for ((key, text), name) in KEYS.iter().zip(texts).zip(KEY_NAMES) {
         let Some(value) = crate::windows::jumplist::string_variant(&text) else {
@@ -187,16 +265,15 @@ pub fn label_window(window: WindowRef, id: &str, exe: &Path) {
     }
 }
 
-/// Gives the notification area icon's window `hwnd` the ID Arke's name: Windows says a notification
-/// is from the program with the ID, by its Start menu shortcut, and shows the ID itself where there
-/// is none, as for a portable copy ("Koimsurai.Arke.8a9d…"). Taken off by [`forget_window`]. UI
-/// thread.
+/// A portable copy has no installer shortcut naming its notifications. Give the
+/// tray window the base AppUserModelID, without the path hash or spaces. Removed
+/// by [`forget_window`] on the UI thread.
 pub(crate) fn name_notifier(hwnd: isize) {
     if LABELED.lock().contains(&hwnd) {
         return;
     }
     let result = store_of(hwnd).and_then(|store| {
-        let value = crate::windows::jumplist::string_variant(DISPLAY_NAME)
+        let value = crate::windows::jumplist::string_variant(INSTALLED)
             .ok_or_else(|| windows::core::Error::from(E_OUTOFMEMORY))?;
         let key = PKEY_AppUserModel_ID;
         // SAFETY: a COM call on the window's store; key and value outlive it.
@@ -204,7 +281,7 @@ pub(crate) fn name_notifier(hwnd: isize) {
     });
     match result {
         Ok(()) => LABELED.lock().push(hwnd),
-        Err(err) => log::info!("notifications go by Arke's AppUserModelID: {err}"),
+        Err(err) => log::info!("notifications go by the process AppUserModelID: {err}"),
     }
 }
 
@@ -571,6 +648,7 @@ mod tests {
         make_link(&link("folder.lnk"), &exe, r#""C:\Work""#, None);
         make_link(&link("current.lnk"), &exe, "", Some(INSTALLED));
         make_link(&link("other.lnk"), &other, "--background", None);
+        make_link(&link("original.lnk"), &other, "", Some("Koimsurai.Arke"));
         let other_written = std::fs::metadata(link("other.lnk"))
             .unwrap()
             .modified()
@@ -582,6 +660,7 @@ mod tests {
             "folder.lnk",
             "current.lnk",
             "other.lnk",
+            "original.lnk",
         ]
         .map(link);
         let flags = |args: &str| args.trim() == "--background";
@@ -612,6 +691,7 @@ mod tests {
             (String::new(), "--background".to_owned()),
             "another program's shortcut is not changed"
         );
+        assert_eq!(read_link(&link("original.lnk")).0, "Koimsurai.Arke");
         let still = std::fs::metadata(link("other.lnk"))
             .unwrap()
             .modified()
@@ -623,17 +703,17 @@ mod tests {
     }
 
     #[test]
-    fn the_installed_copy_has_the_installers_id() {
+    fn the_installed_copy_has_the_drive_pool_id() {
         assert_eq!(
             for_exe(Path::new(r"C:\Program Files\Arke\arke.exe"), true),
-            "Koimsurai.Arke"
+            "Doubi250.DrivePool"
         );
     }
 
     #[test]
     fn another_copy_has_an_id_of_its_own_from_its_path() {
         let portable = for_exe(Path::new(r"D:\Tools\Arke\arke.exe"), false);
-        assert!(portable.starts_with("Koimsurai.Arke."), "{portable}");
+        assert!(portable.starts_with("Doubi250.DrivePool."), "{portable}");
         assert_ne!(portable, INSTALLED);
         assert_eq!(
             portable,

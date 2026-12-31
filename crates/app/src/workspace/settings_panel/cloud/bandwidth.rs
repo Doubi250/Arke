@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Doubi250
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Policy revision and edit state are independent of mount settings. A live
 //! status refresh must not replace unsaved inputs or force a remount.
 use super::*;

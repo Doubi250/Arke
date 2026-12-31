@@ -7,6 +7,7 @@ use crate::{
     snapshot,
 };
 use anyhow::{Context, Result, bail, ensure};
+use arke_core::index_query::{Clock, NameMatch, Query};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -49,6 +50,27 @@ fn local_file(v: &Value, key: &str) -> Result<PathBuf> {
     Ok(p)
 }
 
+fn arke_query(args: &Value) -> Result<Option<Query>> {
+    let Some(text) = args["arke"].as_str() else {
+        return Ok(None);
+    };
+    let now = jiff::Zoned::now();
+    let clock = Clock {
+        now: now.timestamp().as_second(),
+        utc_offset: i64::from(now.offset().seconds()),
+    };
+    let mut query = Query::parse(text, clock);
+    query.names = if args["similar"] == true {
+        NameMatch::Similar
+    } else {
+        NameMatch::Exact
+    };
+    if let Some(best) = args.get("best") {
+        query.best = serde_json::from_value(best.clone()).context("invalid search order")?;
+    }
+    Ok(Some(query))
+}
+
 impl Engine {
     pub fn summary(&self) -> Result<Value> {
         let c = self.db.lock();
@@ -76,7 +98,7 @@ impl Engine {
         Ok(
             json!({"volume":format!("{}:\\",self.config().letter),"pool":self.config().pool,"demo":self.config().demo,"online":self.online(),
             "mounted":self.mounted(),"mount_error":self.mount_error(),"service":self.service,"settings": &*self.config(),
-            "arke_search":true,"bindings":crate::bindings::summaries(self,&c)?,
+            "arke_search":true,"arke_sort":true,"bindings":crate::bindings::summaries(self,&c)?,
             "capabilities":{"transfer_center":1,"transfer_events":1,"bindings_v1":u8::from(self.validation.is_none()),"directory_mapping_v1":1,"version_sync_v1":1,"revision_save_v1":1,"quota_detail_v1":1,"duplicate_report_v1":1,"local_holders_v1":1,"directory_usage_v1":1,"content_search_v1":1,"shortcut_resolve_v1":1,"shortcut_create_v1":u8::from(crate::shortcuts::CREATION)},"transfer_policy":self.traffic.policy(),
             "validation_root":self.validation.as_ref().map(|t| self.config().windows_path(&t.root)),
             "owner":self.owner,"evacuate":evacuation,"accounts":rows,"files":count,"pending":pending,"conflicts":conflicts,
@@ -604,22 +626,7 @@ impl Engine {
                 args["limit"].as_u64().unwrap_or(200) as usize,
                 args["root"].as_str(),
                 args["hidden"] != false,
-                args["arke"].as_str().map(|text| {
-                    use arke_core::index_query::{Clock, NameMatch, Query};
-                    let now = jiff::Zoned::now();
-                    let clock = Clock {
-                        now: now.timestamp().as_second(),
-                        utc_offset: i64::from(now.offset().seconds()),
-                    };
-                    Query {
-                        names: if args["similar"] == true {
-                            NameMatch::Similar
-                        } else {
-                            NameMatch::Exact
-                        },
-                        ..Query::parse(text, clock)
-                    }
-                }),
+                arke_query(args)?,
                 cancel
             )?)),
             "transfer.list" => {
