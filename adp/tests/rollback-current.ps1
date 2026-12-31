@@ -1,5 +1,5 @@
 #requires -Version 7.4
-# Exercise both directions on the same, disposable schema-3 profile.
+# Upgrade, roll back and upgrade again on one disposable schema-3 profile.
 # Never replace an index after a candidate write.
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Bin,[Parameter(Mandatory)][string]$LegacyBin,
@@ -76,11 +76,21 @@ function Confirm-LabWrites {
     Wait-LabCondition {!(Invoke-UpgradeLab status).pending} 'all writes confirmed'
     $health=Invoke-UpgradeLab doctor
     if ($health.integrity -ne 'ok' -or $health.missing_writes.Count -or (Invoke-UpgradeLab status).conflicts) {throw 'Index or queue mismatch'}
+    if ((Invoke-LabRpc file.status @{path=$dir}).account -cne 'B') {throw 'Folder binding changed'}
     foreach ($path in $queued,$fresh) {
         $n=Invoke-LabRpc file.status @{path=$path}
         if ($n.account -cne 'B' -or $n.state -ne 'clean' -or !$n.remote -or
             (Get-FileHash -LiteralPath $path).Hash -ne $writes[$path]) {throw 'Lost confirmed data or folder binding'}
     }
+}
+function Confirm-LabReopen([string]$Phase) {
+    if ((Get-AdpIndexFormat $cli $state).schema -ne 3) {throw "Unexpected index format during $Phase"}
+    Start-UpgradeLab
+    Confirm-LabCache
+    Confirm-LabWrites
+    if ($linkHash -and ((Get-FileHash -LiteralPath $link).Hash -ne $linkHash -or
+        !(Invoke-LabRpc file.status @{path=$link}).readonly)) {throw "Lost projection during $Phase"}
+    Stop-UpgradeLab
 }
 try {
     $cli=$old
@@ -127,18 +137,14 @@ try {
         $linkHash=(Get-FileHash -LiteralPath $link).Hash
     }
     Stop-UpgradeLab
-    if ((Get-AdpIndexFormat $old $state).schema -ne 3) {throw 'Legacy service cannot open the current data'}
     $cli=$old
-    Start-UpgradeLab
-    Confirm-LabCache
-    Confirm-LabWrites
-    if ($linkHash -and ((Get-FileHash -LiteralPath $link).Hash -ne $linkHash -or
-        !(Invoke-LabRpc file.status @{path=$link}).readonly)) {throw 'Lost projection during rollback'}
-    Stop-UpgradeLab
+    Confirm-LabReopen 'rollback'
+    $cli=$new
+    Confirm-LabReopen 'second upgrade'
     [ordered]@{schema=3;protocol=2;pipe='owner + SYSTEM';legacy=(Get-FileHash $old).Hash;candidate=(Get-FileHash $new).Hash;
         previous=$hash;bytes=$base.cached;cacheMisses=0;queue=$writes[$queued];candidateWrite=$writes[$fresh];
-        projection=$linkHash;conflicts=0;account=$base.account} | ConvertTo-Json | Set-Content -LiteralPath "$out/rollback.json" -Encoding utf8NoBOM
-    Write-Host 'PASS schema 3 both directions, cache hits, paused write recovery, folder binding and new content retained'
+        projection=$linkHash;conflicts=0;account=$base.account;candidateReopened=$true} | ConvertTo-Json | Set-Content -LiteralPath "$out/rollback.json" -Encoding utf8NoBOM
+    Write-Host 'PASS schema 3 upgrade, rollback and second upgrade with cache hits, queued and new writes, folder binding and shortcut checks'
 } finally {
     try {if ($active -and !$active.HasExited) {Stop-UpgradeLab}}
     finally {$env:ADP_HOME=$null;$env:LOCALAPPDATA=$before}
