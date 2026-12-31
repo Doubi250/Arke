@@ -840,6 +840,11 @@ impl Explorer {
         self.query_pc(Ask::Typed, cx);
     }
 
+    /// An explicit provider query does not depend on the computer index.
+    fn searches_pool(&self) -> bool {
+        crate::adp::mounted() && crate::adp::targeted(&self.query)
+    }
+
     /// [`Self::run_global`], or the query on screen again after a change, which leaves everything
     /// where it is: the cursor and the selection on their hits, the scroll position, the header's
     /// order, and similar results listed or not. Its results that are the same change nothing.
@@ -851,7 +856,7 @@ impl Explorer {
         if self.search_tagged(why, cx) {
             return;
         }
-        if crate::adp::mounted() && crate::adp::targeted(&self.query) {
+        if self.searches_pool() {
             self.run_pool_query(None, why, cx);
             return;
         }
@@ -970,17 +975,14 @@ impl Explorer {
             && (some_left_out || best == iq::BestBy::Match)
             && !self.searches_tags()
         {
-            if self.search.global
-                && (self.pc_query.open.is_some()
-                    || (crate::adp::mounted() && crate::adp::targeted(&self.query)))
-            {
+            if self.search.global && (self.pc_query.open.is_some() || self.searches_pool()) {
                 self.query_pc(Ask::Changed, cx);
                 return;
             }
             if !self.search.global
                 && let Some(root) = self.pool_search_root()
             {
-                self.run_pool_query(Some(root), Fresh::Changed, cx);
+                self.run_pool_query(Some(root.to_path_buf()), Fresh::Changed, cx);
                 return;
             }
         }
@@ -1069,7 +1071,7 @@ impl Explorer {
         GlobalSearch::global(cx).is_some_and(|g| g.read(cx).enabled())
     }
 
-    /// Left side of the context bar (this PC): match count and index status.
+    /// Capped results from this PC or a pool folder. Only ordinary PC queries use the local index.
     pub(super) fn computer_info(&self, cx: &App) -> Vec<String> {
         let mut parts = Vec::new();
         if let Some(r) = &self.search.results {
@@ -1083,6 +1085,9 @@ impl Explorer {
                     tn!("info.matched", r.hits.len()).into_owned()
                 },
             );
+        }
+        if !self.search.global || self.searches_pool() {
+            return parts;
         }
         if let Some(status) = index_status_text(cx) {
             parts.push(status);
@@ -1105,6 +1110,7 @@ impl Explorer {
     pub(crate) fn shows_building_state(&self, cx: &App) -> bool {
         !self.searches_tags()
             && index_incomplete(cx)
+            && !self.searches_pool()
             && self
                 .search
                 .results
@@ -1115,8 +1121,8 @@ impl Explorer {
     /// Placeholder for "this PC" when there's nothing to list yet (off, no text, still indexing);
     /// `None` once there are results.
     pub(super) fn computer_placeholder(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        // What has a tag is known without the index.
-        if !Self::computer_enabled(cx) && !self.searches_tags() {
+        // Tags and explicit pool searches have their own indexes.
+        if !Self::computer_enabled(cx) && !self.searches_tags() && !self.searches_pool() {
             return Some(Self::computer_off_state(cx));
         }
         if iq::has_content_term(&self.query) {

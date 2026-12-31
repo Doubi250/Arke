@@ -422,7 +422,11 @@ impl Explorer {
             if self.searches_tags() {
                 self.search_tagged(super::search_select::Fresh::Changed, cx);
             } else if let Some(root) = self.pool_search_root() {
-                self.run_pool_query(Some(root), super::search_select::Fresh::Changed, cx);
+                self.run_pool_query(
+                    Some(root.to_path_buf()),
+                    super::search_select::Fresh::Changed,
+                    cx,
+                );
             } else if self.search.root.is_some() {
                 self.search.service.set_parsed(self.search_query());
             }

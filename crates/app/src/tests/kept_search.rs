@@ -286,7 +286,7 @@ fn drive_center_reopens_beside_a_split_search_and_the_shelf(cx: &mut TestAppCont
     })
     .expect("saved");
     ws.update_in(cx, |ws, window, cx| {
-        ws.open_saved_workspace("Other", window, cx)
+        ws.open_saved_workspace("Other", window, cx);
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("cloud-page").is_some());

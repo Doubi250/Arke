@@ -141,13 +141,12 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(super) fn pool_search_root(&self) -> Option<std::path::PathBuf> {
+    pub(super) fn pool_search_root(&self) -> Option<&Path> {
         self.search
             .within
             .as_deref()
             .or_else(|| self.current_path())
             .filter(|path| crate::adp::contains(path))
-            .map(Path::to_path_buf)
     }
 
     /// Updates the subfolder search for the current query and folder. Rewalks only when the root or

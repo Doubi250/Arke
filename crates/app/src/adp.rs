@@ -779,11 +779,11 @@ mod tests {
     #[test]
     fn only_the_mounted_pool_is_excluded_from_network_indexing() {
         let pool = "0123abcd12345678";
-        assert!(pool_share(Path::new(r"\adp\0123ABCD\sub"), pool));
-        assert!(pool_share(Path::new(r"\?\UNC\ADP\0123abcd"), pool));
-        assert!(!pool_share(Path::new(r"\adp\0123abce"), pool));
-        assert!(!pool_share(Path::new(r"\nas\0123abcd"), pool));
-        assert!(!pool_share(Path::new(r"\adp\0123abcd-other"), pool));
+        assert!(pool_share(Path::new(r"\\adp\0123ABCD\sub"), pool));
+        assert!(pool_share(Path::new(r"\\?\UNC\ADP\0123abcd"), pool));
+        assert!(!pool_share(Path::new(r"\\adp\0123abce"), pool));
+        assert!(!pool_share(Path::new(r"\\nas\0123abcd"), pool));
+        assert!(!pool_share(Path::new(r"\\adp\0123abcd-other"), pool));
     }
 
     #[test]

@@ -421,6 +421,11 @@ impl GlobalSearch {
             let stored = this.update(cx, |this, cx| {
                 this.joined(service.status());
                 this.service = Some(service);
+                // The first network sync precedes load_places(), which discovers ADP.
+                // Drop any passive copy of that mount before publishing the indexes.
+                if this.retain_net(|_| true) {
+                    cx.notify();
+                }
                 // Only Windows and Linux have the service to offer; elsewhere nothing asks about
                 // it, so the search panel shows no button to install it.
                 this.service_installed =
@@ -450,17 +455,21 @@ impl GlobalSearch {
         }
     }
 
-    /// Sync network locations with settings: stop removed ones (dropping the service stops
-    /// watching), start new ones.
-    fn sync_net(&mut self, want: &[PathBuf], cx: &mut Context<Self>) {
+    /// Dropping a service stops its watcher. The pool maintains its own index.
+    fn retain_net(&mut self, wanted: impl Fn(&PathBuf) -> bool) -> bool {
         let before = self.net.len();
         self.net
-            .retain(|n| want.contains(&n.root) && !crate::adp::indexed_by_pool(&n.root));
-        let mut changed = before != self.net.len();
+            .retain(|n| wanted(&n.root) && !crate::adp::indexed_by_pool(&n.root));
+        let changed = before != self.net.len();
         if changed {
-            // What was found there goes.
             self.searches.all_changed();
         }
+        changed
+    }
+
+    /// Sync network locations with settings: stop removed ones, start new ones.
+    fn sync_net(&mut self, want: &[PathBuf], cx: &mut Context<Self>) {
+        let mut changed = self.retain_net(|root| want.contains(root));
         for root in want.iter().filter(|p| !crate::adp::indexed_by_pool(p)) {
             if !self.net.iter().any(|n| n.root == *root) {
                 self.net.push(NetIndex {
@@ -587,6 +596,9 @@ impl GlobalSearch {
     /// A path was opened: if it's inside a network location that isn't awake yet, wake its index
     /// (the NAS is up, so it can update).
     pub(crate) fn wake(path: &std::path::Path, cx: &mut App) {
+        if crate::adp::indexed_by_pool(path) {
+            return;
+        }
         let Some(global) = Self::global(cx) else {
             return;
         };

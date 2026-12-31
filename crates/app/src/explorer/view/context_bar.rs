@@ -1035,7 +1035,9 @@ impl Explorer {
     /// count and the like (`explorer/status_chip.rs`).
     pub(crate) fn info_parts(&self, cx: &App) -> Vec<String> {
         let mut parts: Vec<String> = Vec::new();
-        if self.search.global && !self.searches_tags() {
+        if !self.searches_tags()
+            && (self.search.global || self.search.mode && self.pool_search_root().is_some())
+        {
             return self.computer_info(cx);
         }
         if self.search.mode {
