@@ -1,6 +1,8 @@
-# 在 Arke 中使用 Google Drive
+# Drive Pool
 
-将本人管理的 2–4 个独立个人账号合成一个 Windows 盘符。默认显示 **Google Drive (G:)**，位于“设备和驱动器”。通过开始菜单 **Arke** 打开非便携版，独立便携版的入口为 **Arke Drive Pool**。在 **设置 → 云盘** 管理账号、分配、显示、缓存、挂载和 Windows 访问权限。
+这是基于 [Arke](https://github.com/Koimsurai/Arke) 的独立修改版。由 Doubi250 维护，面向 Windows x64。
+
+将本人管理的 2–4 个独立个人账号合成一个 Windows 盘符。默认显示 **Google Drive (G:)**，位于“设备和驱动器”。在开始菜单中打开 **Drive Pool**。在 **设置 → 云盘** 管理账号、分配、显示、缓存、挂载和 Windows 访问权限。
 
 [预发布版](https://github.com/Doubi250/Arke/releases) · [部署与升级](docs/deployment.md) · [授权](docs/google-oauth.md) · [恢复](docs/recovery.md) · [自动验证](https://github.com/Doubi250/Arke/actions/workflows/adp.yml)
 
@@ -11,7 +13,7 @@
 1. 安装 [PowerShell 7.4+](https://github.com/PowerShell/PowerShell/releases) 和 [WinFsp 2.2](https://github.com/winfsp/winfsp/releases/tag/v2.2)。核对 ZIP 的 SHA-256 与同一版本的 SHA256SUMS，解压到本机普通目录。发行包尚未签名。
 2. 需要登录前挂载时，以本人管理员身份打开 PowerShell 7，在解压目录运行 `.\Install.ps1 -Service`。其他 Windows 用户默认没有文件访问权限。仅需当前用户会话时，在普通终端运行 `.\Install.ps1`。首次安装可加 `-Drive X` 或 `-Cache D:\Cache\ArkeDrivePool`。已有用户请先按[部署手册](docs/deployment.md)停写与备份，避免两个后台同时写同一个池。
 3. 按[授权说明](docs/google-oauth.md)准备本人项目的桌面 OAuth 客户端。在云盘设置导入 JSON，逐个添加 Google 账号。升级可用“重新授权”确认原身份。请核对应用名称、账号和权限。凭据、索引和缓存保存在本机。请勿提交授权材料、个人目录或诊断日志。
-4. 等待账号就绪后用小样本验证上传、下载与回收。退出 Arke 后后台仍可工作。手动卸载只撤下卷。可在设置关闭自动挂载，下次重启后仍能通过设置连接系统服务。
+4. 等待账号就绪后用小样本验证上传、下载与回收。退出 Drive Pool 后后台仍可工作。手动卸载只撤下卷。可在设置关闭自动挂载，下次重启后仍能通过设置连接系统服务。
 
 ## 应用数据
 
@@ -20,7 +22,7 @@
 ## 原件与副本
 
 - 已有文件映射到统一盘，首次扫描不搬动原件。完整 `drive` 授权和文件权限都允许时，编辑会修改原账号的原文件。改名或移动合并目录会修改各账号的来源目录。只在网页或手机端移动某个账号的目录时，仅该来源随之变化。
-- 同名目录合并，同名文件自动编号。第二份 `照片.jpg` 可显示为 `照片 (2).jpg`。Arke 的账号标签独立于路径。默认隐藏 `@Accounts`，可在设置开启独立只读账号视图。星标、最近、离线、传输与冲突、回收站可分别控制。
+- 同名目录合并，同名文件自动编号。第二份 `照片.jpg` 可显示为 `照片 (2).jpg`。Drive Pool 的账号标签独立于路径。默认隐藏 `@Accounts`，可在设置开启独立只读账号视图。星标、最近、离线、传输与冲突、回收站可分别控制。
 - 删除会将已同步原件移入所属账号的 Google Drive 回收站。恢复依赖对应权限和云端保留情况。Google 原生文档以链接和导出方式提供。
 - 新文件按主账号优先、剩余空间优先或均衡分配策略整份存到单个账号。各账号可单独预留。`pool usage` 的 `largest` 是最大整文件可用空间。仅叠加独立额度。聚合容量不提供冗余。
 - 默认本地优先，保存后查看“传输与冲突”确认上传。切到云端同步后，显式单文件刷盘等待确认，未主动刷盘的程序关闭文件后继续异步上传。
@@ -57,7 +59,7 @@
 ## 使用与开发文档
 
 - [总体架构](docs/architecture.md) · [账号池](docs/account-pool.md) · [整文件分配](docs/allocation-policy.md) · [Windows 盘符](docs/filesystem.md)
-- [缓存与离线](docs/cache-and-offline.md) · [冲突与回收站](docs/conflict-resolution.md) · [OAuth](docs/google-oauth.md) · [Arke 功能入口](docs/arke-integration.md)
+- [缓存与离线](docs/cache-and-offline.md) · [冲突与回收站](docs/conflict-resolution.md) · [OAuth](docs/google-oauth.md) · [Drive Pool 功能入口](docs/arke-integration.md)
 - [IPC v2](docs/ipc-api.md) · [命令行](docs/cli.md) · [项目快照](docs/snapshot.md)
 - [测试与基准](docs/testing.md) · [恢复](docs/recovery.md) · [部署与自动合并](docs/deployment.md)
 

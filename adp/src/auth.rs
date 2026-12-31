@@ -189,7 +189,7 @@ impl Auth {
                 socket.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
                 continue;
             }
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nReturn to Arke Drive Pool to see the result. You can close this tab.")?;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nReturn to Drive Pool to see the result. You can close this tab.")?;
             break q
                 .get("code")
                 .context("authorization cancelled")?

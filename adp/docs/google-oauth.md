@@ -11,9 +11,9 @@
 
 ## 登录
 
-请先阅读[应用说明](https://doubi250.github.io/Arke/)和[隐私政策](https://doubi250.github.io/Arke/privacy.html)。授权后，获准使用盘符的程序也能影响原件。关闭 Arke 后 Windows 服务仍可同步。升级沿用原项目、客户端和池 ID，核对每个账号的 `full_scope`。
+请先阅读[应用说明](https://doubi250.github.io/Arke/)和[隐私政策](https://doubi250.github.io/Arke/privacy.html)。授权后，获准使用盘符的程序也能影响原件。关闭 Drive Pool 后 Windows 服务仍可同步。升级沿用原项目、客户端和池 ID，核对每个账号的 `full_scope`。
 
-启动开始菜单的 **Arke Drive Pool**，在“设置 → 云盘”管理账号，先导入桌面客户端 JSON，再依次添加 Google 账号。第一位是主账号。希望手动指定别名时可用普通 PowerShell。
+启动开始菜单的 **Drive Pool**，在“设置 → 云盘”管理账号，先导入桌面客户端 JSON，再依次添加 Google 账号。第一位是主账号。希望手动指定别名时可用普通 PowerShell。
 
 ```powershell
 Set-Location "$env:LOCALAPPDATA\Programs\ArkeDrivePool"

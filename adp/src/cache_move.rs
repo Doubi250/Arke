@@ -186,7 +186,7 @@ impl Engine {
         if self.service {
             ensure!(
                 fs::read_to_string(dest.join(".adp-ready"))? == old.pool,
-                "select the cache folder using Arke or adp cache move"
+                "select the cache folder using Drive Pool or adp cache move"
             );
         } else if !dest.try_exists()? {
             fs::create_dir_all(&dest)?;

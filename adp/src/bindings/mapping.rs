@@ -139,7 +139,7 @@ fn check(path: &Path, target: &str) -> Result<()> {
                 .iter()
                 .copied()
                 .eq(target.encode_utf16().flat_map(u16::to_le_bytes)),
-        "junction target changed outside Arke"
+        "junction target changed outside Drive Pool"
     );
     Ok(())
 }

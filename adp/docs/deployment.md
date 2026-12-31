@@ -18,24 +18,24 @@ pwsh -NoProfile -File .\Install.ps1 -Service
 
 3. 桌面程序位于 `%LOCALAPPDATA%\Programs\ArkeDrivePool`，原有 Scoop 和普通版设置独立保留。服务二进制位于 `%ProgramFiles%\ArkeDrivePool`，状态目录是 `%ProgramData%\ArkeDrivePool`。服务依赖 WinFsp.Launcher。Windows 登录后用户会话只启动卷标及图标助手。服务可独立挂载和传输，默认仅文件所有者、服务与系统访问。其他 Windows 身份须在云盘设置获得单独文件授权。
 4. 便携模式使用 `%LOCALAPPDATA%\ArkeDrivePool`，`-Login` 可在用户登录后挂载。首次可传 `-Drive X` 或 `-Cache D:\PrivateCache`。只在需要时向服务安装器传入本机代理，例如 `-Proxy http://127.0.0.1:7890`。仅登录后可用的代理会影响登录前的云端同步，挂载和本地缓存读取可离线工作。
-5. 打开开始菜单中的 **Arke Drive Pool**，在设置中按[授权说明](google-oauth.md)添加账号。未授权时没有可用云端容量。配置、缓存、恢复资料、测试回执与错误日志均属私人数据。
+5. 打开开始菜单中的 **Drive Pool**，在设置中按[授权说明](google-oauth.md)添加账号。未授权时没有可用云端容量。配置、缓存、恢复资料、测试回执与错误日志均属私人数据。
 
 ## 非便携安装和设置迁移
 
-使用已配置的个人 Scoop 源时，在开始菜单中打开 **Arke**。检查 `scoop prefix arke`，其中的 `arke.exe` 应是快捷方式的直接目标。该目录不应含有 `portable`、`portable.txt` 或 `data`。安装脚本中的 `Install.ps1` 用于另装便携版，Scoop 用户无需执行。
+使用已配置的个人 Scoop 源时，在开始菜单中打开 **Drive Pool**。检查 `scoop prefix arke`，其中的 `arke.exe` 应是快捷方式的直接目标。该目录不应含有 `portable`、`portable.txt` 或 `data`。安装脚本中的 `Install.ps1` 用于另装便携版，Scoop 用户无需执行。
 
-1. 关闭 Arke 的文件操作和窗口，运行 `arke --quit`。复制 `%APPDATA%\Arke`、`%LOCALAPPDATA%\Arke`、原安装清单和快捷方式，保留单独的便携数据。如已启用系统服务，检查 `adp.exe --json status` 和 `adp.exe --json doctor`，等上传和冲突处理结束后再升级。
+1. 关闭 Drive Pool 的文件操作和窗口，运行 `arke --quit`。复制 `%APPDATA%\Arke`、`%LOCALAPPDATA%\Arke`、原安装清单和快捷方式，保留单独的便携数据。如已启用系统服务，检查 `adp.exe --json status` 和 `adp.exe --json doctor`，等上传和冲突处理结束后再升级。
 2. 用 `scoop search '^arke$'` 和 `scoop info local/arke` 核对来源及版本。已通过该源安装时运行 `scoop update arke`。检查原设置、历史记录、文件夹处理程序和搜索。索引使用原来的本地数据目录，云端凭据独立保存在服务配置中。
 3. 首次安装后台时从 Scoop 的当前程序目录按需运行 `Install-Service.ps1`。已安装时由清单检查服务升级，可能短暂重新挂载。不要重复初始化同一组账号。卷标和图标助手由登录项单独启动，关闭桌面窗口不会停止系统服务。
-4. 普通桌面设置需恢复时，退出 Arke，先另存当前状态，再用备份还原对应的 Roaming 文件。不要把过期的服务数据库覆盖到已有写入的云盘上。云盘恢复另见[恢复指南](recovery.md)。
+4. 普通桌面设置需恢复时，退出 Drive Pool，先另存当前状态，再用备份还原对应的 Roaming 文件。不要把过期的服务数据库覆盖到已有写入的云盘上。云盘恢复另见[恢复指南](recovery.md)。
 
 ## 从便携版迁入系统服务
 
 1. 先在旧版目录运行 `.\adp.exe --json status` 和 `.\adp.exe --json doctor`。查看 `transfer list`，处理待传、冲突或缺失文件。备份索引、拓扑、原程序、启动快捷方式和缓存。选择未占用的盘符，确认本机可容纳缓存副本。旧版程序的测试目录宜使用本机短路径。
-2. 关闭这份便携 Arke 和打开的文件。先执行旧程序的 `.\adp.exe unmount`。若为协议 v2 便携实例，再运行 `.\adp.exe call pool.stop`。确认该目录的 adpd 已退出。另一个 Scoop 安装不参与升级。
+2. 关闭这份便携 Drive Pool 和打开的文件。先执行旧程序的 `.\adp.exe unmount`。若为协议 v2 便携实例，再运行 `.\adp.exe call pool.stop`。确认该目录的 adpd 已退出。另一个 Scoop 安装不参与升级。
 3. 在已核对的新版 ZIP 解压目录，使用本人管理员终端运行 `.\Install.ps1 -Service`。安装器取得旧会话锁、备份 SQLite、核对工作文件、保留原有缓存并建立独立服务副本。旧配置改名为 `config.pre-service.toml`。只在密钥交接完成后才允许联网。保留旧的 profile 和缓存，不得同时恢复旧后台。
 4. 核对 `status` 的 `pool`、`volume`、`accounts` 和 `pending`，检查 `doctor`。两账号升级权限后先只读比较目录投影，随后验证新样本。若目标盘符或 Google 身份不符，先停止写入。
-5. 已安装系统服务再次升级时，先关闭这份 Arke 和占用文件，保留系统服务运行。新包 `.\Install.ps1 -Service` 检查身份、队列、索引、程序哈希，按需更新。单独维护服务可用 `.\Install-Service.ps1 -Update`。桌面程序版本备份在本人数据目录的 `versions`，服务及索引备份在服务状态目录的 `versions`。
+5. 已安装系统服务再次升级时，先关闭这份 Drive Pool 和占用文件，保留系统服务运行。新包 `.\Install.ps1 -Service` 检查身份、队列、索引、程序哈希，按需更新。单独维护服务可用 `.\Install-Service.ps1 -Update`。桌面程序版本备份在本人数据目录的 `versions`，服务及索引备份在服务状态目录的 `versions`。
 
 ### 在原盘仍可用时预先授权
 
@@ -98,6 +98,6 @@ gh run list -R Doubi250/Arke --workflow adp.yml --limit 5
 
 ## 分发
 
-Arke 与本分支保留 AGPL-3.0 许可证和 NOTICE。包中附 Arke 的第三方声明、ADP 依赖声明、WinFsp 许可和原作者说明。WinFsp 独立安装。每个版本的源码对应发布标签及 `commit.txt`。发布包不携带个人 OAuth 客户端或账号信息，便携版不使用上游自动更新。
+Arke 与本分支保留 AGPL-3.0 许可证和 NOTICE。包中附 Drive Pool 的第三方声明、ADP 依赖声明、WinFsp 许可和原作者说明。WinFsp 独立安装。每个版本的源码对应发布标签及 `commit.txt`。发布包不携带个人 OAuth 客户端或账号信息，便携版不使用上游自动更新。
 
 WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos · https://github.com/winfsp/winfsp

@@ -7,7 +7,7 @@ $target = Join-Path $env:LOCALAPPDATA 'Programs\ArkeDrivePool'
 if ($WaitPid) {
     $parent=Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
     if ($parent) {
-        if ($parent.Path -ne "$target\arke.exe") {throw 'This is not the installed Arke cloud edition'}
+        if ($parent.Path -ne "$target\arke.exe") {throw 'This is not the installed Drive Pool executable'}
         $parent.WaitForExit(60000) | Out-Null
     }
 }
@@ -18,8 +18,8 @@ if ($service -and !$WhatIfPreference -and !([Security.Principal.WindowsPrincipal
     return
 }
 if ($env:ADP_HOME -or !(Test-Path -LiteralPath "$target\commit.txt")) {throw 'No standard user installation found'}
-if (!$PSCmdlet.ShouldProcess($target,'Remove Arke Drive Pool programs and shortcuts, keep profile, cache and portable settings')) {return}
-if (Get-Process arke -ErrorAction SilentlyContinue | Where-Object Path -eq "$target\arke.exe") {throw 'Close Arke Drive Pool first'}
+if (!$PSCmdlet.ShouldProcess($target,'Remove Drive Pool programs and shortcuts, keep profile, cache and portable settings')) {return}
+if (Get-Process arke -ErrorAction SilentlyContinue | Where-Object Path -eq "$target\arke.exe") {throw 'Close Drive Pool first'}
 if ($service) {
     $state=Join-Path $env:ProgramData 'ArkeDrivePool'
     $record=Get-Content -LiteralPath "$state\service.json" -Raw|ConvertFrom-Json
@@ -38,11 +38,27 @@ if ($service) {
     Get-Process adp -ErrorAction SilentlyContinue | Where-Object Path -eq "$target\adp.exe" | Wait-Process -Timeout 20
     Get-Process adpd -ErrorAction SilentlyContinue | Where-Object Path -eq "$target\adpd.exe" | Wait-Process -Timeout 90
 }
-foreach ($key in 'Startup','Programs') {
-    $path = Join-Path ([Environment]::GetFolderPath($key)) 'Arke Drive Pool.lnk'
-    if (Test-Path -LiteralPath $path) {
-        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
-        if ($link.WorkingDirectory -eq $target) {Remove-Item -LiteralPath $path}
+# Match the shortcuts shipped by this installer, including the old portable login command.
+function Test-DrivePoolShortcut($Link, [string]$Folder) {
+    if ($Link.WorkingDirectory -ne $target) {return $false}
+    $launch = "-NoProfile -WindowStyle Hidden -File ""$target\Open.ps1"""
+    if ($Folder -eq 'Startup') {
+        if ($Link.TargetPath -eq "$target\adp.exe" -and $Link.Arguments -eq 'mount') {return $true}
+        $launch += ' -ShellOnly'
+    } elseif ($Link.TargetPath -eq "$target\arke.exe") {
+        return !$Link.Arguments
+    }
+    return [IO.Path]::GetFileName($Link.TargetPath) -eq 'pwsh.exe' -and $Link.Arguments -eq $launch
+}
+$shell = New-Object -ComObject WScript.Shell
+foreach ($folder in 'Startup','Programs') {
+    $names = if ($folder -eq 'Startup') {'Arke Drive Pool.lnk'} else {'Drive Pool.lnk','Arke Drive Pool.lnk'}
+    foreach ($name in $names) {
+        $path = Join-Path ([Environment]::GetFolderPath($folder)) $name
+        if ((Test-Path -LiteralPath $path -PathType Leaf) -and
+            (Test-DrivePoolShortcut ($shell.CreateShortcut($path)) $folder)) {
+            Remove-Item -LiteralPath $path
+        }
     }
 }
 $list = Get-Content -LiteralPath "$target\SHA256FILES" | Where-Object {$_ -cmatch '^[0-9a-f]{64}  docs/[a-z0-9-]+\.md$'}

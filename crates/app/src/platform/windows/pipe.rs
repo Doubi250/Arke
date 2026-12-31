@@ -59,7 +59,7 @@ fn pipe_name() -> Vec<u16> {
         let key = dir.to_string_lossy().to_lowercase();
         format!("-p{:016x}", arke_core::hash::fnv1a(key.as_bytes()))
     });
-    let name = format!(r"\\.\pipe\arke{profile}{portable}.{session}.{user}");
+    let name = format!(r"\\.\pipe\drive-pool{profile}{portable}.{session}.{user}");
     arke_core::wide(name)
 }
 
@@ -621,7 +621,10 @@ mod tests {
 
     /// Each test uses its own pipe name so it never touches a running Arke.
     fn test_pipe(tag: &str) -> Vec<u16> {
-        arke_core::wide(format!(r"\\.\pipe\arke-test.{tag}.{}", std::process::id()))
+        arke_core::wide(format!(
+            r"\\.\pipe\drive-pool-test.{tag}.{}",
+            std::process::id()
+        ))
     }
 
     fn open_req(ms: u64) -> Request {

@@ -189,7 +189,7 @@ fn make_window() -> Option<HWND> {
     let class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
         hInstance: module.into(),
-        lpszClassName: w!("ArkeTray"),
+        lpszClassName: w!("Doubi250.DrivePool.Tray"),
         ..Default::default()
     };
     // Its result is ignored: registering again (the icon shown a second time) fails harmlessly,
@@ -206,8 +206,8 @@ fn make_window() -> Option<HWND> {
     let created = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
-            w!("ArkeTray"),
-            w!("Arke"),
+            w!("Doubi250.DrivePool.Tray"),
+            w!("Drive Pool"),
             WS_POPUP,
             0,
             0,
@@ -315,7 +315,11 @@ fn add_icon(hwnd: HWND) -> bool {
             })
             .unwrap_or_default(),
     };
-    for (slot, unit) in data.szTip.iter_mut().zip("Arke".encode_utf16()) {
+    for (slot, unit) in data
+        .szTip
+        .iter_mut()
+        .zip(super::app_id::DISPLAY_NAME.encode_utf16())
+    {
         *slot = unit;
     }
     // SAFETY: data's fields are valid for the call.

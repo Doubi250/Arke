@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Additional terms under section 7 of the license: see NOTICE.
 
-//! Arke's identity on the taskbar: its AppUserModelID, and what a pinned window starts (#589).
+//! Drive Pool's identity on the taskbar: its AppUserModelID, and what a pinned window starts (#589).
 //!
 //! Without one, Windows groups and pins a window by the process it belongs to and pins that
 //! process's command line. Windows opened later by the resident Arke belong to `arke.exe
@@ -12,7 +12,7 @@
 //! The process takes the same ID (its jump list is the one shown on that taskbar button), and so do
 //! the shortcuts Arke and its installer make, so a pin from the Start menu groups with the windows.
 //!
-//! The installed copy (the installer's) is `Koimsurai.Arke`; any other copy (portable, winget's,
+//! The base ID is `Doubi250.DrivePool`. Any other copy (portable, Scoop,
 //! a build) gets an ID of its own from where its exe is, so two copies don't share a taskbar
 //! button or a jump list, as before when Windows derived the ID from the exe path.
 //!
@@ -43,11 +43,11 @@ use windows::core::PCWSTR;
 
 use crate::types::WindowRef;
 
-/// The installed copy's ID (the installer's shortcuts carry it too, `installer/arke.iss`).
-pub const INSTALLED: &str = "Koimsurai.Arke";
+/// Drive Pool's taskbar ID, also the prefix used by portable and Scoop copies.
+pub const INSTALLED: &str = "Doubi250.DrivePool";
 
-/// What a relaunch shows: Arke's name.
-const DISPLAY_NAME: &str = "Arke";
+/// The name used for relaunch and the tray icon.
+pub(super) const DISPLAY_NAME: &str = "Drive Pool";
 
 /// The window properties Arke sets, the ID first.
 const KEYS: [PROPERTYKEY; 4] = [
@@ -191,16 +191,15 @@ pub fn label_window(window: WindowRef, id: &str, exe: &Path) {
     }
 }
 
-/// Gives the notification area icon's window `hwnd` the ID Arke's name: Windows says a notification
-/// is from the program with the ID, by its Start menu shortcut, and shows the ID itself where there
-/// is none, as for a portable copy ("Koimsurai.Arke.8a9d…"). Taken off by [`forget_window`]. UI
-/// thread.
+/// A portable copy has no installer shortcut naming its notifications. Give the
+/// tray window the base AppUserModelID, without the path hash or spaces. Removed
+/// by [`forget_window`] on the UI thread.
 pub(crate) fn name_notifier(hwnd: isize) {
     if LABELED.lock().contains(&hwnd) {
         return;
     }
     let result = store_of(hwnd).and_then(|store| {
-        let value = crate::windows::jumplist::string_variant(DISPLAY_NAME)
+        let value = crate::windows::jumplist::string_variant(INSTALLED)
             .ok_or_else(|| windows::core::Error::from(E_OUTOFMEMORY))?;
         let key = PKEY_AppUserModel_ID;
         // SAFETY: a COM call on the window's store; key and value outlive it.
@@ -208,7 +207,7 @@ pub(crate) fn name_notifier(hwnd: isize) {
     });
     match result {
         Ok(()) => LABELED.lock().push(hwnd),
-        Err(err) => log::info!("notifications go by Arke's AppUserModelID: {err}"),
+        Err(err) => log::info!("notifications go by the process AppUserModelID: {err}"),
     }
 }
 
@@ -575,6 +574,7 @@ mod tests {
         make_link(&link("folder.lnk"), &exe, r#""C:\Work""#, None);
         make_link(&link("current.lnk"), &exe, "", Some(INSTALLED));
         make_link(&link("other.lnk"), &other, "--background", None);
+        make_link(&link("original.lnk"), &other, "", Some("Koimsurai.Arke"));
         let other_written = std::fs::metadata(link("other.lnk"))
             .unwrap()
             .modified()
@@ -586,6 +586,7 @@ mod tests {
             "folder.lnk",
             "current.lnk",
             "other.lnk",
+            "original.lnk",
         ]
         .map(link);
         let flags = |args: &str| args.trim() == "--background";
@@ -616,6 +617,7 @@ mod tests {
             (String::new(), "--background".to_owned()),
             "another program's shortcut is not changed"
         );
+        assert_eq!(read_link(&link("original.lnk")).0, "Koimsurai.Arke");
         let still = std::fs::metadata(link("other.lnk"))
             .unwrap()
             .modified()
@@ -627,17 +629,17 @@ mod tests {
     }
 
     #[test]
-    fn the_installed_copy_has_the_installers_id() {
+    fn the_installed_copy_has_the_drive_pool_id() {
         assert_eq!(
             for_exe(Path::new(r"C:\Program Files\Arke\arke.exe"), true),
-            "Koimsurai.Arke"
+            "Doubi250.DrivePool"
         );
     }
 
     #[test]
     fn another_copy_has_an_id_of_its_own_from_its_path() {
         let portable = for_exe(Path::new(r"D:\Tools\Arke\arke.exe"), false);
-        assert!(portable.starts_with("Koimsurai.Arke."), "{portable}");
+        assert!(portable.starts_with("Doubi250.DrivePool."), "{portable}");
         assert_ne!(portable, INSTALLED);
         assert_eq!(
             portable,

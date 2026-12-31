@@ -16,7 +16,7 @@ use std::{
 #[derive(Parser)]
 #[command(
     version,
-    about = "Arke Drive Pool · Windows user-session Google Drive storage",
+    about = "Drive Pool · Windows user-session Google Drive storage",
     after_help = "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\nhttps://github.com/winfsp/winfsp"
 )]
 struct Cli {
