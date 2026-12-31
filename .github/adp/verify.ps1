@@ -43,7 +43,7 @@ if (!$Repackage) {
     try { cargo build --release --locked --bins } finally { Pop-Location }
     cargo build --release --locked -p arke-app --bin arke
 }
-$name = "arke-drive-pool-$env:ARKE_VERSION-windows-x64"
+$name = "drive-pool-$env:ARKE_VERSION-windows-x64"
 $out = (New-Item -ItemType Directory -Force -Path dist/adp).FullName
 if (Get-ChildItem -LiteralPath $out -File) {throw 'Use an empty dist/adp for packaging'}
 $dir = (New-Item -ItemType Directory -Path (Join-Path 'dist' ("stage-" + [guid]::NewGuid()))).FullName
@@ -77,21 +77,24 @@ $files = Get-ChildItem -File -Recurse -LiteralPath $bin | Sort-Object FullName |
 $unpack = "$dir/验收"
 [IO.Compression.ZipFile]::ExtractToDirectory("$out/$name.zip",$unpack)
 $packed = "$unpack/$name"
-if ((Get-Item "$packed/arke.exe").VersionInfo.ProductVersion -cne $env:ARKE_VERSION) {throw 'Unexpected Arke version resource'}
+if ((Get-Item "$packed/arke.exe").VersionInfo.ProductVersion -cne $env:ARKE_VERSION) {throw 'Unexpected Drive Pool version resource'}
 & ./adp/tests/mount.ps1 -Bin $packed
 $hash = (Get-FileHash "$out/$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
 [IO.File]::WriteAllText("$out/SHA256SUMS","$hash  $name.zip`n")
 $validation = if ($env:TAG -like 'adp-ci-*') {
-    '这是自动构建的 CI 预发布包。已执行 Arke 回归、模拟多账号、真实 WinFsp 挂载及 Windows 服务升级和回退测试。此通道不含实号授权、开机时序与设备性能审核。'
+    '这是自动构建的 CI 预发布包。已执行文件管理器回归、模拟多账号、真实 WinFsp 挂载及 Windows 服务升级和回退测试。此通道不含实号授权、开机时序与设备性能审核。'
 } else {
-    '自动验证覆盖 Arke 回归、ADP 的模拟账号和真实 WinFsp 盘符。个人 Google 授权、冷启动与实际性能在受控设备上另行验证，按同一提交和 ZIP 摘要审核。'
+    '自动验证覆盖文件管理器回归、模拟账号和真实 WinFsp 盘符。个人 Google 授权、冷启动与实际性能在受控设备上另行验证，按同一提交和 ZIP 摘要审核。'
 }
+$modified = (git show -s --format=%cs HEAD).Trim()
 @"
-Windows x64 · Based on Koimsurai/Arke v$base · AGPL-3.0 · [Source](https://github.com/Doubi250/Arke/tree/$head)
+## Drive Pool $env:ARKE_VERSION · Windows x64
+
+Drive Pool 是基于 [Arke v$base](https://github.com/Koimsurai/Arke/releases/tag/v$base) 的独立修改版，由 Doubi250 维护。修改日期为 $modified。[本版源码](https://github.com/Doubi250/Arke/tree/$head) · AGPL-3.0
 
 个人维护的预发布版，适合小范围试用。将 2–4 个独立 Google Drive 账号映射到同一个盘符。升级前请先备份本地待传内容和索引，逐个核对 Google 授权及文件权限。功能、服务安装方式和访问边界以随包文档为准。
 
-默认在“设备和驱动器”显示 Google Drive (G:)。Arke 设置可管理账号、分配、缓存、访问权限和挂载。授予完整 Drive 权限后，修改及删除会影响原件，已同步文件移入账号的云端回收站。未获完整权限时原有文件的操作受限。
+默认在“设备和驱动器”显示 Google Drive (G:)。在 Drive Pool 设置中可管理账号、分配、缓存、访问权限和挂载。授予完整 Drive 权限后，修改及删除会影响原件，已同步文件移入账号的云端回收站。未获完整权限时原有文件的操作受限。
 
 核对 SHA256SUMS，安装 PowerShell 7.4+ 和 WinFsp 2.2，解压并阅读 README.md。需要登录前挂载时，在管理员终端运行 ./Install.ps1 -Service。旧版用户须先停止旧挂载并按升级手册备份，逐个确认 Google 授权。便携数据与原版隔离，未启用上游自动更新。此包未进行 Authenticode 签名。
 

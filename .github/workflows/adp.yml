@@ -299,13 +299,13 @@ jobs:
             [[ "$REPORT" =~ ^[0-9a-f]{64}$ ]]
             printf '\n[验收流程](%s/%s/actions/runs/%s) · 本机验收摘要 SHA-256 `%s`\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$REPORT" >> packages/RELEASE.md
             git push --atomic origin "$SHA:refs/heads/$TARGET" "$SHA:refs/tags/$TAG"
-            gh release create "$TAG" packages/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "Arke Drive Pool $TAG · Windows x64" --notes-file packages/RELEASE.md
+            gh release create "$TAG" packages/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "Drive Pool $TAG · Windows x64" --notes-file packages/RELEASE.md
           elif [[ "$MODE" == sync ]]; then
             test "$TAG" = "adp-ci-$UPSTREAM-0"
-            test -f "packages/arke-drive-pool-${UPSTREAM#v}-adp.0-windows-x64.zip"
+            test -f "packages/drive-pool-${UPSTREAM#v}-adp.0-windows-x64.zip"
             printf '\n[Automated Windows CI](%s/%s/actions/runs/%s) · [Upstream %s](https://github.com/Koimsurai/Arke/releases/tag/%s) · ZIP SHA-256 %s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$UPSTREAM" "$UPSTREAM" "$DIGEST" >> packages/RELEASE.md
             git push origin "$SHA:refs/heads/$TARGET"
-            gh release create "$TAG" packages/* --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --latest=false --title "Arke Drive Pool CI · $UPSTREAM · Windows x64" --notes-file packages/RELEASE.md
+            gh release create "$TAG" packages/* --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --latest=false --title "Drive Pool CI · $UPSTREAM · Windows x64" --notes-file packages/RELEASE.md
           else
             git push origin "$SHA:refs/heads/$TARGET"
           fi
