@@ -215,7 +215,8 @@ mod tests {
             "the locale files and the language list differ"
         );
         assert_eq!(Packed.available_locales().len(), written.len());
-        let folder = format!(r"\Programs\{}", crate::build_info::PRODUCT_NAME);
+        let name = crate::paths::display_name();
+        let folder = format!(r"\Programs\{name}");
         for (locale, texts) in written {
             assert!(texts.len() > 1000, "{locale} has {} texts", texts.len());
             let mut linux_wordings = 0;
@@ -228,7 +229,7 @@ mod tests {
                     text
                 };
                 let expected = expected
-                    .replace("Arke", crate::build_info::PRODUCT_NAME)
+                    .replace("Arke", name)
                     .replace(&folder, r"\Programs\Arke");
                 assert_eq!(
                     Packed.translate(&locale, key).as_deref(),

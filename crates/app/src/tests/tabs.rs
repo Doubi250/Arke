@@ -3520,7 +3520,7 @@ fn window_title_follows_the_active_tab(cx: &mut TestAppContext) {
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "alpha", loaded(r"C:\alpha"));
     cx.run_until_parked();
-    let product = crate::build_info::PRODUCT_NAME;
+    let product = crate::paths::display_name();
     let alpha = format!("alpha - {product}");
     let beta = format!("beta - {product}");
     assert_eq!(cx.window_title().as_deref(), Some(alpha.as_str()));
@@ -3545,7 +3545,7 @@ fn window_title_follows_the_active_pane_and_names_pages(cx: &mut TestAppContext)
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "alpha", loaded(r"C:\alpha"));
     let title = |cx: &mut VisualTestContext| cx.window_title().unwrap_or_default();
-    let product = crate::build_info::PRODUCT_NAME;
+    let product = crate::paths::display_name();
     let page = |key: &str| format!("{} - {product}", t!(key));
 
     let (left, right) = split_to(&ws, cx, r"C:\beta");

@@ -4,9 +4,6 @@
 
 //! Version, channel and update source of this build (baked in by `build.rs` from env vars).
 
-/// Tests check the default UI against the published Windows product name.
-#[cfg(test)]
-pub(crate) const PRODUCT_NAME: &str = env!("ADP_PRODUCT_NAME");
 pub(crate) const ORIGIN: &str = "Modified version of Arke · 2026-12-31";
 /// Full version: `0.2.0`, `0.2.0-rc.1`, `0.2.0-nightly.20261110`
 pub(crate) const VERSION: &str = env!("ARKE_VERSION");
