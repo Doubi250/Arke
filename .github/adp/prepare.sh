@@ -29,7 +29,12 @@ merge_into_candidate() {
   local rc=0
   git -c core.hooksPath=/dev/null merge --no-ff --no-commit --no-edit "$rev" || rc=$?
   git rev-parse --verify MERGE_HEAD >/dev/null
-  if [[ "$external" == yes ]] && ! git diff --quiet "$base" -- .github/workflows; then
+  if [[ "$external" == yes ]] && ! git diff --cached --quiet "$base" -- .github/workflows; then
+    # Restore cannot remove unmerged paths absent from the base (modify/delete).
+    # Collapse their index stages before restoring the fork's complete workflow tree.
+    if [[ -n "$(git ls-files -u -- .github/workflows)" ]]; then
+      git add -u -- .github/workflows
+    fi
     git restore --source="$base" --staged --worktree -- .github/workflows
   fi
   if (( rc > 1 )) || [[ -n "$(git ls-files -u)" ]]; then

@@ -137,3 +137,63 @@ for defect in missing duplicate; do
   if git show-ref --verify --quiet refs/heads/adp-verified; then exit 16; fi
 done
 echo 'Verified old, versionless and mixed local crates, registry isolation, no-op and fail-closed lock alignment.'
+
+# Upstream changed a workflow the fork deleted, and deleted one the fork changed.
+# Include ordinary edits, additions, deletions and a content conflict in the same merge.
+git checkout -q --detach lock-base
+mkdir -p .github/workflows
+for name in labels release ci build obsolete; do
+  echo "$name" > ".github/workflows/$name.yml"
+done
+echo original > app.rs
+git add .github app.rs
+git commit -qm 'Shared workflows and application'
+git checkout -qb workflow-base
+git rm -q .github/workflows/labels.yml
+echo trusted > .github/workflows/release.yml
+echo trusted > .github/workflows/ci.yml
+echo fork > app.rs
+git commit -qam 'Fork workflows and application'
+git checkout -q --detach HEAD^
+git rm -q .github/workflows/{release,obsolete}.yml
+for name in labels ci build new; do
+  echo upstream > ".github/workflows/$name.yml"
+done
+echo 'version = "0.15.2"' > Cargo.toml
+git add .github Cargo.toml
+git commit -qm 'Upstream release with workflow changes'
+git tag v0.15.2
+git checkout -q --detach workflow-base
+SOURCE=v0.15.2 TARGET=adp/stable bash local-prepare.sh
+git merge-base --is-ancestor v0.15.2 HEAD
+git diff --exit-code workflow-base HEAD -- .github/workflows
+test -z "$(git status --porcelain -- .github)"
+git bundle verify verified.bundle
+git branch -D adp-verified
+
+git checkout -q --detach v0.15.2
+echo upstream > app.rs
+git commit -qam 'Conflicting program change'
+git tag v0.15.3
+git checkout -q --detach workflow-base
+mkdir blocked
+rc=0
+RUNNER_TEMP="$work/blocked" SOURCE=v0.15.3 TARGET=adp/stable bash local-prepare.sh > conflict.log || rc=$?
+test "$rc" = 4
+grep -Fx app.rs conflict.log
+test "$(git rev-parse HEAD)" = "$(git rev-parse workflow-base)"
+test -z "$(git status --porcelain --untracked-files=no)"
+
+git checkout -q --detach v0.15.2
+mkdir -p .github/adp
+echo changed > .github/adp/gate.py
+git add .github/adp
+git commit -qm 'Upstream tries to change verification'
+git tag v0.15.4
+git checkout -q --detach workflow-base
+rc=0
+RUNNER_TEMP="$work/blocked" SOURCE=v0.15.4 TARGET=adp/stable bash local-prepare.sh || rc=$?
+test "$rc" = 5
+test ! -e blocked/verified.bundle
+if git show-ref --verify --quiet refs/heads/adp-verified; then exit 17; fi
+echo 'Verified upstream workflow isolation, application conflict abort and review code protection.'
