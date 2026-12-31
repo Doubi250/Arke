@@ -48,15 +48,32 @@ pub(crate) fn unpack(packed: &[u8]) -> String {
 }
 
 /// `packed`'s NUL-separated texts. They are used for as long as Arke runs.
-fn table(packed: &[u8]) -> Vec<&'static str> {
-    let text: &'static str = Box::leak(unpack(packed).into_boxed_str());
+fn table(text: String) -> Vec<&'static str> {
+    let text: &'static str = Box::leak(text.into_boxed_str());
     text.split('\0').collect()
+}
+
+/// Substitute the application name in the original UI templates only. Paths in
+/// the templates keep their installation names and interpolation happens later.
+fn with_display_name(templates: &str, name: &str) -> String {
+    let mut out = String::with_capacity(templates.len());
+    let mut start = 0;
+    for (at, matched) in templates.match_indices("Arke") {
+        if templates[..at].ends_with(['\\', '/']) {
+            continue;
+        }
+        out.push_str(&templates[start..at]);
+        out.push_str(name);
+        start = at + matched.len();
+    }
+    out.push_str(&templates[start..]);
+    out
 }
 
 /// Each key's place in the languages' tables.
 fn places() -> &'static HashMap<&'static str, usize> {
     static PLACES: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
-    PLACES.get_or_init(|| table(KEYS).into_iter().zip(0..).collect())
+    PLACES.get_or_init(|| table(unpack(KEYS)).into_iter().zip(0..).collect())
 }
 
 /// What a key ends in when its text is the Linux wording of the key without it. Linux desktops
@@ -93,7 +110,10 @@ fn language(locale: &str) -> Option<&'static [&'static str]> {
     static TABLES: [OnceLock<Vec<&'static str>>; LANGUAGES.len()] =
         [const { OnceLock::new() }; LANGUAGES.len()];
     let at = LANGUAGES.iter().position(|(name, _)| *name == locale)?;
-    Some(TABLES[at].get_or_init(|| table(LANGUAGES[at].1)))
+    Some(TABLES[at].get_or_init(|| {
+        let templates = unpack(LANGUAGES[at].1);
+        table(with_display_name(&templates, crate::paths::display_name()))
+    }))
 }
 
 /// The text of a key in the language shown: `t!("menu.open")`, or with what it leaves open filled
@@ -168,6 +188,17 @@ mod tests {
     use rust_i18n::Backend as _;
 
     use super::*;
+
+    #[test]
+    fn naming_the_app_preserves_paths_and_values_in_the_translation() {
+        let template = r"Open %{file} in Arke (%LOCALAPPDATA%\Programs\Arke)";
+        let named = with_display_name(template, "My Files");
+        let file = r"C:\Arke\Arke notes.txt".to_owned();
+        assert_eq!(
+            rust_i18n::replace_patterns(&named, &["file"], &[file]),
+            r"Open C:\Arke\Arke notes.txt in My Files (%LOCALAPPDATA%\Programs\Arke)"
+        );
+    }
 
     /// Only the product name changes in the packed translations. Keep paths as written.
     #[test]

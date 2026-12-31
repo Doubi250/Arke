@@ -584,7 +584,7 @@ fn open_workspace_window(
             // The title bar is drawn by us (the frame's top bar); the system keeps only the border
             // and snap layouts.
             titlebar: Some(TitlebarOptions {
-                title: Some(crate::build_info::PRODUCT_NAME.into()),
+                title: Some(crate::paths::display_name().into()),
                 appears_transparent: true,
                 ..Default::default()
             }),

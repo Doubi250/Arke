@@ -13,13 +13,28 @@ use gpui::{AnyElement, Image, ImageFormat, IntoElement, ParentElement, Styled, d
 
 use crate::theme;
 
-static SMALL: LazyLock<Arc<Image>> =
-    LazyLock::new(|| png(include_bytes!("../assets/brand/drive-pool-32.png")));
-static LARGE: LazyLock<Arc<Image>> =
-    LazyLock::new(|| png(include_bytes!("../assets/brand/drive-pool-96.png")));
+static SMALL: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    png(
+        "app-32.png",
+        include_bytes!("../assets/brand/drive-pool-32.png"),
+    )
+});
+static LARGE: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    png(
+        "app-96.png",
+        include_bytes!("../assets/brand/drive-pool-96.png"),
+    )
+});
 
-fn png(bytes: &'static [u8]) -> Arc<Image> {
-    Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
+fn png(name: &str, bundled: &'static [u8]) -> Arc<Image> {
+    let bytes = crate::paths::custom_icon()
+        .and_then(|icon| {
+            std::fs::read(icon.with_file_name(name))
+                .inspect_err(|e| log::warn!("reading local {name}: {e}"))
+                .ok()
+        })
+        .unwrap_or_else(|| bundled.to_vec());
+    Arc::new(Image::from_bytes(ImageFormat::Png, bytes))
 }
 
 /// Sidebar mark: 16 px, centered on the sidebar's icon column (the Home row and the tree icons

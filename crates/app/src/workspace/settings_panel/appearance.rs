@@ -95,10 +95,7 @@ pub(super) fn dark_style(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyEle
 
 pub(super) fn file_icons_options() -> [(FileIcons, Cow<'static, str>); 2] {
     [
-        (
-            FileIcons::Arke,
-            Cow::Borrowed(crate::build_info::PRODUCT_NAME),
-        ),
+        (FileIcons::Arke, Cow::Borrowed(crate::paths::display_name())),
         (FileIcons::System, t!("settings.file_icons_system")),
     ]
 }

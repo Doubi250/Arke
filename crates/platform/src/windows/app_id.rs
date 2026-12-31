@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 use arke_core::wide;
 use parking_lot::Mutex;
-use windows::Win32::Foundation::{E_OUTOFMEMORY, HWND, PROPERTYKEY};
+use windows::Win32::Foundation::{E_OUTOFMEMORY, HWND, LPARAM, PROPERTYKEY, WPARAM};
 use windows::Win32::Storage::EnhancedStorage::{
     PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
     PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
@@ -39,15 +39,16 @@ use windows::Win32::Storage::EnhancedStorage::{
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{IShellLinkW, SetCurrentProcessExplicitAppUserModelID};
-use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_LOADFROMFILE, LoadImageW,
+    SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
+};
+use windows::core::{Owned, PCWSTR};
 
 use crate::types::WindowRef;
 
 /// Drive Pool's taskbar ID, also the prefix used by portable and Scoop copies.
 pub const INSTALLED: &str = "Doubi250.DrivePool";
-
-/// The name used for relaunch and the tray icon.
-pub(super) const DISPLAY_NAME: &str = "Drive Pool";
 
 /// The window properties Arke sets, the ID first.
 const KEYS: [PROPERTYKEY; 4] = [
@@ -86,9 +87,81 @@ pub fn relaunch_command(exe: &Path) -> String {
     format!("\"{}\"", exe.display())
 }
 
-/// The icon a pinned window shows: the exe's own.
-fn icon_resource(exe: &Path) -> String {
-    format!("{},0", exe.display())
+/// The icon a pinned window shows, from an ICO file or the program's resources.
+fn icon_resource(file: &Path) -> String {
+    format!("{},0", file.display())
+}
+
+struct WindowIcons {
+    file: &'static Path,
+    large: Owned<HICON>,
+    small: Owned<HICON>,
+}
+
+impl WindowIcons {
+    fn load(file: &'static Path) -> windows::core::Result<Self> {
+        let path = wide(file);
+        let load = |metric| -> windows::core::Result<Owned<HICON>> {
+            // SAFETY: reads the system's icon size without taking pointers.
+            let size = unsafe { GetSystemMetrics(metric) };
+            // SAFETY: path is a NUL-terminated file name and outlives the call.
+            let handle = unsafe {
+                LoadImageW(
+                    None,
+                    PCWSTR(path.as_ptr()),
+                    IMAGE_ICON,
+                    size,
+                    size,
+                    LR_LOADFROMFILE,
+                )
+            }?;
+            // SAFETY: IMAGE_ICON without LR_SHARED gives us one icon to destroy.
+            Ok(unsafe { Owned::new(HICON(handle.0)) })
+        };
+        Ok(Self {
+            file,
+            large: load(SM_CXICON)?,
+            small: load(SM_CXSMICON)?,
+        })
+    }
+}
+
+thread_local! {
+    // WM_SETICON borrows the handles for the life of the window. All windows of
+    // the UI thread share one pair, released when that thread exits.
+    static ICONS: Option<WindowIcons> = crate::paths::custom_icon().and_then(|file| {
+        WindowIcons::load(file)
+            .inspect_err(|err| log::warn!("could not load custom window icon: {err}"))
+            .ok()
+    });
+}
+
+/// Icon for the taskbar's relaunch command and its New window task.
+pub(super) fn icon_file(exe: &Path) -> &Path {
+    ICONS.with(|icons| icons.as_ref().map_or(exe, |icons| icons.file))
+}
+
+/// The tray copies the icon on this thread before returning to its caller.
+pub(super) fn tray_icon() -> Option<HICON> {
+    ICONS.with(|icons| icons.as_ref().map(|icons| *icons.small))
+}
+
+fn set_window_icons(hwnd: isize) {
+    ICONS.with(|icons| {
+        let Some(icons) = icons else { return };
+        for (kind, icon) in [(ICON_BIG, *icons.large), (ICON_SMALL, *icons.small)] {
+            // SAFETY: this is our live window on the UI thread. The icons stay
+            // in ICONS; the previous icon belongs to the window class or ICONS.
+            unsafe {
+                SendMessageW(
+                    HWND(hwnd as *mut _),
+                    WM_SETICON,
+                    Some(WPARAM(kind as usize)),
+                    Some(LPARAM(icon.0 as isize)),
+                )
+            };
+        }
+    });
 }
 
 /// Gives this process the ID `id`, before it opens a window or writes its jump list. Logged
@@ -159,6 +232,7 @@ fn store_of(hwnd: isize) -> windows::core::Result<IPropertyStore> {
 /// `exe`: pinned, it starts a plain `arke.exe` with its icon. UI thread.
 pub fn label_window(window: WindowRef, id: &str, exe: &Path) {
     let hwnd = window.raw();
+    set_window_icons(hwnd);
     let store = match store_of(hwnd) {
         Ok(store) => store,
         Err(err) => {
@@ -170,8 +244,8 @@ pub fn label_window(window: WindowRef, id: &str, exe: &Path) {
     let texts = [
         id.to_owned(),
         relaunch_command(exe),
-        DISPLAY_NAME.to_owned(),
-        icon_resource(exe),
+        crate::paths::display_name().to_owned(),
+        icon_resource(icon_file(exe)),
     ];
     for ((key, text), name) in KEYS.iter().zip(texts).zip(KEY_NAMES) {
         let Some(value) = crate::windows::jumplist::string_variant(&text) else {

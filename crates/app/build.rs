@@ -129,14 +129,9 @@ fn pack_interface_texts(manifest: &Path) {
         let mut texts = keys
             .iter()
             .map(|key| texts.get(*key).map_or("\u{1}", String::as_str));
-        // Keep upstream translations intact. Only brand the UI strings, before
-        // interpolation, preserving the literal Windows installation path.
-        let branded = joined(&mut texts)
-            .split(r"\Arke")
-            .map(|part| part.replace("Arke", PRODUCT_NAME))
-            .collect::<Vec<_>>()
-            .join(r"\Arke");
-        pack(&name, &branded);
+        // Keep the templates intact. Each language gets its local display name
+        // once when it is first unpacked (texts.rs).
+        pack(&name, &joined(&mut texts));
         let _ = writeln!(
             code,
             "    ({language:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}\")) as &[u8]),"

@@ -506,7 +506,7 @@ impl WelcomePage {
             ("welcome-icons", Group::Icons, t!("settings.file_icons")),
             // The app's name, the same in every language.
             [
-                Cow::Borrowed(crate::build_info::PRODUCT_NAME),
+                Cow::Borrowed(crate::paths::display_name()),
                 t!("settings.file_icons_system"),
             ],
             FILE_ICONS.iter().position(|i| *i == s.file_icons),

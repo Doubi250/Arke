@@ -166,6 +166,55 @@ pub fn local_dir() -> Option<PathBuf> {
     local_dir_in(portable_dir())
 }
 
+/// Optional, machine-local appearance files. Keep them outside the package so
+/// changing a shortcut or icon never changes the hashes of a verified build.
+fn appearance_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        if cfg!(windows) && !cfg!(test) && !is_portable() {
+            local_dir().map(|dir| dir.join("drive-pool-appearance"))
+        } else {
+            None
+        }
+    })
+    .as_deref()
+}
+
+fn valid_name(value: &str) -> Option<&str> {
+    let name = value.trim();
+    // Locale templates use control characters as separators and %{...} as parameters.
+    (!name.is_empty() && !name.chars().any(char::is_control) && !name.contains("%{"))
+        .then_some(name)
+}
+
+/// Local UI label. The package and its Windows identity stay the same.
+pub fn display_name() -> &'static str {
+    static NAME: OnceLock<Option<String>> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let path = appearance_dir()?.join("name.txt");
+        match std::fs::read_to_string(&path) {
+            Ok(value) => valid_name(&value).map(str::to_owned),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                log::warn!("reading local display name: {e}");
+                None
+            }
+        }
+    })
+    .as_deref()
+    .unwrap_or("Drive Pool")
+}
+
+/// Local icon for the Windows shell and the adjacent PNGs used inside the app.
+pub fn custom_icon() -> Option<&'static Path> {
+    static ICON: OnceLock<Option<PathBuf>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        let file = appearance_dir()?.join("app.ico");
+        file.is_file().then_some(file)
+    })
+    .as_deref()
+}
+
 /// Every folder Arke keeps its own files in (roaming, local, cache; one `data` folder when
 /// portable), each once: what Arke writes there while it runs is left out of the search index.
 pub fn own_dirs() -> Vec<PathBuf> {
@@ -287,6 +336,14 @@ pub fn remote_cache_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_name_cannot_split_locale_tables_or_inject_parameters() {
+        assert_eq!(valid_name("  Example Drive\n"), Some("Example Drive"));
+        for invalid in ["  ", "a\0b", "a\u{1}b", "a%{name}"] {
+            assert_eq!(valid_name(invalid), None);
+        }
+    }
 
     /// The files sit under the right root, with the names other code and the uninstaller know.
     /// Nothing is written, and the assertions hold for any value of the variables, so no test

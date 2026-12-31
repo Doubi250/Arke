@@ -180,7 +180,7 @@ fn connection() -> io::Result<Connection> {
     ACTIVE.read().clone().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotConnected,
-            format!("{} is offline", crate::build_info::PRODUCT_NAME),
+            format!("{} is offline", crate::paths::display_name()),
         )
     })
 }
@@ -758,7 +758,7 @@ pub(crate) fn diagnostic(query: Option<&str>) -> Vec<u8> {
             Err(e) => json!({"v":1,"error":e.to_string()}),
         }
     } else {
-        json!({"v":1,"error":"No mounted Arke Drive Pool. Run adp mount."})
+        json!({"v":1,"error":format!("No mounted {}. Run adp mount.", crate::paths::display_name())})
     };
     reply.to_string().into_bytes()
 }

@@ -618,7 +618,7 @@ impl Workspace {
     /// The window's title: the active tab's folder or page, as the taskbar and tools that read
     /// window titles (Listary, AutoHotkey) see it.
     pub(crate) fn window_title(&self, cx: &App) -> String {
-        let product = crate::build_info::PRODUCT_NAME;
+        let product = crate::paths::display_name();
         let view = self.active_view();
         let page = self
             .page_title(view.entity_id())

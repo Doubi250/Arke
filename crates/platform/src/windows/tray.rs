@@ -202,12 +202,14 @@ fn make_window() -> Option<HWND> {
     TASKBAR_CREATED.store(taskbar_created, Ordering::Relaxed);
     // Top-level, for the broadcast above (see the module docs). Never shown, and a tool window, so
     // it stays out of the taskbar and Alt+Tab.
-    // SAFETY: on the UI thread, a window of the class registered above.
+    let title = wide(crate::paths::display_name());
+    // SAFETY: on the UI thread, a window of the class registered above. The title is
+    // NUL-terminated and lives through the call.
     let created = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             w!("Doubi250.DrivePool.Tray"),
-            w!("Drive Pool"),
+            PCWSTR(title.as_ptr()),
             WS_POPUP,
             0,
             0,
@@ -286,7 +288,8 @@ fn add_icon(hwnd: HWND) -> bool {
     // a pointer. LoadImageW without LR_SHARED makes a new icon each time (every re-add after an
     // Explorer restart too), so it is owned here; the shell keeps its own copy on NIM_ADD, so
     // it is destroyed once that call returns.
-    let loaded = module.and_then(|module| {
+    let custom = super::app_id::tray_icon();
+    let loaded = module.filter(|_| custom.is_none()).and_then(|module| {
         // SAFETY: as above; module is this exe.
         let image = unsafe {
             LoadImageW(
@@ -304,8 +307,8 @@ fn add_icon(hwnd: HWND) -> bool {
             unsafe { Owned::new(HICON(h.0)) }
         })
     });
-    data.hIcon = match &loaded {
-        Some(icon) => **icon,
+    data.hIcon = match custom.or_else(|| loaded.as_deref().copied()) {
+        Some(icon) => icon,
         // LoadIconW returns a shared icon, which must not be destroyed.
         None => module
             .and_then(|module| {
@@ -315,13 +318,7 @@ fn add_icon(hwnd: HWND) -> bool {
             })
             .unwrap_or_default(),
     };
-    for (slot, unit) in data
-        .szTip
-        .iter_mut()
-        .zip(super::app_id::DISPLAY_NAME.encode_utf16())
-    {
-        *slot = unit;
-    }
+    fill(&mut data.szTip, crate::paths::display_name());
     // SAFETY: data's fields are valid for the call.
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &raw const data) }.as_bool();
     // The shell has copied the icon (or failed); ours is no longer needed.
@@ -470,8 +467,8 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{
-        GA_PARENT, GWL_EXSTYLE, GetAncestor, GetDesktopWindow, GetWindowLongW, IsWindowVisible,
-        WS_EX_TOOLWINDOW,
+        GA_PARENT, GWL_EXSTYLE, GetAncestor, GetDesktopWindow, GetWindowLongW, GetWindowTextW,
+        IsWindowVisible, WS_EX_TOOLWINDOW,
     };
 
     use super::{fill, make_window, remove};
@@ -490,7 +487,12 @@ mod tests {
         let visible = unsafe { IsWindowVisible(window) }.as_bool();
         // SAFETY: as above.
         let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) }.cast_unsigned();
+        let expected = arke_core::wide(crate::paths::display_name());
+        let mut title = vec![0u16; expected.len() + 1];
+        // SAFETY: the window is live and the buffer is writable for its full length.
+        let len = unsafe { GetWindowTextW(window, &mut title) };
         remove();
+        assert_eq!(&title[..=len as usize], expected);
         assert_eq!(parent, desktop, "top-level, not message-only");
         assert!(!visible);
         assert_ne!(style & WS_EX_TOOLWINDOW.0, 0, "a tool window");

@@ -200,7 +200,7 @@ pub fn update(
     // SAFETY: as above.
     let tasks: IObjectCollection =
         unsafe { CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER) }?;
-    let exe_icon = exe.display().to_string();
+    let exe_icon = super::app_id::icon_file(&exe).display().to_string();
     let title = labels.new_window;
     let args = labels.new_window_args;
     // SAFETY: as above.

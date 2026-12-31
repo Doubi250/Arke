@@ -188,7 +188,7 @@ fn environment() -> String {
     };
     format!(
         "- {}: {}\n- {label}: {}\n- Installed from: {}\n- Locale: {}\n",
-        build_info::PRODUCT_NAME,
+        crate::paths::display_name(),
         build_info::describe(),
         system_version(),
         installed_from(crate::update::package_manager()),
@@ -235,7 +235,7 @@ fn settings_summary(s: &Settings) -> String {
 fn shell_integration(s: &Settings, with_registry: bool) -> String {
     let mut out = format!(
         "- open folders in {} {}, Win+E too {}, single window {}\n",
-        build_info::PRODUCT_NAME,
+        crate::paths::display_name(),
         s.open_folders_in_arke,
         s.win_e_opens_arke,
         s.single_window

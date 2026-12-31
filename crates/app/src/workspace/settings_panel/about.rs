@@ -171,7 +171,7 @@ fn about_header() -> AnyElement {
                     div()
                         .text_size(theme::fs_20())
                         .font_weight(theme::FW_STRONG)
-                        .child(readable(crate::build_info::PRODUCT_NAME)),
+                        .child(readable(crate::paths::display_name())),
                 )
                 .child(
                     div()
