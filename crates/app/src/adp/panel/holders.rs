@@ -1,5 +1,5 @@
 //! Local Windows inspection runs under the desktop user's identity.
-use super::{Context, Panel, div, heading, hint, row, t, theme, work};
+use super::{Context, Panel, div, heading, hint, row, theme, work};
 use crate::{platform::SystemShell, shell::Shell as _};
 use arke_platform::{file_holders, types::Holder};
 use gpui::prelude::*;

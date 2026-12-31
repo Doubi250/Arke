@@ -255,7 +255,7 @@ impl FilterPage for Panel {
     fn search_scope(&self) -> (Icon, SharedString) {
         (Icon::CloudSyncing, t!("adp.transfers").into_owned().into())
     }
-    fn search_placeholder(&self) -> SharedString {
+    fn search_placeholder(&self, _: &gpui::App) -> SharedString {
         t!("adp.find_transfer").into_owned().into()
     }
     fn search_box(&self) -> Option<Entity<SearchBox>> {

@@ -2,12 +2,16 @@
 use crate::{db, engine::Engine, model::*};
 pub(crate) mod content;
 use anyhow::{Context, Result, ensure};
-use arke_core::{index::PathMatcher, index_query::Query};
+use arke_core::{
+    index::PathMatcher,
+    index_query::{BestBy, Query},
+};
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap, HashSet},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -234,8 +238,11 @@ impl Engine {
                 content.extend(window.ids.into_iter().map(|id| (a.alias.clone(), id)));
             }
         }
-        let mut found = Vec::new();
-        let mut seen = HashSet::new();
+        let best = native.as_ref().map_or(BestBy::Match, |q| q.best);
+        // Higher scores first, then catalogue order (most recently opened for recent:).
+        // Only retained hits need remote IDs for deduplication.
+        let mut found = BTreeMap::<(Reverse<u32>, usize), (String, Hit)>::new();
+        let mut seen = HashMap::new();
         let mut candidates = vec![];
         // Score names in the in-memory catalogue before applying the result limit.
         // Queries with a parent component also need the full path from SQLite.
@@ -248,17 +255,29 @@ impl Engine {
         } else {
             None
         };
-        let mut resolve = |rows: &mut Vec<(i64, u32)>,
-                           out: &mut Vec<Hit>,
-                           seen: &mut HashSet<String>|
-         -> Result<()> {
+        let mut resolve = |rows: &mut Vec<(usize, i64, u32)>| -> Result<bool> {
             let c = self.db.at("search");
             let mut stmt =
                 c.prepare_cached("SELECT data FROM nodes WHERE rowid=? AND deleted=0")?;
-            for (row, mut score) in rows.drain(..) {
+            for (idx, row, mut score) in rows.drain(..) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(true);
+                }
                 let mut result = stmt.query([row])?;
                 let Some(raw) = result.next()? else { continue };
                 let n: Node = serde_json::from_str(raw.get_ref(0)?.as_str()?)?;
+                let modified = (n.modified / 1000).clamp(0, i64::from(u32::MAX)) as u32;
+                let place = best.place(modified, n.size);
+                // A later tie cannot displace an earlier row. Avoid even the metadata
+                // lookups for items already outside the top results.
+                if let Some(value) = place
+                    && found.len() == limit
+                    && found
+                        .last_key_value()
+                        .is_some_and(|(_, (_, hit))| value <= hit.score)
+                {
+                    continue;
+                }
                 if source(&n.path)
                     && !prefix.as_ref().is_some_and(|p| source(p))
                     && (f.account.is_empty()
@@ -302,17 +321,23 @@ impl Engine {
                         continue;
                     }
                 }
+                let score = place.unwrap_or(score);
+                let rank = (Reverse(score), idx);
                 let mut sources = vec![n.account.clone()];
                 if !n.remote.is_empty() && f.account.is_empty() {
-                    if !seen.insert(n.remote.clone()) {
-                        continue;
+                    if let Some(&prior) = seen.get(&n.remote) {
+                        if prior <= rank {
+                            continue;
+                        }
+                        found.remove(&prior);
                     }
+                    seen.insert(n.remote.clone(), rank);
                     let mut origins=c.prepare_cached("SELECT DISTINCT account FROM nodes WHERE remote=? AND deleted=0 AND remote!='' ORDER BY account")?;
                     sources = origins
                         .query_map([&n.remote], |r| r.get(0))?
                         .collect::<rusqlite::Result<_>>()?;
                 }
-                out.push(Hit {
+                let hit = Hit {
                     path,
                     id: n.id,
                     directory: n.dir,
@@ -326,12 +351,19 @@ impl Engine {
                     online_only: !n.dir && !offline_ready && n.state == "clean",
                     state: n.state,
                     score,
-                });
-                if out.len() >= limit {
-                    break;
+                };
+                found.insert(rank, (n.remote, hit));
+                if found.len() > limit
+                    && let Some((_, (remote, _))) = found.pop_last()
+                {
+                    seen.remove(&remote);
+                }
+                // Preserve the early stop for unsorted queries and the CLI.
+                if best == BestBy::Match && found.len() == limit {
+                    return Ok(true);
                 }
             }
-            Ok(())
+            Ok(false)
         };
         let _total = self.db.trace.time("search", "total");
         let mut names = self.names.lock();
@@ -357,18 +389,19 @@ impl Engine {
                     };
                     score = value;
                 }
-                candidates.push((*row, score));
-                if candidates.len() >= 128 {
-                    resolve(&mut candidates, &mut found, &mut seen)?;
-                    if found.len() >= limit {
-                        break;
-                    }
+                candidates.push((idx, *row, score));
+                if candidates.len() >= 128 && resolve(&mut candidates)? {
+                    break;
                 }
             }
         }
-        resolve(&mut candidates, &mut found, &mut seen)?;
-        found.sort_by_key(|h| std::cmp::Reverse(h.score));
-        Ok(found)
+        if !candidates.is_empty() {
+            resolve(&mut candidates)?;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        Ok(found.into_values().map(|(_, hit)| hit).collect())
     }
     pub fn search_cache() -> Mutex<Names> {
         Mutex::new(Names::default())
@@ -378,6 +411,75 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn arke_sorts_across_batches_before_limiting_and_deduplicates() -> Result<()> {
+        let (_temp, _drive, pool) = crate::lab_tests::lab(2)?;
+        assert_eq!(pool.summary()?["arke_sort"], true);
+        {
+            let db = pool.db.lock();
+            let tx = db.unchecked_transaction()?;
+            // All four winning rows arrive after a complete batch of 128 ordinary hits.
+            let add = |name: &str, account: &str, remote: &str, size: u64, seconds: i64| {
+                let mut n = Node::new(&format!("/report-{name}"), false);
+                n.account = account.into();
+                n.remote = remote.into();
+                n.size = size;
+                n.modified = seconds * 1000 + 123;
+                db::save(&tx, &n)
+            };
+            for i in 0..128 {
+                add(
+                    &format!("{i}.txt"),
+                    "A",
+                    &format!("r{i}"),
+                    100,
+                    1_700_000_000,
+                )?;
+            }
+            add("largest.txt", "B", "r0", 1000, 1_700_000_000)?;
+            add("smallest.txt", "A", "small", 1, 1_700_000_000)?;
+            add("newest.txt", "A", "new", 100, 1_800_000_000)?;
+            add("oldest.txt", "A", "old", 100, 1_600_000_000)?;
+            add("excluded.bin", "A", "skip", 2000, 1_900_000_000)?;
+            tx.commit()?;
+        }
+        let cancel = AtomicBool::new(false);
+        let query = |best: Option<&str>| {
+            let mut args = json!({"query":"cloud:", "arke":"report ext:txt", "limit":2});
+            if let Some(best) = best {
+                args["best"] = json!(best);
+            }
+            pool.dispatch("search.query", &args, &cancel)
+        };
+        assert_eq!(query(None)?, query(Some("match"))?);
+        for (order, expected) in [
+            ("newest", BestBy::Newest.place(1_800_000_000, 100)),
+            ("oldest", BestBy::Oldest.place(1_600_000_000, 100)),
+            ("largest", BestBy::Largest.place(1_700_000_000, 1000)),
+            ("smallest", BestBy::Smallest.place(1_700_000_000, 1)),
+        ] {
+            let hits = query(Some(order))?;
+            assert_eq!(hits.as_array().unwrap().len(), 2);
+            assert!(
+                hits[0]["path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!("report-{order}.txt"))
+            );
+            assert_eq!(hits[0]["score"], json!(expected));
+            if order == "largest" {
+                assert_eq!(hits[0]["sources"], json!(["A", "B"]));
+                assert!(hits[1]["path"].as_str().unwrap().ends_with("report-1.txt"));
+            }
+        }
+        assert!(query(Some("not-a-sort")).is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(query(Some("largest"))?, json!([]));
+        Ok(())
+    }
+
     #[test]
     fn case_size_and_extension() -> Result<()> {
         let f = Filter::parse("cloud: Hello ext:pdf;png size:>1gb")?;

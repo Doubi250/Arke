@@ -19,7 +19,6 @@ use std::time::Duration;
 use crate::components::{Button, ButtonVariant, Card};
 use arke_core::format::format_size;
 use gpui::{AnyElement, ClickEvent, Context, Window, div, prelude::*, relative};
-use rust_i18n::t;
 use serde_json::{Value, json};
 
 use super::{QUICK, call, manage};

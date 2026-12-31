@@ -12,7 +12,6 @@ use crate::shell::{CloudPin, CloudScan, Place, PlaceKind};
 pub(crate) mod panel;
 
 pub(crate) fn binding_phase(phase: &str) -> String {
-    use rust_i18n::t;
     match phase {
         "background_paused" => t!("adp.app_bg_paused"),
         "waiting_app" => t!("adp.app_wait_exit"),
@@ -43,6 +42,7 @@ struct Connection {
     settings: Value,
     conflicts: u64,
     native_search: bool,
+    native_sort: bool,
     aliases: HashMap<String, String>,
     badges: Arc<RwLock<Badges>>,
     capacities: Arc<Vec<(PathBuf, u64, u64)>>,
@@ -69,11 +69,11 @@ struct Badges {
 fn label(conn: &Connection, badge: &Badge) -> String {
     let account = &badge.account;
     if account.is_empty() {
-        return rust_i18n::t!("adp.unassigned").into_owned();
+        return t!("adp.unassigned").into_owned();
     }
     let name = conn.aliases.get(account).unwrap_or(account);
     if badge.pending {
-        return rust_i18n::t!("adp.target", name = name).into_owned();
+        return t!("adp.target", name = name).into_owned();
     }
     name.clone()
 }
@@ -142,6 +142,32 @@ pub(crate) fn contains(path: &Path) -> bool {
         .as_ref()
         .is_some_and(|c| drive(path) == Some(c.letter))
 }
+
+// The network mount may also appear under its WinFsp UNC name in recent shares.
+// Only use this for index exclusion: provider operations still take drive paths.
+pub(crate) fn indexed_by_pool(path: &Path) -> bool {
+    ACTIVE.read().as_ref().is_some_and(|conn| {
+        drive(path) == Some(conn.letter)
+            || (conn.settings["mount_type"] == "network"
+                && conn.settings["pool"]
+                    .as_str()
+                    .is_some_and(|pool| pool_share(path, pool)))
+    })
+}
+
+fn pool_share(path: &Path, pool: &str) -> bool {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share)) = prefix.kind() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("ADP")
+        && pool
+            .get(..8)
+            .is_some_and(|id| share.eq_ignore_ascii_case(id))
+}
+
 pub(crate) fn mounted() -> bool {
     ACTIVE.read().is_some()
 }
@@ -281,6 +307,7 @@ fn discover() -> io::Result<(Connection, Value)> {
             session,
             settings: status["settings"].clone(),
             native_search: status["arke_search"] == true,
+            native_sort: status["arke_sort"] == true,
             conflicts: status["conflicts"].as_u64().unwrap_or_default(),
             aliases,
             badges: Arc::default(),
@@ -557,7 +584,7 @@ pub(crate) fn targeted(query: &str) -> bool {
 }
 
 // Account, state and remote-content predicates run only at the provider.
-fn split_search(query: &str) -> (String, String) {
+pub(crate) fn split_search(query: &str) -> (String, String) {
     let mut provider = vec!["cloud:"];
     let mut native = Vec::new();
     for token in query.split_whitespace() {
@@ -590,11 +617,12 @@ pub(crate) fn search(
     limit: usize,
     root: Option<&Path>,
     hidden: bool,
-    names: NameMatch,
+    wanted: iq::Wanted,
     cancel: &AtomicBool,
 ) -> io::Result<Vec<IndexHit>> {
     let conn = connection()?;
     let (filters, text) = split_search(query);
+    let iq::Wanted { names, best } = wanted;
     let parsed = iq::Query {
         names,
         ..iq::Query::parse(&text, crate::platform::sys::clock())
@@ -606,9 +634,14 @@ pub(crate) fn search(
     // Older running services only understand literal search. Ask for metadata up to
     // their IPC ceiling, then match before applying the caller's (usually small) limit.
     let legacy = !conn.native_search && !text.is_empty();
-    let count = if legacy { 5000 } else { limit.clamp(1, 5000) };
+    let local_sort = !conn.native_sort && best != iq::BestBy::Match;
+    let count = if legacy || local_sort {
+        5000
+    } else {
+        limit.clamp(1, 5000)
+    };
     let params = json!({"query":filters,"arke":text,"similar":names == NameMatch::Similar,
-        "limit":count,"root":root,"hidden":hidden});
+        "limit":count,"root":root,"hidden":hidden,"best":best});
     let timeout = if query.to_ascii_lowercase().contains("gcontent:") {
         Duration::from_secs(90)
     } else {
@@ -621,7 +654,7 @@ pub(crate) fn search(
         cancel,
         timeout,
     )?)?;
-    if legacy && hits.len() == count {
+    if (legacy || local_sort) && hits.len() == count {
         log::warn!(
             "ADP: update the running service for native search beyond {count} metadata entries"
         );
@@ -652,6 +685,9 @@ pub(crate) fn search(
         } else {
             (h.score, Vec::new())
         };
+        // Match the index score so date/size ordering also works across providers.
+        let seconds = (h.modified / 1000).clamp(0, i64::from(u32::MAX)) as u32;
+        let score = best.place(seconds, h.size).unwrap_or(score);
         ranked.push((h, score, highlights));
     }
     ranked.sort_by_key(|(_, score, _)| std::cmp::Reverse(*score));
@@ -701,7 +737,7 @@ pub(crate) fn diagnostic(query: Option<&str>) -> Vec<u8> {
                     1000,
                     None,
                     true,
-                    NameMatch::Exact,
+                    NameMatch::Exact.into(),
                     &AtomicBool::new(false),
                 )
             },
@@ -738,6 +774,16 @@ mod tests {
             split_search("*.txt size:>1mb"),
             ("cloud:".into(), "*.txt size:>1mb".into())
         );
+    }
+
+    #[test]
+    fn only_the_mounted_pool_is_excluded_from_network_indexing() {
+        let pool = "0123abcd12345678";
+        assert!(pool_share(Path::new(r"\adp\0123ABCD\sub"), pool));
+        assert!(pool_share(Path::new(r"\?\UNC\ADP\0123abcd"), pool));
+        assert!(!pool_share(Path::new(r"\adp\0123abce"), pool));
+        assert!(!pool_share(Path::new(r"\nas\0123abcd"), pool));
+        assert!(!pool_share(Path::new(r"\adp\0123abcd-other"), pool));
     }
 
     #[test]

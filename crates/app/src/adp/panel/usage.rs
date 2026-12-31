@@ -1,7 +1,7 @@
 //! A directory's logical size is not a Drive quota. Keep this optional
 //! result separate from the frequently refreshed transfer snapshot.
 use super::{
-    Action, Context, Duration, Panel, Value, button, bytes, div, heading, hint, json, row, t, text,
+    Action, Context, Duration, Panel, Value, button, bytes, div, heading, hint, json, row, text,
     work,
 };
 use gpui::prelude::*;
